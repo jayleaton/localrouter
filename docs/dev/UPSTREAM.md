@@ -39,8 +39,8 @@ Not ours, and not listed above:
   2026-10-31. All 59 are in TensorFold v1.1.9, which the full model now pins with an empty series.
 - The engine `tools/chat/inkling2-mini/pins.json` pins, on the Mac and the Spark: the recipe
   [jayleaton/inkling-2-mini-recipe](https://github.com/jayleaton/inkling-2-mini-recipe)
-  (public) at `15eb435` builds TensorFold main `eff4e5b7` with its own `patches/metal` 0001–0002 or `patches/cuda`
-  0001–0026, through the recipe kit release `539b9139` it carries. LocalRouter carries none of them: it fetches the recipe by commit, the
+  (public) at `f83a8b9` builds TensorFold main `eff4e5b7` with its own `patches/metal` 0001–0002 or `patches/cuda`
+  0001–0030, through the recipe kit release `539b9139` it carries. LocalRouter carries none of them: it fetches the recipe by commit, the
   kit builds it on the host, and the server runs with the recipe's flags unchanged (`check_args.py`). The recipe's
   README and CREDITS.md list each patch and the upstream pull request it follows.
 - `apps/mobile`'s react-native patch.
