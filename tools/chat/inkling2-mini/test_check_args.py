@@ -29,7 +29,7 @@ FLAGS = {
               "--drafter", "{model}", "--vision"],
 }
 # and the environment the launch sets (the profile's product switches)
-ENV = {"mac": {}, "spark": {"TF_INKLING2_COMPUTE_LANE": "1"}}
+ENV = {"mac": {}, "spark": {"TF_INKLING2_COMPUTE_LANE": "1", "TF_INKLING2_COMPUTE_LANE_BLAS_THREADS": "1", "TF_INKLING2_COMPUTE_LANE_CALL_ERRORS": "1", "TF_INKLING2_COMPUTE_LANE_STATE": "1", "TF_INKLING2_COMPUTE_LANE_MAX_CALLS": "16"}}
 
 
 def launch(profile, binary, model):

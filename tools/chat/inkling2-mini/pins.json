@@ -2,7 +2,7 @@
  "note": "Inkling 2 Mini on a Mac (Metal) and a DGX Spark (CUDA), both from one recipe: its public tree by commit (the recipe pins TensorFold, its patch series and the patched tree), the TensorFold recipe kit release that tree carries in kit/ by the [kit] rev it names and its sha256 (kit/recipe checks it before every run), and every checkpoint and drafter file by size and sha256 (tools/install/hf_pinned.py manifests). Nothing needs credentials.",
  "recipe": {
   "repo": "https://github.com/jayleaton/inkling-2-mini-recipe.git",
-  "commit": "15eb4357d960e76b89b568627b1df6bbf896f9fe"
+  "commit": "f83a8b9c87925919f942613a61762b4d40563c24"
  },
  "kit": {
   "commit": "539b913993818185569f4a84936b36ec85b3ee26",
@@ -29,9 +29,9 @@
    "tensorfold": {
     "repo": "https://github.com/ashhart/TensorFold.git",
     "commit": "eff4e5b7545477750df78916a0fc07eb4a69bf1e",
-    "tree": "f10722dbfe081ee682d17de7e8f0faae4d5f8965"
+    "tree": "8c8d2caf4afe06109f26a1876cef8a8668935b0e"
    },
-   "patches": "patches/cuda 0001-0026",
+   "patches": "patches/cuda 0001-0030",
    "drafter": "the checkpoint's own mtp.safetensors (DSpark)"
   }
  },

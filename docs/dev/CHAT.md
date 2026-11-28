@@ -329,7 +329,7 @@ leaves it out) and loaded on demand beside `qwen3.8-27b`, which stays the defaul
 experts: 26.4B parameters, 3.4B active; NVFP4 experts, MXFP8 layers 20–23) with DSpark, the checkpoint's own MTP head
 (`mtp.safetensors`) as its drafter, and its vision tower. The engine is TensorFold's native CUDA build of upstream main
 [`eff4e5b`](https://github.com/ashhart/TensorFold/tree/eff4e5b7545477750df78916a0fc07eb4a69bf1e) with the recipe's
-`patches/cuda` 0001–0026, built on the box by the TensorFold recipe kit release that the recipe's public tree
+`patches/cuda` 0001–0030, built on the box by the TensorFold recipe kit release that the recipe's public tree
 [jayleaton/inkling-2-mini-recipe](https://github.com/jayleaton/inkling-2-mini-recipe) carries (no credentials). The Mac runs the same tool id from the same recipe's `mac` profile on
 TensorFold's Metal build (`deploy/mac`, [MAC-PORT.md](MAC-PORT.md)).
 
@@ -405,7 +405,7 @@ URL (the reply must name its colour), P9 the 2k-token conversation. The marker r
 
 | What | Pin |
 | --- | --- |
-| Recipe | jayleaton/inkling-2-mini-recipe `15eb435` (public): TensorFold `eff4e5b7` + `patches/cuda` 0001–0026, patched tree `f10722db`; the compute lane on (`TF_INKLING2_COMPUTE_LANE`) |
+| Recipe | jayleaton/inkling-2-mini-recipe `f83a8b9` (public): TensorFold `eff4e5b7` + `patches/cuda` 0001–0030, patched tree `8c8d2caf`; the compute lane on (`TF_INKLING2_COMPUTE_LANE`) with its fixes (`_BLAS_THREADS`, `_CALL_ERRORS`, `_STATE`, `_MAX_CALLS=16`) |
 | Kit | the release the recipe carries in `kit/`: `539b9139`, the recipe's `[kit] rev`, sha256 `445e4553…` |
 | Checkpoint | thinkingmachines/Inkling-2-Mini @ `7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6`: 13 files, 20,191,641,791 B; `model-00001-of-00001.safetensors` sha256 `65e60f51…`, `mtp.safetensors` `7c3b6513…` |
 
