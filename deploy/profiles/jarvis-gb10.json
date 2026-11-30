@@ -104,7 +104,7 @@
   {"key": "inkling", "id": "Inkling-2-Mini", "warm": false, "optional": true,
    "title": "Inkling 2 Mini chat: TensorFold native CUDA built on the box by the recipe kit (upstream main + the recipe's patches/cuda), NVFP4/MXFP8 with the DSpark drafter from the checkpoint, vision, 2 streams of 131,072 tokens; on demand beside qwen3.8-27b",
    "licence": {"name": "Apache-2.0 (checkpoint, TensorFold and the recipe)", "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini"},
-   "pins": "tools/chat/inkling2-mini/pins.json (the recipe's public tree https://github.com/jayleaton/inkling-2-mini-recipe at f83a8b9 and the kit release it carries; the checkpoint files)",
+   "pins": "tools/chat/inkling2-mini/pins.json (the recipe's public tree https://github.com/jayleaton/inkling-2-mini-recipe at a0fefc9 and the kit release it carries; the checkpoint files)",
    "reuse": {"paths": ["inkling2-mini/models"]},
    "download_bytes": 20600000000, "disk_bytes": 27000000000, "memory_bytes": 38654705664,
    "skip": "optional: installed only when --models names inkling; without it qwen3.8-27b stays the box's chat model",
