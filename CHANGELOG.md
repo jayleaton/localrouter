@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Chat on the Mac: `qwen4-35b-a3b`, Qwen4-35B-A3B in EXL3 at 4.08 bits per weight
+  (`jayleaton/Qwen4-35B-A3B-EXL3`, pinned by revision and every file's sha256) on a locally built TensorFold with Qwen4
+  EXL3 Metal support (`tools/chat/qwen4-35b`). The engine is not public, so the tool takes its `tensorfold-native` as
+  configuration (`setup-macos.sh --engine`, `QWEN4_BIN` in `deploy/mac`), and every measurement names its commit. Text
+  only, optional (profile model `qwen4`), loaded on demand, `priority` 97, unloaded after `idle_ttl_s` 600; not the
+  default chat model. Booked at 25.25 GiB from a measured 23.62 GiB peak `phys_footprint` (M5 Ultra, engine commit
+  96277aaa44); the memory-mapped n-gram table's file pages are not booked. Through LocalRouter on that commit: 188 of
+  188 prompt checks against the new Mac baseline, decode about 14 tok/s, TTFT 49 s at 3.1k and 128 s at 9.5k prompt
+  tokens. `bench_macos.py daemon --record` re-measures and rewrites the numbers in docs/dev/CHAT.md. `qualify_lib`
+  sends optional headers (a device token) to a daemon with pairing required.
 - `/voice` and the companion's chat: the attach button takes pictures, from the file picker or pasted or dropped onto
   the message box. The page scales a picture to at most 1536 px on its longest side (a PNG stays PNG, others become
   JPEG) and sends it with the next typed message, as `image_url` parts before the text; the message shows it. Pictures

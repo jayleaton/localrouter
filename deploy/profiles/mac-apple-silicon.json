@@ -21,7 +21,8 @@
   "DRAMA_ROOT": "$J/qualify-drama3/root",
   "DRAMA_MARKER": "$J/qualify-drama3/drama3-macos-qualification.json",
   "DRAMA_RESIDENT": "30870077440",
-  "DRAMA_PORT": "$((PORT + 10603))"
+  "DRAMA_PORT": "$((PORT + 10603))",
+  "QWEN4_ROOT": "$J/qwen4-35b"
  },
  "prereqs": [
   {
@@ -280,6 +281,40 @@
      "run": "bash $REPO/tools/chat/inkling2-mini/fetch.sh $INKLING_ROOT --engine metal --models $HOME/models/hf && $STEPS stamp inkling-prepare $REPO/tools/chat/inkling2-mini/pins.json $REPO/tools/chat/inkling2-mini/fetch.sh",
      "done": "$STEPS stamped inkling-prepare $REPO/tools/chat/inkling2-mini/pins.json $REPO/tools/chat/inkling2-mini/fetch.sh && [ -x $INKLING_ROOT/engine/zig-out/native/bin/tensorfold-native ] && [ -f $INKLING_ROOT/serve-mac.json ]",
      "fix": "git clone or a download failed: the network; run again (partial files resume). 'differs from the pins': delete the named files and run again. A build error: the log's recipe prepare lines (zig 0.17.0, Xcode's Metal Toolchain); report it with the log"
+    }
+   ]
+  },
+  {
+   "key": "qwen4",
+   "id": "qwen4-35b-a3b",
+   "optional": true,
+   "warm": false,
+   "title": "Qwen4 35B-A3B chat: EXL3 4.08 bpw on a locally built TensorFold with Qwen4 EXL3 Metal support (text only, 32k context, 1 stream)",
+   "licence": {
+    "name": "Apache-2.0 (the checkpoint)",
+    "url": "https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3"
+   },
+   "pins": "tools/chat/qwen4-35b/pins-macos.json (the checkpoint by revision, every file by size and sha256; the engine is not public and is built locally: QWEN4_BIN)",
+   "download_bytes": 62051613340,
+   "disk_bytes": 63000000000,
+   "memory_bytes": 27111981056,
+   "skip": "leave qwen4 out of --models; qwen3.8-27b remains the default chat model",
+   "steps": [
+    {
+     "id": "fetch",
+     "download_bytes": 62051613340,
+     "disk_bytes": 63000000000,
+     "title": "the Qwen4-35B-A3B EXL3 checkpoint into ~/models/Qwen4-35B-A3B-EXL3 (62 GB, of which the n-gram table is 41 GB), every file against pins-macos.json",
+     "run": "bash $REPO/tools/chat/qwen4-35b/fetch-macos.sh $QWEN4_ROOT --models $HOME/models",
+     "done": "[ \"$(cat $QWEN4_ROOT/checkpoint.verified 2> /dev/null)\" = \"$(jq .checkpoint $REPO/tools/chat/qwen4-35b/pins-macos.json | shasum -a 256 | cut -c1-64) $HOME/models/Qwen4-35B-A3B-EXL3\" ]",
+     "fix": "network: run again (partial files resume). 'exists with ... bytes' or 'differs from the pins': delete the named files and run again. HF_TOKEN, if huggingface.co asks for one"
+    },
+    {
+     "id": "setup",
+     "title": "the engine (QWEN4_BIN, default $QWEN4_ROOT/engine/zig-out/native/bin/tensorfold-native: built locally, its source is not public) runs here, reports Metal and qwen4 EXL3 and has libtfgrammar; the tool config",
+     "run": "bash $REPO/tools/chat/qwen4-35b/setup-macos.sh $QWEN4_ROOT --models $HOME/models --engine ${QWEN4_BIN:-$QWEN4_ROOT/engine/zig-out/native/bin/tensorfold-native}",
+     "done": "[ -f $QWEN4_ROOT/config.json ] && [ $QWEN4_ROOT/config.json -nt $REPO/tools/chat/qwen4-35b/config.macos.example.json ]",
+     "fix": "'is missing or not executable': build the engine (zig build native, then zig build grammar) and set QWEN4_BIN to its zig-out/native/bin/tensorfold-native; any other check names what failed"
     }
    ]
   },

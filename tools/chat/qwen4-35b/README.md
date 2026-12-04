@@ -1,0 +1,34 @@
+# Qwen4 35B-A3B chat on a Mac (EXL3, TensorFold Metal)
+
+The `qwen4-35b-a3b` chat tool runs
+[jayleaton/Qwen4-35B-A3B-EXL3](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3) (EXL3, 4.08 bits per weight)
+on a TensorFold build with Qwen4 EXL3 Metal support (`tensorfold-native serve`), behind LocalRouter's
+`openai_server` engine. It is text only, optional, loaded on demand and unloaded when idle; `qwen3.8-27b` stays the
+default chat model. docs/dev/CHAT.md has the measured numbers and the memory booking.
+
+The engine's source is not public, so nothing here fetches or pins it. Build it locally and name its binary:
+`setup-macos.sh --engine BIN` checks it and records its sha256 and git commit, and every bench run records them again
+beside its numbers.
+
+| File | Does |
+| --- | --- |
+| `pins-macos.json` | the checkpoint's revision and every file by size and sha256 (a `tools/install/hf_pinned.py` manifest), and what the engine must be |
+| `fetch-macos.sh ROOT [--models DIR]` | the checkpoint into `DIR/Qwen4-35B-A3B-EXL3` (default `ROOT/models`; ~62 GB, resumable), every file checked; an existing copy is only verified |
+| `setup-macos.sh ROOT --engine BIN [--models DIR]` | the checkpoint against the pins; the engine runs here, is Metal with the qwen4 family in EXL3, takes every server flag, has `lib/libtfgrammar.dylib`; writes `ROOT/engine.json` and `ROOT/config.json` and prints the tool |
+| `config.macos.example.json` | the tool config: `keep_loaded` false, `priority` 97, `idle_ttl_s` 600, `resident_bytes` from this Mac's measurement |
+| `prompts.json` | `qwen3.8-27b`'s eight prompts (temperature 0, seed 7) |
+| `baseline-macos.json` | this Mac's greedy replies to them, with the engine commit they came from |
+| `bench_macos.py daemon\|record\|doc` | the measurement through a separate LocalRouter (pairing required, this tool alone): load, memory, prompts against the baseline, speed at ~2.5k and ~8k tokens, a cached next turn, idle unload; `--record` writes `results-macos.json` and the CHAT.md block |
+| `results-macos.json` | the last recorded run's numbers and engine commit |
+| `test_bench_macos.py` | `record` and `doc` without a GPU |
+
+```sh
+tools/chat/qwen4-35b/fetch-macos.sh ROOT --models ~/models
+tools/chat/qwen4-35b/setup-macos.sh ROOT --models ~/models --engine /path/to/zig-out/native/bin/tensorfold-native
+# one model on the GPU at a time; the run starts its own daemon on 127.0.0.1:8191
+python3 -I tools/chat/qwen4-35b/bench_macos.py daemon --bin zig-out/bin/localrouter --config ROOT/config.json \
+  --out /tmp/qwen4-bench-N --record
+```
+
+A newer engine that changes a greedy reply fails the baseline checks: look at the differences, then record a new
+baseline deliberately with `--write-baseline`.

@@ -1,4 +1,4 @@
-# Chat: Qwen3.8 27B and Inkling 2 Mini on TensorFold
+# Chat: Qwen3.8 27B, Inkling 2 Mini and Qwen4 35B-A3B on TensorFold
 
 LocalRouter is one "Jarvis box" on a single GB10: a chat model that is always warm and does most of the work, with
 image and video generation and speech to text and text to speech beside it. The chat model is
@@ -465,6 +465,87 @@ one `ROOT/engine` holds now.
 The engine binary is built on the box, so it is not pinned by hash. The recipe pins the patched tree, and each box's
 marker names the binary it qualified.
 
+## Qwen4 35B-A3B on the Mac (EXL3, TensorFold Metal)
+
+`qwen4-35b-a3b` is an optional chat tool on the Mac, loaded on demand beside `qwen3.8-27b`, which stays the default.
+
+- **Model.** [jayleaton/Qwen4-35B-A3B-EXL3](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3): Qwen4-35B-A3B (a
+  mixture of experts, 256 experts with 8 active a token) in EXL3 at 4.08 bits per weight. The checkpoint carries a
+  41 GB BF16 n-gram embedding table that the engine memory-maps, and a vision tower that is not served yet.
+- **Engine.** A TensorFold build with Qwen4 EXL3 Metal support. Its source is not public, so LocalRouter neither
+  fetches nor pins it: the tool's `options.server[0]` is the path of a locally built `tensorfold-native` (`zig build
+  native`, plus `zig build grammar` for `lib/libtfgrammar.dylib`), as the Inkling 2 Mini Mac tool runs a locally built
+  engine. `setup-macos.sh --engine BIN` checks it (Metal, the qwen4 family in EXL3, every server flag, the grammar
+  library) and records its sha256 and git commit in `ROOT/engine.json`; every measurement below names the engine
+  commit it came from.
+- **Text only.** The engine's `serve` has no vision option for this model yet; image input is a follow-up.
+
+Files: `tools/chat/qwen4-35b/{pins-macos.json, fetch-macos.sh, setup-macos.sh, config.macos.example.json, prompts.json,
+bench_macos.py, baseline-macos.json, results-macos.json}`.
+
+| | |
+| --- | --- |
+| Server | `tensorfold-native serve {weights} --name {id} --host 127.0.0.1 --port {port} --context 32768 --parallel 1 --prompt-cache-gib 4 --no-update-check`: one window of 32,768 tokens, as LocalRouter sends one request at a time |
+| Reasoning | on by default (the template's `high`); `"reasoning_effort": "none"` or `"chat_template_kwargs": {"enable_thinking": false}` turns it off (the server maps `none` to the template's `off`). The thinking arrives as `reasoning_content` |
+| Residency | `keep_loaded: false` (loaded by its first request), `priority` 97 (below Inkling 2 Mini's 98), `idle_ttl_s` 600 |
+| Timeouts | `load_timeout_s` 900, `generate_timeout_s` 900: on the measured engine a 31.6k-token prompt takes 438 s to its first token, so 600 s would leave little room for a full window |
+| Serves | what `qwen3.8-27b` serves ([What it serves](#what-it-serves)), text only |
+
+**Memory.** `phys_footprint` counts the model's Metal buffers and its anonymous memory but not clean file-backed pages;
+the n-gram table is such a mapping, so the server's RSS also counts the table pages it has touched (they are read from
+the file again if the host reclaims them). Wired memory over the host's value before the load is measured beside it.
+`resident_bytes` books the larger of the peak footprint and the peak wired increase, plus 1.5 GiB, rounded up to
+0.25 GiB; the RSS above that (the touched table pages) is not booked.
+
+**Mac reference baseline.** As for `qwen3.8-27b` on the Mac, `baseline-macos.json` holds this Mac's greedy replies to
+`prompts.json` (the same eight prompts) on the engine commit it names, and every `bench_macos.py` run compares against
+it. A newer engine that changes a reply needs a deliberate new baseline (`--write-baseline`).
+
+**Measured** (`bench_macos.py daemon`, through a separate LocalRouter with pairing required and only this tool, under
+the host's GPU lock):
+
+<!-- qwen4-35b-a3b bench: begin (bench_macos.py doc writes this block) -->
+Measured 2026-12-05 on Apple M5 Ultra (96 GiB, macOS 27.2), engine commit `96277aaa44` (`tensorfold-native 1.0.0`, binary sha256 `2656e0bbef6f…`), jayleaton/Qwen4-35B-A3B-EXL3 @ `b1234ee8328f`, through LocalRouter (localrouter serve, pairing required, this tool alone); flags `--name {id} --host 127.0.0.1 --port {port} --context 32768 --parallel 1 --prompt-cache-gib 4 --no-update-check`. Greedy, reasoning off, every speed prompt cold.
+
+| | |
+| --- | --- |
+| Load (MCP `load_model`, warm page cache) | 2.4 s |
+| `phys_footprint` loaded / peak | 17.75 / **23.62 GiB** |
+| Host wired memory over its value before the load, loaded / peak | 0.68 / 20.93 GiB |
+| RSS loaded / peak (counts the n-gram table's touched, file-backed pages) | 35.11 / 39.74 GiB |
+| Decode, code, 512 tokens | **13.9 tok/s** |
+| Document summary at 3,095 prompt tokens | TTFT 48.901 s (prefill 63.0 tok/s), decode 13.5 tok/s |
+| Document summary at 9,530 prompt tokens | TTFT 128.125 s (prefill 74.3 tok/s), decode 14.1 tok/s |
+| Document summary at 31,612 prompt tokens | TTFT 437.642 s (prefill 72.2 tok/s), decode 14.0 tok/s |
+| Next turn of that ~2.5k conversation | TTFT 3.99 s, `cached_tokens` 3,356 of 3,377 |
+| prompts.json (whole twice, streamed once; = baseline-macos.json) | 188 of 188 checks pass |
+| Idle unload (`idle_ttl_s` 30 for the run) | `unloaded` 30.6 s after the last reply, server gone |
+| `resident_bytes` | 27,111,981,056 (25.25 GiB): the measured peak 23.62 GiB plus 1.5 GiB, rounded up to 0.25 GiB |
+<!-- qwen4-35b-a3b bench: end -->
+
+The load is fast because the weights are memory-mapped: the first reply after it pays for touching them (P1 took
+7.1 s on its first send and 4.7 s on the second). Decode is flat at about 14 tok/s from short prompts to 31.6k tokens;
+prefill, about 63 to 74 tok/s, is what makes long prompts slow on this engine commit. The engine is under active work,
+so expect these numbers to move.
+
+Run it again when the engine changes; this rewrites `results-macos.json` and the block above:
+
+```sh
+python3 -I tools/chat/qwen4-35b/bench_macos.py daemon --bin zig-out/bin/localrouter --config ROOT/config.json \
+  --out /tmp/qwen4-bench-N --record
+```
+
+Setup:
+
+```sh
+tools/chat/qwen4-35b/fetch-macos.sh ROOT --models ~/models     # ~62 GB, or verifies ~/models/Qwen4-35B-A3B-EXL3
+tools/chat/qwen4-35b/setup-macos.sh ROOT --models ~/models --engine /path/to/zig-out/native/bin/tensorfold-native
+```
+
+Then merge the printed tool into the daemon's config. On an install from `deploy/mac` it is the optional profile
+model `qwen4` (`bootstrap.sh --models ...,qwen4`, or `TOOLS="... qwen4-35b-a3b" deploy/mac/install.sh`), with the
+engine at `QWEN4_BIN` and the checkpoint at `QWEN4_MODEL` (`deploy/mac/env.sh`).
+
 ## Licences
 
 | Part | Licence |
@@ -475,6 +556,7 @@ marker names the binary it qualified.
 | Inkling-2-Mini (thinkingmachines) | Apache 2.0 |
 | Inkling-2-Mini-DFlash2 (incoai; the Mac's drafter) | Apache 2.0 |
 | inkling-2-mini-recipe and the recipe kit release it carries (built on the box; the patches modify TensorFold, which keeps its own licences) | Apache 2.0 |
+| Qwen4-35B-A3B-EXL3 (jayleaton; base Qwen/Qwen4-35B-A3B) | Apache 2.0 |
 
-LocalRouter does not distribute the binaries or the weights: each `fetch.sh` downloads them from their publishers, and
-Inkling's engine is built on the box from the recipe.
+LocalRouter does not distribute the binaries or the weights: each `fetch.sh` downloads them from their publishers,
+Inkling's engine is built on the box from the recipe, and Qwen4's is built locally by its operator.

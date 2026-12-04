@@ -19,6 +19,9 @@ import time
 FIELDS = ("content", "reasoning_content", "tool_calls", "finish_reason", "completion_tokens")
 GIB = 1 << 30
 STOP_GRACE_S = 15  # + the 10 s wait_gone stays under qualify.sh's 30 s kill-after: a timed-out step still cleans up
+# Sent with every request to 127.0.0.1: a caller against a daemon with pairing.required sets
+# HEADERS["Authorization"] = "Bearer <token>"; the qualification runs leave it empty.
+HEADERS = {}
 
 
 class Fail(Exception):
@@ -201,7 +204,7 @@ def stop_process(p, grace):
 def http_get(port, path, timeout=10):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        c.request("GET", path)
+        c.request("GET", path, headers=dict(HEADERS))
         r = c.getresponse()
         return r.status, r.read()
     finally:
@@ -211,7 +214,7 @@ def http_get(port, path, timeout=10):
 def http_post(port, path, timeout=60):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        c.request("POST", path, body=b"{}", headers={"Content-Type": "application/json"})
+        c.request("POST", path, body=b"{}", headers={**HEADERS, "Content-Type": "application/json"})
         r = c.getresponse()
         return r.status, r.read()
     finally:
@@ -356,7 +359,7 @@ def chat(port, body, timeout, raw_path):
         c.connect()
         sock = c.sock
         c.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(),
-                  headers={"Content-Type": "application/json"})
+                  headers={**HEADERS, "Content-Type": "application/json"})
         r = c.getresponse()
         rec["status"] = r.status
         rec["content_type"] = r.getheader("Content-Type", "")
