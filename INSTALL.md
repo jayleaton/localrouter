@@ -222,7 +222,12 @@ step's `done` test.
   Public: no credentials.
   Licence Apache-2.0. Loaded on demand (a request that names it), beside `qwen3.8-27b`, which stays the default.
 - **Size.** About 21 GB to download, 28 GB on disk with the engine's build. 69 GiB in memory (67.36 GiB peak
-  measured on one DGX Spark, [CHAT.md](docs/dev/CHAT.md#memory-1)). The build needs nvcc 13.2 or later.
+  measured on one DGX Spark, [CHAT.md](docs/dev/CHAT.md#memory-1)), plus about 0.4 GB for a CUDA toolkit.
+- **CUDA toolkit (no sudo).** The engine needs nvcc 13.2 or later, and DGX OS ships CUDA 13.0. When `NVCC` is older,
+  fetch.sh installs NVIDIA's CUDA 13.3.1 redistributable compiler (nvcc, crt, cudart, libnvvm, CCCL; 74 MB) in
+  `$J/inkling2-mini/cuda`, each archive checked against its size and sha256 in `pins.json`'s `cuda_toolkit`
+  (`tools/install/cuda_redist.py`). Nothing goes outside that directory; `/usr/local/cuda` is untouched and still builds
+  LocalRouter's own kernels. It only compiles: the driver already on the box runs the engine.
 - **Steps.** `tools/chat/inkling2-mini/fetch.sh $J/inkling2-mini --engine cuda --models $J/inkling2-mini/models` (the
   recipe at its pinned commit with its kit release, the checkpoint and drafter, `recipe prepare`, and the recipe's serve
   argv), then

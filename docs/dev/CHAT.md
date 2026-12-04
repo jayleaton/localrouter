@@ -209,7 +209,9 @@ The tool's config names `qualification: /data/models/chat/qwen38-27b-qualificati
    schema, `stop` with `max_tokens`, a long multi-turn prompt) at `temperature: 0`, `seed: 7`, each whole twice and
    streamed once.
 3. **Through LocalRouter:** a separate daemon (port 0, its own data directory, the tool without the gate) serving the
-   same prompts whole and streamed through `/v1/chat/completions`.
+   same prompts whole and streamed through `/v1/chat/completions`. The tool must start unloaded, so the first prompt
+   loads it on demand. After the prompts, `POST /v1/tools/{id}/unload` must leave it `unloaded`, holding 0 bytes, with
+   its server process gone.
 4. **Compare:** per prompt, the two direct runs are equal (deterministic tokens at temperature 0), LocalRouter's
    reply equals TensorFold's (content, reasoning, tool calls, finish reason, completion tokens), each stream's joined
    deltas equal its whole reply, and each stream ends with `data: [DONE]`.
@@ -342,8 +344,19 @@ install leaves it out. It loads on demand beside `qwen3.8-27b`, which stays the 
 The Mac runs the same tool id from the same recipe's `mac` profile, on TensorFold's Metal build (`deploy/mac`,
 [MAC-PORT.md](MAC-PORT.md)).
 
-**Status: not yet qualified on this engine.** Every machine runs `tools/chat/inkling2-mini/qualify.sh` itself. Until its
-own marker says qualified, the tool is refused on that host (503, not GPU-qualified).
+**Status: qualified on DGX-01 (GB10)** by `tools/chat/inkling2-mini/qualify.sh` on 2026-12-04, from a clean `fetch.sh
+--engine cuda` (recipe v1.0.0 at b53b4f5, the engine built with the pinned CUDA 13.3.1 toolkit, no sudo):
+- **342 of 342 checks, no exceptions.** P1-P10 direct (twice whole, once streamed) and through LocalRouter (whole and
+  streamed), every reply equal.
+- **On demand, then unloaded.** The tool started unloaded; the first prompt loaded it (59 s direct, 61 s through
+  LocalRouter, with the first reply). `POST /v1/tools/Inkling-2-Mini/unload` took 1.2 s and left it `unloaded`, 0 bytes,
+  with the server gone.
+- **The lane.** P10 got the exact `2427775640326329221` from two sandboxed `python` calls
+  (`tensorfold.compute_executed`), and no call reached the client.
+- **Memory.** The largest fall in `MemAvailable` was 67.70 GiB (72,690,003,968 B), under the 69 GiB booked.
+
+Every other machine runs qualify.sh itself: until its own marker says qualified, the tool is refused on that host (503,
+not GPU-qualified).
 
 What the recipe measured on one DGX Spark (its README and `docs/` at the pinned commit):
 - **Speed.** Prefill is within 4% of Mia's AI Lab's published sparkDash speeds, from 4,096 to 131,072 tokens.
@@ -395,7 +408,8 @@ one chat and one request whose reply made three lane calls.
 - The largest fall in `MemAvailable` was 72,324,505,600 B (67.36 GiB).
 - The server's `/health` `memory.peak` was 70,040,171,432 B.
 
-The booking keeps 1.6 GiB above that fall. It does not cover the RAM prompt cache: that cache is bounded at 16 GiB, but
+The booking keeps 1.6 GiB above that fall. The qualification's largest fall, with LocalRouter's daemon as well, was
+72,690,003,968 B (67.70 GiB). It does not cover the RAM prompt cache: that cache is bounded at 16 GiB, but
 short prompts leave it nearly empty, so long conversations can add up to 16 GiB. qualify's `free` precondition is 72 GiB.
 
 ### Setup and qualification
@@ -407,8 +421,13 @@ tools/chat/inkling2-mini/qualify.sh ~/jarvis/inkling2-mini /path/to/localrouter 
   ~/jarvis/inkling2-mini/inkling2-mini-qualification.json
 ```
 
-`fetch.sh` needs zig 0.17.0 and nvcc 13.2 or later (`NVCC`, default `/usr/local/cuda/bin/nvcc`). Mia's AI Lab's native
-FP4/FP8 decode needs that version, and a GB10's stock CUDA 13.0 is older.
+`fetch.sh` needs zig 0.17.0 and nvcc 13.2 or later: Mia's AI Lab's native FP4/FP8 decode needs that version, and a
+GB10's stock CUDA 13.0 is older. When `NVCC` (default `/usr/local/cuda/bin/nvcc`) is older, fetch.sh installs
+`pins.json`'s `cuda_toolkit` in `ROOT/cuda` with `tools/install/cuda_redist.py`: NVIDIA's CUDA 13.3.1 redistributable
+archives for linux-sbsa (nvcc, crt, cudart, libnvvm, CCCL), each checked by size and sha256, unpacked user-local with
+no sudo, and builds with that nvcc. A rerun keeps an install whose `ROOT/cuda/.verified` matches the pins.
+We chose this over building inside the CUDA container image: it needs no Docker or registry pull (about 74 MB against
+several GB), and the engine is built on the host it runs on.
 - **xgrammar.** The kit clones xgrammar from GitHub for libtfgrammar, unless `XGRAMMAR=DIR` names a checkout.
 - **Existing models.** `--models` may name a directory that already holds `Inkling-2-Mini`; fetch.sh then only verifies
   it.
@@ -438,7 +457,7 @@ one `ROOT/engine` holds now.
 
 | What | Pin |
 | --- | --- |
-| Recipe | jayleaton/inkling-2-mini-recipe `0ab3726` (public). Spark: `jschmied/TensorFold` `dc2ca8a1` + `patches/mia` 0001–0050 + `patches/mia-lane` 0001–0012, patched tree `e0f0358a`, profile `spark-mia-lane` (Mia's AI Lab's default plus the Compute Lane, armed by the engine for every thinking chat) |
+| Recipe | jayleaton/inkling-2-mini-recipe `v1.0.0` (`b53b4f5`) (public). Spark: `jschmied/TensorFold` `dc2ca8a1` + `patches/mia` 0001–0050 + `patches/mia-lane` 0001–0012, patched tree `e0f0358a`, profile `spark-mia-lane` (Mia's AI Lab's default plus the Compute Lane, armed by the engine for every thinking chat) |
 | Kit | the release the recipe carries in `kit/`: `e98657dd`, the recipe's `[kit] rev`, sha256 `9ecd0dd7…` |
 | Checkpoint | thinkingmachines/Inkling-2-Mini @ `7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6`: 13 files, 20,191,641,791 B; `model-00001-of-00001.safetensors` sha256 `65e60f51…` |
 | Drafter | incoai/Inkling-2-Mini-DFlash2 @ `4f9088ea66c21f2b99ed657d1941c306b03e84d2`: 3 files; `model.safetensors` sha256 `217980ab…` |

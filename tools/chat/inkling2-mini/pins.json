@@ -2,7 +2,8 @@
  "note": "Inkling 2 Mini on a Mac (Metal) and a DGX Spark (CUDA), both from one recipe: its public tree by commit (the recipe pins each engine's TensorFold, its patch series and the patched tree; recipe_engine is the [engine.NAME] fetch.sh prepares), the TensorFold recipe kit release that tree carries in kit/ by the [kit] rev it names and its sha256 (kit/recipe checks it before every run), and every checkpoint and drafter file by size and sha256 (tools/install/hf_pinned.py manifests). Nothing needs credentials.",
  "recipe": {
   "repo": "https://github.com/jayleaton/inkling-2-mini-recipe.git",
-  "commit": "0ab3726529fbce95ac0333873dc38560985ccbc9"
+  "tag": "v1.0.0",
+  "commit": "b53b4f581640b0430627d7a9db80ee64519cb226"
  },
  "kit": {
   "commit": "e98657ddfadecf099511c2b888268c4c5369a671",
@@ -35,7 +36,39 @@
    },
    "patches": "patches/mia 0001-0050 (Mia's AI Lab's recipe v3.5) + patches/mia-lane 0001-0012 (the Compute Lane)",
    "drafter": "incoai/Inkling-2-Mini-DFlash2",
-   "nvcc": "13.2 or later (Mia's AI Lab's native FP4/FP8 decode)"
+   "nvcc": "cuda_toolkit below (13.2 or later: Mia's AI Lab's native FP4/FP8 decode)"
+  }
+ },
+ "cuda_toolkit": {
+  "base": "https://developer.download.nvidia.com/compute/cuda/redist",
+  "release": "13.3.1",
+  "platform": "linux-sbsa",
+  "components": {
+   "cuda_nvcc": [
+    "cuda_nvcc/linux-sbsa/cuda_nvcc-linux-sbsa-13.3.73-archive.tar.xz",
+    27195068,
+    "87044b338bf1cb062512c4bc790dd24d1c61b043119b5743f583128a954474a8"
+   ],
+   "cuda_crt": [
+    "cuda_crt/linux-sbsa/cuda_crt-linux-sbsa-13.3.73-archive.tar.xz",
+    99224,
+    "d28e00e9455fac2c2defd6459a2dbcf118d13eb950646074290bc0d29e32a239"
+   ],
+   "cuda_cudart": [
+    "cuda_cudart/linux-sbsa/cuda_cudart-linux-sbsa-13.3.29-archive.tar.xz",
+    1567816,
+    "0cdd73d11885062daf3aa98ad4d7b8bd84f89b398be11f7054edea9ed31f597d"
+   ],
+   "libnvvm": [
+    "libnvvm/linux-sbsa/libnvvm-linux-sbsa-13.3.73-archive.tar.xz",
+    44319380,
+    "4bdb28ca53b714ae48887921f462a913b6806dd847978f8eba40434c85d1016f"
+   ],
+   "cccl": [
+    "cccl/linux-sbsa/cccl-linux-sbsa-13.3.3.4.1-archive.tar.xz",
+    1262188,
+    "c0dd608d18ff7014c5fe0d3b2c7d1a6b9b855ec6fcad1f379cc3315610d22635"
+   ]
   }
  },
  "checkpoint": {

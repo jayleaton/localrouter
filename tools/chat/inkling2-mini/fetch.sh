@@ -13,8 +13,9 @@
 #    --drafter incoai/Inkling-2-Mini-DFlash2 (HF_HUB_OFFLINE=1), and verified the same way;
 # 4. `recipe prepare --engine RECIPE_ENGINE ROOT/engine` from ROOT/recipe (pins.json: metal for metal, mia-lane for
 #    cuda): TensorFold at the recipe's pin with its patch series, built (metal: zig and xcrun, DEVELOPER_DIR; cuda: zig
-#    and nvcc 13.2 or later, NVCC default /usr/local/cuda/bin/nvcc), plus libtfgrammar from xgrammar, which the kit
-#    clones from GitHub at its pinned tag unless XGRAMMAR=DIR;
+#    and nvcc 13.2 or later: NVCC when it is that new, else pins.json's cuda_toolkit, NVIDIA's redistributable CUDA
+#    archives checked by sha256, installed user-local in ROOT/cuda by tools/install/cuda_redist.py, no sudo), plus
+#    libtfgrammar from xgrammar, which the kit clones from GitHub at its pinned tag unless XGRAMMAR=DIR;
 # 5. `recipe serve PROFILE ROOT/engine CHECKPOINT --dry-run` (mac for metal, spark-mia-lane for cuda): the server
 #    argv the recipe renders, saved as ROOT/serve-PROFILE.json. check_args.py holds a tool config's argv to it.
 # Idempotent and resumable: a checkout at its commit, a verified checkpoint (ROOT/PART.verified records the manifest
@@ -141,6 +142,19 @@ printf '%s' "$rev" > "$cache/refs/main.tmp"
 mv "$cache/refs/main.tmp" "$cache/refs/main"
 
 # 4. the engine
+# new_nvcc NVCC: it runs and is release 13.2 or later
+new_nvcc() {
+  local major minor
+  read -r major minor < <("$1" --version 2> /dev/null | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\),.*/\1 \2/p') || return 1
+  [ "$major" -gt 13 ] || { [ "$major" -eq 13 ] && [ "$minor" -ge 2 ]; }
+}
+if [ "$engine" = cuda ] && ! { [ -n "${NVCC:-}" ] && new_nvcc "$NVCC"; }; then
+  echo "fetch.sh: ${NVCC:-no NVCC} is not nvcc 13.2 or later: using pins.json's cuda_toolkit in $root/cuda"
+  jq .cuda_toolkit "$pins" > "$root/cuda.manifest.json.tmp" && mv "$root/cuda.manifest.json.tmp" "$root/cuda.manifest.json"
+  python3 -I "$here/../../install/cuda_redist.py" install "$root/cuda.manifest.json" "$root/cuda" ||
+    die "the pinned CUDA toolkit did not install in $root/cuda (above): the network, or a download that differs from the pins"
+  export NVCC=$root/cuda/bin/nvcc
+fi
 (cd "$recipe" && "$kit" prepare --engine "$recipe_engine" "$root/engine") ||
   die "recipe prepare --engine $recipe_engine failed (above): a missing toolchain, the network, or a build error"
 bin=$root/engine/$(pin ".engines.$engine.binary")
