@@ -42,6 +42,7 @@ render() {
       -e "s|@LABEL@|$LABEL|g" -e "s|@LOG@|$LOG|g" -e "s|@PYTHON@|$PYTHON|g" -e "s|@HF_HUB@|$HF_HUB|g" \
       -e "s|@CHAT_BIN@|$CHAT_BIN|g" -e "s|@INKLING_BIN@|$INKLING_BIN|g" \
       -e "s|@INKLING_MODEL@|$INKLING_MODEL|g" -e "s|@INKLING_DRAFTER@|$INKLING_DRAFTER|g" \
+      -e "s|@QWEN4_BIN@|$QWEN4_BIN|g" -e "s|@QWEN4_MODEL@|$QWEN4_MODEL|g" \
       -e "s|@DRAMA_ROOT@|$DRAMA_ROOT|g" -e "s|@DRAMA_MARKER@|$DRAMA_MARKER|g" \
       -e "s|@DRAMA_PORT@|$DRAMA_PORT|g" -e "s|@WHISPER@|$WHISPER|g" -e "s|@IMAGE_ROOT@|$IMAGE_ROOT|g" "$1"
 }
@@ -81,6 +82,10 @@ if [ "${CHECK_MODELS:-1}" = 1 ]; then
       "$INKLING_ROOT/serve-mac.json"
     config "$pairing" | python3 -I "$repo/tools/chat/inkling2-mini/check_args.py" - "$INKLING_ROOT/serve-mac.json" ||
       die "Inkling-2-Mini: config.json.in or env.sh serves another argv than the recipe (above): rerun the inkling step, or align them"
+  fi
+  if wanted qwen4-35b-a3b; then # tools/chat/qwen4-35b: the locally built engine and its grammar library, the checkpoint
+    have qwen4-35b-a3b "$QWEN4_BIN" "$(dirname "$(dirname "$QWEN4_BIN")")/lib/libtfgrammar.dylib" \
+      "$QWEN4_MODEL/ngram_embedding.safetensors" "$QWEN4_ROOT/checkpoint.verified"
   fi
   if wanted fishaudio/drama-3; then
     have fishaudio/drama-3 "$DRAMA_ROOT" "$DRAMA_MARKER"

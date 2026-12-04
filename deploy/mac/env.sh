@@ -19,6 +19,11 @@ INKLING_ROOT=${INKLING_ROOT:-$J/inkling2-mini}
 INKLING_BIN=${INKLING_BIN:-$INKLING_ROOT/engine/zig-out/native/bin/tensorfold-native}
 INKLING_MODEL=${INKLING_MODEL:-$HOME/models/hf/Inkling-2-Mini}
 INKLING_DRAFTER=${INKLING_DRAFTER:-incoai/Inkling-2-Mini-DFlash2}
+# Qwen4 35B-A3B (tools/chat/qwen4-35b): fetch-macos.sh's root and the checkpoint, and QWEN4_BIN, a locally built
+# TensorFold with Qwen4 EXL3 Metal support (not fetched: its source is not public; setup-macos.sh --engine checks it).
+QWEN4_ROOT=${QWEN4_ROOT:-$J/qwen4-35b}
+QWEN4_MODEL=${QWEN4_MODEL:-$HOME/models/Qwen4-35B-A3B-EXL3}
+QWEN4_BIN=${QWEN4_BIN:-$QWEN4_ROOT/engine/zig-out/native/bin/tensorfold-native}
 DRAMA_ROOT=${DRAMA_ROOT:-$J/qualify-drama3/root}
 DRAMA_MARKER=${DRAMA_MARKER:-$J/qualify-drama3/drama3-macos-qualification.json}
 DRAMA_PORT=${DRAMA_PORT:-$((PORT + 10603))}   # the Drama 3 server, on 127.0.0.1

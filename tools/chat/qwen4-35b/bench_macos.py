@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""Qwen4-35B-A3B (EXL3, TensorFold Metal) on macOS: measures the qwen4-35b-a3b chat tool through LocalRouter, records
+the numbers with the engine commit and renders them into docs/dev/CHAT.md. Standard library only.
+
+    python3 -I bench_macos.py daemon --bin LOCALROUTER --config CONFIG --out OUT [--port 8191] [--idle-ttl-s 30]
+                                     [--long] [--write-baseline] [--record]
+    python3 -I bench_macos.py record --run OUT
+    python3 -I bench_macos.py doc
+
+daemon  starts `LOCALROUTER serve` with this tool alone (its own config and data under OUT, pairing required, PORT on
+        127.0.0.1) and makes a device token with that binary's `pair token`. Then, with the token: a request without
+        it must be refused (401); /v1/models lists the tool as chat, unloaded; MCP `load_model` loads it (timed) and
+        MCP `chat` answers; prompts.json whole twice and streamed once, checked against each prompt's expectations,
+        whole = whole, stream = whole and whole = baseline-macos.json; speed, streamed, reasoning off, every prompt
+        cold (a unique first line): code at 512 tokens, document summaries at ~2.5k and ~8k prompt tokens (--long: also
+        ~28k), and a cached next turn of the ~2.5k conversation; idle unload: the tool's idle_ttl_s is set to
+        IDLE_TTL_S in this daemon's config, and after the last request the tool must go to `unloaded` with its server
+        gone. Last, SIGTERM to the daemon: no server may be left. Memory, every 0.5 s while the model is loaded: the
+        server's phys_footprint (and rusage lifetime maximum), its RSS, which counts the n-gram table's memory-mapped
+        file pages it touched, and the host's wired memory over its value before the load. Wrap the run in the host's
+        GPU lock; it touches nothing outside OUT and the server it starts.
+        --write-baseline saves this run's whole replies as baseline-macos.json (the engine commit in it) before the
+        baseline check. --record also runs `record --run OUT` when every check passed.
+record  results-macos.json from a finished daemon run (the engine binary's sha256 and git commit, the host, memory,
+        speed, the booking that peak suggests against config.macos.example.json's resident_bytes), then `doc`.
+doc     renders results-macos.json into docs/dev/CHAT.md between its qwen4-35b-a3b bench markers.
+
+Speed: decode tok/s is (completion tokens - 1) / (wall - TTFT) of a stream; prompt sizes are the server's prompt_tokens
+(the documents are sized at 4 characters a token, the real count is 10 to 25% more or less).
+"""
+
+import argparse
+import ctypes
+import glob
+import hashlib
+import http.client
+import json
+import math
+import os
+import platform
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))  # tools/chat, for qualify_lib (-I leaves the script's directory off sys.path)
+import qualify_lib as ql  # noqa: E402
+from qualify_lib import FIELDS, Fail, chat, expectation, read_json, run_prompts, tail, write_json  # noqa: E402
+
+REPO = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
+TOOL = "qwen4-35b-a3b"
+PROMPTS = os.path.join(HERE, "prompts.json")
+PINS = os.path.join(HERE, "pins-macos.json")
+BASELINE = os.path.join(HERE, "baseline-macos.json")
+RESULTS = os.path.join(HERE, "results-macos.json")
+EXAMPLE = os.path.join(HERE, "config.macos.example.json")  # its resident_bytes is the booking the results are held to
+DOC = os.path.join(REPO, "docs", "dev", "CHAT.md")
+BEGIN, END = "<!-- qwen4-35b-a3b bench: begin (bench_macos.py doc writes this block) -->", "<!-- qwen4-35b-a3b bench: end -->"
+GIB = 1 << 30
+CHARS_PER_TOKEN = 4
+MARGIN = int(1.5 * GIB)  # booked above the measured peak
+STEP = GIB // 4          # the booking is rounded up to this
+
+# ── memory (macOS) ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+RUSAGE_INFO_V4, RI_PHYS_FOOTPRINT, RI_LIFETIME_MAX_PHYS_FOOTPRINT = 4, 7, 28
+
+
+def footprint(pid):
+    """(phys_footprint, lifetime max phys_footprint) in bytes: Metal buffers count, clean file-backed pages do not."""
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    raw = (ctypes.c_uint8 * (16 + 8 * 64))()
+    if lib.proc_pid_rusage(int(pid), RUSAGE_INFO_V4, ctypes.byref(raw)) != 0:
+        return None, None
+    vals = (ctypes.c_uint64 * 64).from_buffer(raw, 16)
+    return int(vals[RI_PHYS_FOOTPRINT]), int(vals[RI_LIFETIME_MAX_PHYS_FOOTPRINT])
+
+
+def rss(pid):
+    r = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True)
+    return int(r.stdout.strip()) * 1024 if r.stdout.strip().isdigit() else None
+
+
+def wired():
+    out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
+    page = int(out.split("page size of ")[1].split()[0])
+    for line in out.splitlines():
+        if line.startswith("Pages wired down:"):
+            return int(line.split(":")[1].strip().rstrip(".")) * page
+    return None
+
+
+class Sampler(threading.Thread):
+    """Every 0.5 s: the server's footprint and RSS, and the host's wired memory over `wired0`."""
+
+    def __init__(self, pid, path, wired0):
+        super().__init__(daemon=True)
+        self.pid, self.path, self.wired0, self.stop = pid, path, wired0, threading.Event()
+        self.peak = {"footprint": 0, "rss": 0, "wired_delta": 0}
+
+    def run(self):
+        with open(self.path, "a") as f:
+            while not self.stop.is_set():
+                cur, _ = footprint(self.pid)
+                r, w = rss(self.pid), wired()
+                wd = w - self.wired0 if w is not None and self.wired0 is not None else None
+                for k, v in (("footprint", cur), ("rss", r), ("wired_delta", wd)):
+                    if v is not None:
+                        self.peak[k] = max(self.peak[k], v)
+                f.write(f"{time.time():.3f} {cur} {r} {wd}\n")
+                f.flush()
+                self.stop.wait(0.5)
+
+
+def descendants(pid):
+    """Every process below pid (ps, one pass)."""
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
+    kids = {}
+    cmd = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            kids.setdefault(int(parts[1]), []).append(int(parts[0]))
+            cmd[int(parts[0])] = parts[2] if len(parts) > 2 else ""
+    found, todo = [], [pid]
+    while todo:
+        for k in kids.get(todo.pop(), []):
+            found.append((k, cmd[k]))
+            todo.append(k)
+    return found
+
+
+def server_pid(daemon_pid, binary):
+    return next((p for p, c in descendants(daemon_pid) if c.startswith(binary + " serve")), None)
+
+
+# ── HTTP with the device token ──────────────────────────────────────────────────────────────────────────────────────
+
+def request(port, method, path, body=None, timeout=60, auth=True):
+    headers = dict(ql.HEADERS) if auth else {}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        headers["Accept"] = "application/json, text/event-stream"
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        c.request(method, path, body=None if body is None else json.dumps(body).encode(), headers=headers)
+        r = c.getresponse()
+        return r.status, r.read()
+    finally:
+        c.close()
+
+
+def mcp_call(port, name, arguments, timeout):
+    """One MCP tools/call over POST /mcp: its status, text and how long it took."""
+    t0 = time.monotonic()
+    status, data = request(port, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                                  "params": {"name": name, "arguments": arguments}}, timeout)
+    rec = {"status": status, "wall_s": round(time.monotonic() - t0, 3)}
+    try:
+        text = data.decode()
+        if text.lstrip().startswith(("event:", "data:")):
+            text = next(ln[5:].strip() for ln in text.splitlines() if ln.startswith("data:"))
+        result = json.loads(text).get("result") or {}
+    except (ValueError, StopIteration) as e:
+        rec["error"] = f"{type(e).__name__}: {data[:512]!r}"
+        return rec
+    rec["is_error"] = bool(result.get("isError"))
+    rec["text"] = "".join(c.get("text", "") for c in result.get("content") or [])[:2000]
+    return rec
+
+
+def tool_entry(port):
+    status, data = request(port, "GET", "/v1/tools")
+    if status != 200:
+        raise Fail(f"GET /v1/tools: {status} {data[:300]!r}")
+    return next((e for e in json.loads(data).get("data") or [] if e.get("id") == TOOL), {})
+
+
+# ── the suite ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def document(n_tokens, salt):
+    """Real prose (this repository's docs) of about n_tokens, after a unique first line so no prompt cache applies."""
+    files = [os.path.join(REPO, "README.md")] + sorted(glob.glob(os.path.join(REPO, "docs", "**", "*.md"), recursive=True))
+    parts, want = [f"Document {salt}.\n"], n_tokens * CHARS_PER_TOKEN
+    size = len(parts[0])
+    while size < want:
+        for path in files:
+            with open(path, errors="replace") as f:
+                parts.append(f.read()[: want - size])
+            size += len(parts[-1])
+            if size >= want:
+                break
+    return "".join(parts)
+
+
+NO_THINK = {"temperature": 0, "seed": 7, "chat_template_kwargs": {"enable_thinking": False},
+            "stream_options": {"include_usage": True}}
+CODE = ("Write a complete, well commented Python module implementing a thread-safe LRU cache with a TTL per entry, "
+        "a decorator that memoizes a function with it, and unittest tests covering eviction, expiry and concurrency.")
+SUMMARY = "Summarize the document above as a detailed bulleted list, one bullet per section, in plain English."
+SPEED_KEYS = ("prompt_tokens", "cached_tokens", "completion_tokens", "finish_reason", "ttft_s", "wall_s",
+              "decode_tok_s", "prefill_tok_s")
+
+
+def speed_case(port, label, messages, max_tokens, out_dir, timeout):
+    body = dict(NO_THINK, model=TOOL, messages=messages, max_tokens=max_tokens, stream=True)
+    rec = chat(port, body, timeout, os.path.join(out_dir, f"{label}.sse"))
+    ttft, n = rec.get("ttft_s"), rec.get("completion_tokens")
+    if ttft and n and rec["wall_s"] > ttft:
+        rec["decode_tok_s"] = round((n - 1) / (rec["wall_s"] - ttft), 1)
+    if ttft and rec.get("prompt_tokens"):
+        rec["prefill_tok_s"] = round((rec["prompt_tokens"] - (rec.get("cached_tokens") or 0)) / ttft, 1)
+    short = {k: rec.get(k) for k in ("status", "error") + SPEED_KEYS}
+    print(f"{label}: {json.dumps(short)}", flush=True)
+    if rec.get("error"):
+        raise Fail(f"{label}: {rec['error']}")
+    return short
+
+
+def speed(port, out_dir, timeout, salt, long):
+    os.makedirs(out_dir, exist_ok=True)
+    res = {"code_512": speed_case(port, "code_512", [{"role": "user", "content": f"[{salt}] {CODE}"}], 512, out_dir,
+                                  timeout)}
+    for k in (2.5, 8) + ((28,) if long else ()):
+        tag = f"{k:g}k"
+        msgs = [{"role": "user", "content": f"{document(int(k * 1000), f'{salt}-{tag}')}\n\n{SUMMARY}"}]
+        res[f"doc_{tag}"] = speed_case(port, f"doc_{tag}", msgs, 256, out_dir, timeout)
+        if k == 2.5:  # the same conversation's next turn: all but the new question from the prompt cache
+            with open(os.path.join(out_dir, f"doc_{tag}.sse"), "rb") as f:
+                reply = "".join((json.loads(line[6:])["choices"] or [{}])[0].get("delta", {}).get("content") or ""
+                                for line in f if line.startswith(b"data: {"))
+            msgs += [{"role": "assistant", "content": reply},
+                     {"role": "user", "content": "Which section of the document is the longest? Answer in one sentence."}]
+            res[f"next_turn_{tag}"] = speed_case(port, f"next_turn_{tag}", msgs, 64, out_dir, timeout)
+    return res
+
+
+def features(port, out_dir, timeout, write_baseline, engine):
+    runs = {}
+    run_prompts(port, TOOL, PROMPTS, ("whole1", "whole2", "stream"), timeout, out_dir, runs)
+    prompts = read_json(PROMPTS)["prompts"]
+    if write_baseline:
+        write_json(BASELINE, {
+            "notes": ["The Mac reference baseline (CONTRIBUTING.md, engine correctness): this Mac's greedy replies to "
+                      "prompts.json (temperature 0, seed 7) on the engine below, through LocalRouter. Written by "
+                      "bench_macos.py daemon --write-baseline; every later run is compared against it. A new engine "
+                      "commit that changes a reply needs a deliberate new baseline."],
+            "engine": {k: engine.get(k) for k in ("description", "commit", "binary_sha256")},
+            "checkpoint": {k: read_json(PINS)["checkpoint"][k] for k in ("repo", "revision")},
+            "device": engine.get("chip"), "backend": "metal",
+            "prompts": {p["id"]: {f: runs[p["id"]]["whole1"].get(f) for f in FIELDS} for p in prompts}})
+        print(f"features: wrote {BASELINE}", flush=True)
+    baseline = read_json(BASELINE).get("prompts") if os.path.exists(BASELINE) else None
+    checks = []
+    for p in prompts:
+        r = runs[p["id"]]
+        for label, rec in r.items():
+            checks.append({"check": f"{p['id']} {label} ok", "pass": not rec.get("error"), "detail": rec.get("error")})
+            for kind, want in (p.get("expect") or {}).items():
+                checks.append({"check": f"{p['id']} {label} {kind}", "pass": expectation(kind, want, rec)})
+        for f in FIELDS:
+            checks.append({"check": f"{p['id']} whole1 = whole2 {f}", "pass": r["whole1"].get(f) == r["whole2"].get(f)})
+            checks.append({"check": f"{p['id']} stream = whole {f}", "pass": r["stream"].get(f) == r["whole1"].get(f)})
+        checks.append({"check": f"{p['id']} stream [DONE]", "pass": bool(r["stream"].get("done"))})
+        want = (baseline or {}).get(p["id"])
+        if want is not None:
+            for f in FIELDS:
+                checks.append({"check": f"{p['id']} whole1 = Mac baseline {f}", "pass": r["whole1"].get(f) == want[f]})
+    failed = [c for c in checks if not c["pass"]]
+    print(f"features: {len(checks) - len(failed)}/{len(checks)} checks pass"
+          f"{'' if baseline else ' (no baseline-macos.json yet)'}", flush=True)
+    for c in failed:
+        print(f"  FAIL {c['check']} {c.get('detail') or ''}", flush=True)
+    return {"runs": runs, "checks": len(checks), "baseline": bool(baseline), "failed": [c["check"] for c in failed]}
+
+
+def engine_info(binary):
+    """What the server binary is: its sha256, --version and, when it sits in a git checkout, the commit."""
+    info = {"description": read_json(PINS)["engine"]["description"], "binary_sha256": ql.sha256_file(binary)}
+    r = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=60)
+    info["version"] = (r.stdout or r.stderr).strip()
+    top = subprocess.run(["git", "-C", os.path.dirname(binary), "rev-parse", "HEAD"], capture_output=True, text=True)
+    if top.returncode == 0:
+        info["commit"] = top.stdout.strip()
+        dirty = subprocess.run(["git", "-C", os.path.dirname(binary), "status", "--porcelain", "--untracked-files=no"],
+                               capture_output=True, text=True).stdout.strip()
+        info["dirty"] = bool(dirty)
+    caps = subprocess.run([binary, "capabilities", "--json"], capture_output=True, text=True, timeout=60)
+    try:
+        info["chip"] = json.loads(caps.stdout).get("chip")
+    except ValueError:
+        pass
+    return info
+
+
+def host_info():
+    mem = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout)
+    chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
+    return {"chip": chip, "memory_gib": round(mem / GIB), "macos": platform.mac_ver()[0]}
+
+
+def daemon(args):
+    cfg = read_json(args.config)
+    tool = next((t for t in cfg.get("tools") or [] if t.get("id") == TOOL), None)
+    if tool is None:
+        raise SystemExit(f"bench_macos.py: {args.config} has no tool {TOOL}")
+    binary = tool["options"]["server"][0]
+    data = os.path.join(args.out, "data")
+    os.makedirs(data)
+    t = dict(tool, idle_ttl_s=args.idle_ttl_s)
+    t.pop("qualification", None)
+    dcfg = {"host": "127.0.0.1", "port": args.port, "data_dir": data, "reserve_bytes": 3 * GIB,
+            "pairing": {"required": True}, "defaults": {"chat_completion": TOOL}, "tools": [t]}
+    cpath = os.path.join(args.out, "daemon-config.json")
+    write_json(cpath, dcfg)
+    res = {"mode": "daemon", "tool": TOOL, "error": None, "idle_ttl_s": args.idle_ttl_s, "configured": {
+        "resident_bytes": tool.get("resident_bytes"), "server": tool["options"]["server"][1:]},
+        "engine": engine_info(binary), "host": host_info(), "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    tok = subprocess.run([args.bin, "pair", "token", "bench", "--scopes", "inference,read,manage", "--config", cpath,
+                          "--data", data], capture_output=True, text=True)
+    if tok.returncode != 0 or not tok.stdout.strip():
+        raise SystemExit(f"bench_macos.py: pair token failed: {tok.stderr.strip()}")
+    ql.HEADERS["Authorization"] = "Bearer " + tok.stdout.strip().splitlines()[0]
+    argv = [args.bin, "serve", "--config", cpath, "--host", "127.0.0.1", "--port", str(args.port), "--data", data]
+    res["argv"] = argv
+    timeout = int(t.get("load_timeout_s") or 900) + int(t.get("generate_timeout_s") or 600)
+    p = sampler = pid = None
+    try:
+        with open(os.path.join(args.out, "daemon.log"), "wb") as errf:
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errf)
+        line = p.stdout.readline().decode(errors="replace").strip()
+        if not line.startswith("localrouter listening on http://"):
+            raise Fail(f"unexpected first stdout line {line!r}; daemon.log:\n{tail(os.path.join(args.out, 'daemon.log'))}")
+        port = args.port
+        status, _ = request(port, "GET", "/v1/models", auth=False)
+        res["unpaired_status"] = status
+        if status != 401:
+            raise Fail(f"/v1/models without the token answered {status}, not 401: pairing is not enforced")
+        status, body = request(port, "GET", "/v1/models")
+        entry = next((m for m in json.loads(body).get("data") or [] if m.get("id") == TOOL), None)
+        res["models_entry"] = entry
+        if not (entry and entry.get("kind") == "chat" and "chat_completion" in (entry.get("capabilities") or [])):
+            raise Fail(f"/v1/models does not list {TOOL} as chat: {body[:500]!r}")
+        res["state_before"] = tool_entry(port).get("state")
+        if res["state_before"] != "unloaded":
+            raise Fail(f"{TOOL} is {res['state_before']} before any request, not unloaded")
+        w0 = wired()
+        res["wired_before"] = w0
+        t0 = time.monotonic()
+        res["mcp_load_model"] = mcp_call(port, "load_model", {"model": TOOL}, timeout)
+        if res["mcp_load_model"].get("error") or res["mcp_load_model"].get("is_error"):
+            raise Fail(f"load_model failed: {res['mcp_load_model']}")
+        # load_model may answer while the model loads: the load ends when the tool is ready (its server's /health)
+        while (state := tool_entry(port).get("state")) not in ql.LOADED:
+            if state in ("error", "failed", "unloaded") or time.monotonic() - t0 > int(t.get("load_timeout_s") or 900):
+                raise Fail(f"{TOOL} is {state} after load_model: {res['mcp_load_model']}")
+            time.sleep(0.25)
+        res["load_s"] = round(time.monotonic() - t0, 2)
+        pid = server_pid(p.pid, binary)
+        if pid is None:
+            raise Fail(f"no server after load_model: {res['mcp_load_model']}")
+        res["server_pid"] = pid
+        res["footprint_loaded"], _ = footprint(pid)
+        res["rss_loaded"], res["wired_delta_loaded"] = rss(pid), wired() - w0
+        sampler = Sampler(pid, os.path.join(args.out, "memory.log"), w0)
+        sampler.start()
+        print(f"loaded in {res['load_s']} s: footprint {res['footprint_loaded'] / GIB:.2f} GiB", flush=True)
+        res["mcp_chat"] = mcp_call(port, "chat", {"prompt": "Three facts about Canberra.", "reasoning": False,
+                                                  "max_tokens": 200}, timeout)
+        if res["mcp_chat"].get("error") or res["mcp_chat"].get("is_error") or "Canberra" not in res["mcp_chat"]["text"]:
+            raise Fail(f"MCP chat failed: {res['mcp_chat']}")
+        res["features"] = features(port, os.path.join(args.out, "features"), timeout, args.write_baseline, res["engine"])
+        res["speed"] = speed(port, os.path.join(args.out, "speed"), timeout, str(time.time_ns()), args.long)
+        _, res["footprint_lifetime_max"] = footprint(pid)
+        sampler.stop.set()
+        sampler.join()
+        res["peak"] = dict(sampler.peak, footprint=max(sampler.peak["footprint"], res["footprint_lifetime_max"] or 0))
+        sampler = None
+        # Idle unload: nothing more is sent; the daemon must unload the tool idle_ttl_s after the last job.
+        t_last = time.monotonic()
+        deadline = t_last + args.idle_ttl_s + 90
+        state = None
+        while time.monotonic() < deadline:
+            state = tool_entry(port).get("state")
+            if state == "unloaded":
+                break
+            time.sleep(1)
+        gone_s = round(time.monotonic() - t_last, 1)
+        time.sleep(1)
+        alive = server_pid(p.pid, binary)
+        res["idle_unload"] = {"state": state, "after_s": gone_s, "server_left": alive,
+                              "resident_bytes": tool_entry(port).get("resident_bytes")}
+        print(f"idle unload: {json.dumps(res['idle_unload'])}", flush=True)
+        if state != "unloaded" or alive:
+            raise Fail(f"the tool did not unload when idle: {res['idle_unload']}")
+    except SystemExit:
+        res["error"] = "terminated (SIGTERM)"
+        raise
+    except Exception as e:
+        res["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        if sampler is not None:
+            sampler.stop.set()
+            sampler.join()
+            res["peak"] = sampler.peak
+        if p is not None:
+            res["stop"] = ql.stop_process(p, ql.STOP_GRACE_S)
+        time.sleep(2)
+        res["left_running"] = [c for _, c in descendants(p.pid)] if p is not None and p.poll() is None else []
+        if pid is not None and footprint(pid)[0] is not None:
+            res["left_running"].append(f"server pid {pid}")
+        write_json(os.path.join(args.out, "bench.json"), res)
+    ok = not res["error"] and not res.get("features", {}).get("failed") and not res["left_running"]
+    print(json.dumps({"error": res["error"], "features_failed": res.get("features", {}).get("failed"),
+                      "left_running": res["left_running"]}), flush=True)
+    if ok and args.record:
+        record_run(args.out)
+    return 0 if ok else 1
+
+
+# ── results and the doc ──────────────────────────────────────────────────────────────────────────────────────────────
+
+def booking(peak_bytes):
+    return int(math.ceil((peak_bytes + MARGIN) / STEP) * STEP)
+
+
+def record_run(out):
+    run = read_json(os.path.join(out, "bench.json"))
+    if run.get("error") or run.get("features", {}).get("failed") or run.get("left_running"):
+        raise SystemExit(f"bench_macos.py: {out} did not pass: nothing recorded")
+    peak = run["peak"]
+    peak_bytes = max(peak["footprint"], peak["wired_delta"])
+    g = lambda b: round(b / GIB, 2) if b is not None else None  # noqa: E731
+    res = {
+        "notes": ["Written by tools/chat/qwen4-35b/bench_macos.py record from a daemon run (bench.json); "
+                  "`bench_macos.py doc` renders it into docs/dev/CHAT.md."],
+        "measured_at": run["started_at"], "host": run["host"],
+        "engine": {k: run["engine"].get(k) for k in ("description", "version", "commit", "dirty", "binary_sha256")},
+        "checkpoint": {k: read_json(PINS)["checkpoint"][k] for k in ("repo", "revision")},
+        "server_flags": run["configured"]["server"][2:],
+        "through": "LocalRouter (localrouter serve, pairing required, this tool alone)",
+        "load_s": run["load_s"],
+        "memory_gib": {"footprint_loaded": g(run["footprint_loaded"]), "footprint_peak": g(peak["footprint"]),
+                       "wired_delta_loaded": g(run["wired_delta_loaded"]), "wired_delta_peak": g(peak["wired_delta"]),
+                       "rss_loaded": g(run["rss_loaded"]), "rss_peak": g(peak["rss"])},
+        "booking": {"measured_peak_bytes": peak_bytes, "margin_bytes": MARGIN, "suggested_resident_bytes":
+                    booking(peak_bytes), "configured_resident_bytes": read_json(EXAMPLE)["tools"][0]["resident_bytes"]},
+        "features": f"{run['features']['checks']} of {run['features']['checks']}",
+        "baseline": run["features"]["baseline"],
+        "speed": run["speed"],
+        "idle_unload": dict(run["idle_unload"], idle_ttl_s=run["idle_ttl_s"]),
+        "stop": run.get("stop"),
+    }
+    write_json(RESULTS, res)
+    print(f"record: wrote {RESULTS}", flush=True)
+    b = res["booking"]
+    if (b["configured_resident_bytes"] or 0) < b["measured_peak_bytes"]:
+        print(f"record: WARNING: the configured resident_bytes {b['configured_resident_bytes']} is under the measured "
+              f"peak {peak_bytes}: book {b['suggested_resident_bytes']}", flush=True)
+    update_doc()
+
+
+def render(r):
+    s, m, b = r["speed"], r["memory_gib"], r["booking"]
+    commit = (r["engine"].get("commit") or "unknown")[:10] + (" (dirty)" if r["engine"].get("dirty") else "")
+    row = lambda k: s.get(k) or {}  # noqa: E731
+    lines = [
+        f"Measured {r['measured_at'][:10]} on {r['host']['chip']} ({r['host']['memory_gib']} GiB, macOS "
+        f"{r['host']['macos']}), engine commit `{commit}` (`{r['engine']['version']}`, binary sha256 "
+        f"`{r['engine']['binary_sha256'][:12]}…`), {r['checkpoint']['repo']} @ `{r['checkpoint']['revision'][:12]}`, "
+        f"through {r['through']}; flags `{' '.join(r['server_flags'])}`. Greedy, reasoning off, every speed prompt cold.",
+        "",
+        "| | |",
+        "| --- | --- |",
+        f"| Load (MCP `load_model`, warm page cache) | {r['load_s']:.1f} s |",
+        f"| `phys_footprint` loaded / peak | {m['footprint_loaded']} / **{m['footprint_peak']} GiB** |",
+        f"| Host wired memory over its value before the load, loaded / peak | {m['wired_delta_loaded']} / "
+        f"{m['wired_delta_peak']} GiB |",
+        f"| RSS loaded / peak (counts the n-gram table's touched, file-backed pages) | {m['rss_loaded']} / {m['rss_peak']} GiB |",
+        f"| Decode, code, 512 tokens | **{row('code_512').get('decode_tok_s')} tok/s** |",
+    ]
+    for k in ("2.5k", "8k", "28k"):
+        d = row(f"doc_{k}")
+        if d:
+            lines.append(f"| Document summary at {d.get('prompt_tokens'):,} prompt tokens | TTFT {d.get('ttft_s')} s "
+                         f"(prefill {d.get('prefill_tok_s'):,} tok/s), decode {d.get('decode_tok_s')} tok/s |")
+    n = row("next_turn_2.5k")
+    if n:
+        lines.append(f"| Next turn of that ~2.5k conversation | TTFT {n.get('ttft_s')} s, `cached_tokens` "
+                     f"{n.get('cached_tokens'):,} of {n.get('prompt_tokens'):,} |")
+    i = r["idle_unload"]
+    lines += [
+        f"| prompts.json (whole twice, streamed once; = baseline-macos.json) | {r['features']} checks pass |",
+        f"| Idle unload (`idle_ttl_s` {i['idle_ttl_s']} for the run) | `{i['state']}` {i['after_s']} s after the last "
+        f"reply, server gone |",
+        f"| `resident_bytes` | {b['configured_resident_bytes']:,} ({b['configured_resident_bytes'] / GIB:.2f} GiB): "
+        f"the measured peak {b['measured_peak_bytes'] / GIB:.2f} GiB plus {b['margin_bytes'] / GIB:g} GiB, rounded up "
+        f"to 0.25 GiB |",
+    ]
+    return "\n".join(lines)
+
+
+def update_doc():
+    r = read_json(RESULTS)
+    with open(DOC) as f:
+        text = f.read()
+    if BEGIN not in text or END not in text:
+        raise SystemExit(f"bench_macos.py: {DOC} has no qwen4-35b-a3b bench markers")
+    head, rest = text.split(BEGIN, 1)
+    _, tail_ = rest.split(END, 1)
+    new = f"{head}{BEGIN}\n{render(r)}\n{END}{tail_}"
+    if new != text:
+        with open(DOC + ".tmp", "w") as f:
+            f.write(new)
+        os.replace(DOC + ".tmp", DOC)
+    print(f"doc: {DOC} {'updated' if new != text else 'unchanged'}", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="mode", required=True)
+    d = sub.add_parser("daemon")
+    d.add_argument("--bin", required=True)
+    d.add_argument("--config", required=True)
+    d.add_argument("--out", required=True)
+    d.add_argument("--port", type=int, default=8191)
+    d.add_argument("--idle-ttl-s", type=int, default=30)
+    d.add_argument("--long", action="store_true")
+    d.add_argument("--write-baseline", action="store_true")
+    d.add_argument("--record", action="store_true")
+    r = sub.add_parser("record")
+    r.add_argument("--run", required=True)
+    sub.add_parser("doc")
+    args = ap.parse_args()
+    if args.mode == "record":
+        record_run(args.run)
+        return 0
+    if args.mode == "doc":
+        update_doc()
+        return 0
+    args.out = os.path.abspath(args.out)
+    os.makedirs(args.out, exist_ok=True)
+    if os.listdir(args.out):
+        sys.exit(f"bench_macos.py: {args.out} is not empty: give each run a new OUT")
+    signal.signal(signal.SIGTERM, ql.on_term)
+    return daemon(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,79 @@
+{
+ "notes": [
+  "The Mac reference baseline (CONTRIBUTING.md, engine correctness): this Mac's greedy replies to prompts.json (temperature 0, seed 7) on the engine below, through LocalRouter. Written by bench_macos.py daemon --write-baseline; every later run is compared against it. A new engine commit that changes a reply needs a deliberate new baseline."
+ ],
+ "engine": {
+  "description": "a TensorFold build with Qwen4 EXL3 Metal support",
+  "commit": "96277aaa4423f4a06a740779788e9c7ba76481e7",
+  "binary_sha256": "2656e0bbef6f3eacf37f95f92957769e2d12db1201d3d1ca4f0bea872f7a0bff"
+ },
+ "checkpoint": {
+  "repo": "jayleaton/Qwen4-35B-A3B-EXL3",
+  "revision": "b1234ee8328f5f520ae61739d8c7a1b5c5c2c56b"
+ },
+ "device": "apple-m5",
+ "backend": "metal",
+ "prompts": {
+  "P1": {
+   "content": "The capital of Australia is Canberra, a city in the Australian Capital Territory that was purpose-built as a compromise between Sydney and Melbourne when federation in 1901.",
+   "reasoning_content": "The user asks a simple factual question: capital of Australia. Answer in one sentence.",
+   "tool_calls": [],
+   "finish_reason": "stop",
+   "completion_tokens": 53
+  },
+  "P2": {
+   "content": "**215**",
+   "reasoning_content": "From 09:40 to 13:15.\n\n09:40 to 13:40 would be 4 hours = 240 minutes. 13:15 is 25 minutes before 13:40, so 240 - 25 = 215 minutes.\n\nCheck: 09:40 to 13:15 = 3 hours 35 minutes = 215 minutes. Yes.",
+   "tool_calls": [],
+   "finish_reason": "stop",
+   "completion_tokens": 115
+  },
+  "P3": {
+   "content": "Red, Green, Blue",
+   "reasoning_content": "",
+   "tool_calls": [],
+   "finish_reason": "stop",
+   "completion_tokens": 6
+  },
+  "P4": {
+   "content": "",
+   "reasoning_content": "",
+   "tool_calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"city\":\"Lisbon\"}"
+    }
+   ],
+   "finish_reason": "tool_calls",
+   "completion_tokens": 28
+  },
+  "P5": {
+   "content": "The current weather in Paris is **18\u00b0C (64\u00b0F)** with **light rain**. \n\nYou might want to grab an umbrella if you're heading out!",
+   "reasoning_content": "",
+   "tool_calls": [],
+   "finish_reason": "stop",
+   "completion_tokens": 35
+  },
+  "P6": {
+   "content": "{\n  \"city\": \"Tokyo\",\n  \"country\": \"Japan\",\n  \"population_millions\": 13.96\n}",
+   "reasoning_content": "",
+   "tool_calls": [],
+   "finish_reason": "stop",
+   "completion_tokens": 34
+  },
+  "P7": {
+   "content": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ",
+   "reasoning_content": "",
+   "tool_calls": [],
+   "finish_reason": "stop",
+   "completion_tokens": 37
+  },
+  "P8": {
+   "content": "Row 43 (bin H-791, aisle 2, shelf 4) holds the most units at 199 spring washers.",
+   "reasoning_content": "",
+   "tool_calls": [],
+   "finish_reason": "stop",
+   "completion_tokens": 34
+  }
+ }
+}
