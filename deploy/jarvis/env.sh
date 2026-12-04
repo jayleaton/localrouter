@@ -11,8 +11,8 @@ UNIT=${UNIT:-localrouter-jarvis}
 CHAT_ROOT=${CHAT_ROOT:-$J/qualify-chat/root}
 CHAT_MARKER=${CHAT_MARKER:-$J/qualify-chat/qwen38-27b-qualification.json}
 DRAMA_ROOT=${DRAMA_ROOT:-$J/qualify-drama3/root}
-# Inkling 2 Mini (tools/chat/inkling2-mini): fetch.sh's root (the kit-built engine, serve-spark.json, sessions/), the
-# checkpoint's directory and the marker.
+# Inkling 2 Mini (tools/chat/inkling2-mini): fetch.sh's root (the kit-built engine, serve-spark-mia-lane.json, the
+# DFlash2 drafter's cache hf/), the checkpoint's directory and the marker.
 INKLING_ROOT=${INKLING_ROOT:-$J/inkling2-mini}
 INKLING_MODELS=${INKLING_MODELS:-$INKLING_ROOT/models}
 INKLING_MARKER=${INKLING_MARKER:-$INKLING_ROOT/inkling2-mini-qualification.json}

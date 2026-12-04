@@ -7,15 +7,16 @@
 #    url.<mirror>.insteadOf at mirrors of the recipe and TensorFold; the commits stay pinned;
 # 2. the checkpoint into DIR/Inkling-2-Mini (DIR default ROOT/models), then every file by size and sha256
 #    (tools/install/hf_pinned.py verify). A DIR that already holds it is only verified;
-# 3. metal only: the DFlash2 drafter into the Hugging Face cache layout under DIR (--hf; default the shared cache,
-#    ~/.cache/huggingface/hub): models--incoai--Inkling-2-Mini-DFlash2/{refs/main,snapshots/REV/...}, where the
-#    server resolves the recipe's --drafter incoai/Inkling-2-Mini-DFlash2 (HF_HUB_OFFLINE=1), and verified the same
-#    way. cuda drafts from the checkpoint's own mtp.safetensors (DSpark) and fetches no drafter;
-# 4. `recipe prepare --engine ENGINE ROOT/engine` from ROOT/recipe: TensorFold at the recipe's pin with its patch
-#    series, built (metal: zig and xcrun, DEVELOPER_DIR; cuda: zig and nvcc, NVCC default /usr/local/cuda/bin/nvcc),
-#    plus libtfgrammar from xgrammar, which the kit clones from GitHub at its pinned tag unless XGRAMMAR=DIR;
-# 5. `recipe serve PROFILE ROOT/engine CHECKPOINT --dry-run` (mac for metal, spark for cuda): the server argv the
-#    recipe renders, saved as ROOT/serve-PROFILE.json. check_args.py holds a tool config's argv to it.
+# 3. the DFlash2 drafter into the Hugging Face cache layout under --hf DIR (metal: default the shared cache,
+#    ~/.cache/huggingface/hub; cuda: default ROOT/hf, the tool's HF_HUB_CACHE):
+#    models--incoai--Inkling-2-Mini-DFlash2/{refs/main,snapshots/REV/...}, where the server resolves the recipe's
+#    --drafter incoai/Inkling-2-Mini-DFlash2 (HF_HUB_OFFLINE=1), and verified the same way;
+# 4. `recipe prepare --engine RECIPE_ENGINE ROOT/engine` from ROOT/recipe (pins.json: metal for metal, mia-lane for
+#    cuda): TensorFold at the recipe's pin with its patch series, built (metal: zig and xcrun, DEVELOPER_DIR; cuda: zig
+#    and nvcc 13.2 or later, NVCC default /usr/local/cuda/bin/nvcc), plus libtfgrammar from xgrammar, which the kit
+#    clones from GitHub at its pinned tag unless XGRAMMAR=DIR;
+# 5. `recipe serve PROFILE ROOT/engine CHECKPOINT --dry-run` (mac for metal, spark-mia-lane for cuda): the server
+#    argv the recipe renders, saved as ROOT/serve-PROFILE.json. check_args.py holds a tool config's argv to it.
 # Idempotent and resumable: a checkout at its commit, a verified checkpoint (ROOT/PART.verified records the manifest
 # it passed; a rerun checks sizes only) and a fetched engine tree are kept; partial downloads (.part) resume; the kit
 # rebuilds incrementally. HF_TOKEN, if set, is sent to huggingface.co only (curl reads it from stdin, never argv).
@@ -45,17 +46,17 @@ esac
 for t in git jq curl python3 zig; do command -v $t > /dev/null || die "needs $t"; done
 python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' || die "needs python3 3.11 or newer (the kit reads TOML)"
 pin() { jq -er "$1" "$pins"; }
-profile=$(pin ".engines.$engine.profile")
+profile=$(pin ".engines.$engine.profile") recipe_engine=$(pin ".engines.$engine.recipe_engine")
 mkdir -p "$root"
 root=$(cd "$root" && pwd -P)   # physical, as the kit resolves its paths
 [ -n "$models" ] || models=$root/models
 mkdir -p "$models"
 models=$(cd "$models" && pwd -P)
-if [ "$engine" = metal ]; then
-  [ -n "$hf" ] || hf=${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}
-  mkdir -p "$hf"
-  hf=$(cd "$hf" && pwd -P)
+if [ -z "$hf" ]; then
+  if [ "$engine" = metal ]; then hf=${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}; else hf=$root/hf; fi
 fi
+mkdir -p "$hf"
+hf=$(cd "$hf" && pwd -P)
 
 # the size of the file a link names (a Hugging Face cache links snapshots into blobs/); GNU stat, else BSD (macOS)
 size_of() { stat -L -c %s "$1" 2> /dev/null || stat -L -f %z "$1"; }
@@ -131,19 +132,17 @@ part() {
 }
 ck=$models/Inkling-2-Mini
 part checkpoint "$ck"
-if [ "$engine" = metal ]; then
-  repo=$(pin .drafter.repo) rev=$(pin .drafter.revision)
-  [ "$repo" = "$(pin .engines.metal.drafter)" ] || die "pins.json: the drafter is $repo, the mac profile's $(pin .engines.metal.drafter)"
-  cache=$hf/models--${repo//\//--}
-  part drafter "$cache/snapshots/$rev"
-  mkdir -p "$cache/refs"
-  printf '%s' "$rev" > "$cache/refs/main.tmp"
-  mv "$cache/refs/main.tmp" "$cache/refs/main"
-fi
+repo=$(pin .drafter.repo) rev=$(pin .drafter.revision)
+[ "$repo" = "$(pin ".engines.$engine.drafter")" ] || die "pins.json: the drafter is $repo, the $profile profile's $(pin ".engines.$engine.drafter")"
+cache=$hf/models--${repo//\//--}
+part drafter "$cache/snapshots/$rev"
+mkdir -p "$cache/refs"
+printf '%s' "$rev" > "$cache/refs/main.tmp"
+mv "$cache/refs/main.tmp" "$cache/refs/main"
 
 # 4. the engine
-(cd "$recipe" && "$kit" prepare --engine "$engine" "$root/engine") ||
-  die "recipe prepare --engine $engine failed (above): a missing toolchain, the network, or a build error"
+(cd "$recipe" && "$kit" prepare --engine "$recipe_engine" "$root/engine") ||
+  die "recipe prepare --engine $recipe_engine failed (above): a missing toolchain, the network, or a build error"
 bin=$root/engine/$(pin ".engines.$engine.binary")
 [ -x "$bin" ] || die "recipe prepare left no $bin"
 [ -f "$root/engine/$(pin ".engines.$engine.grammar_lib")" ] ||

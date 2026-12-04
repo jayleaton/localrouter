@@ -1,17 +1,18 @@
 {
- "note": "Inkling 2 Mini on a Mac (Metal) and a DGX Spark (CUDA), both from one recipe: its public tree by commit (the recipe pins TensorFold, its patch series and the patched tree), the TensorFold recipe kit release that tree carries in kit/ by the [kit] rev it names and its sha256 (kit/recipe checks it before every run), and every checkpoint and drafter file by size and sha256 (tools/install/hf_pinned.py manifests). Nothing needs credentials.",
+ "note": "Inkling 2 Mini on a Mac (Metal) and a DGX Spark (CUDA), both from one recipe: its public tree by commit (the recipe pins each engine's TensorFold, its patch series and the patched tree; recipe_engine is the [engine.NAME] fetch.sh prepares), the TensorFold recipe kit release that tree carries in kit/ by the [kit] rev it names and its sha256 (kit/recipe checks it before every run), and every checkpoint and drafter file by size and sha256 (tools/install/hf_pinned.py manifests). Nothing needs credentials.",
  "recipe": {
   "repo": "https://github.com/jayleaton/inkling-2-mini-recipe.git",
-  "commit": "a0fefc977bffaa14f30f571ef2912cdd74f5abb1"
+  "commit": "0ab3726529fbce95ac0333873dc38560985ccbc9"
  },
  "kit": {
-  "commit": "539b913993818185569f4a84936b36ec85b3ee26",
-  "release": "kit/tensorfold-recipe-kit-539b91399381.tar.gz",
-  "sha256": "445e4553a8bd2dcfc64ca6e7e37a10ba1abf5221d3a59c0de8b0e46a78c75dea"
+  "commit": "e98657ddfadecf099511c2b888268c4c5369a671",
+  "release": "kit/tensorfold-recipe-kit-e98657ddfade.tar.gz",
+  "sha256": "9ecd0dd703e01ab125de49ec67272fe6f93b131c1332e77eb107c6a317b17261"
  },
  "engines": {
   "metal": {
    "profile": "mac",
+   "recipe_engine": "metal",
    "binary": "zig-out/native/bin/tensorfold-native",
    "grammar_lib": "zig-out/native/lib/libtfgrammar.dylib",
    "tensorfold": {
@@ -23,16 +24,18 @@
    "drafter": "incoai/Inkling-2-Mini-DFlash2"
   },
   "cuda": {
-   "profile": "spark",
+   "profile": "spark-mia-lane",
+   "recipe_engine": "mia-lane",
    "binary": "zig-out/native/bin/tensorfold-native",
    "grammar_lib": "zig-out/native/lib/libtfgrammar.so",
    "tensorfold": {
-    "repo": "https://github.com/ashhart/TensorFold.git",
-    "commit": "eff4e5b7545477750df78916a0fc07eb4a69bf1e",
-    "tree": "15e0e007872fb753ba7cdc3df08c0eeabab41179"
+    "repo": "https://github.com/jschmied/TensorFold.git",
+    "commit": "dc2ca8a1785df6ee5c8489ee7cd18e29cf7b4568",
+    "tree": "e0f0358a5a8fa547048a8971fddfccecae92491f"
    },
-   "patches": "patches/cuda 0001-0032",
-   "drafter": "the checkpoint's own mtp.safetensors (DSpark)"
+   "patches": "patches/mia 0001-0050 (Mia's AI Lab's recipe v3.5) + patches/mia-lane 0001-0012 (the Compute Lane)",
+   "drafter": "incoai/Inkling-2-Mini-DFlash2",
+   "nvcc": "13.2 or later (Mia's AI Lab's native FP4/FP8 decode)"
   }
  },
  "checkpoint": {

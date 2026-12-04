@@ -266,7 +266,7 @@
     "name": "Apache-2.0 (checkpoint, drafter, TensorFold and the recipe)",
     "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini"
    },
-   "pins": "tools/chat/inkling2-mini/pins.json (the recipe's public tree https://github.com/jayleaton/inkling-2-mini-recipe at a0fefc9 and the kit release it carries; the checkpoint and drafter files)",
+   "pins": "tools/chat/inkling2-mini/pins.json (the recipe's public tree https://github.com/jayleaton/inkling-2-mini-recipe at 0ab3726 and the kit release it carries; the checkpoint and drafter files)",
    "download_bytes": 21600000000,
    "disk_bytes": 27000000000,
    "memory_bytes": 23622320128,

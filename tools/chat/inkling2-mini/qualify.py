@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Inkling-2-Mini (the recipe's native CUDA engine, its spark profile) qualification roles, run in order by qualify.sh.
+"""Inkling-2-Mini (the recipe's CUDA engine, its spark-mia-lane profile) qualification roles, run in order by qualify.sh.
 Standard library only.
 
     python3 -I qualify.py ROLE --root ROOT --config CONFIG --out OUT [--tool ID] [--bin LOCALROUTER] [--marker PATH]
 
 preflight  the config's tool, the marker path and the host are fit to run (no server from the engine binary running).
 pins       the recipe checkout at its pinned commit and clean, carrying the pinned kit release, the config's binary the one recipe prepare
-           built in ROOT/engine, the config's server argv the recipe's (check_args.py against ROOT/serve-spark.json),
-           and every checkpoint file the server loads (its model and its DSpark drafter, the same directory) by size
-           and sha256. OUT/pins.json.
+           built in ROOT/engine, the config's server argv the recipe's (check_args.py against
+           ROOT/serve-spark-mia-lane.json), and every checkpoint and DFlash2 drafter file the server loads (the drafter
+           from the tool's HF_HUB_CACHE) by size and sha256. OUT/pins.json.
 direct, daemon, compare, report: the shared roles (tools/chat/qualify_lib.py) on prompts.json.
 marker     writes PATH atomically when OUT's pins and compare passed on a GB10; --revoke removes it if OUT wrote it.
 """
@@ -108,19 +108,23 @@ def pins_role(args):
     except (OSError, ValueError, IndexError, check_args.Fail) as e:
         problem(f"{serve}: {e}")
     weights = tool.get("weights") or ""
+    drafter = pins["drafter"]["repo"]
     at = argv.index("--drafter") if "--drafter" in argv else -1
-    if at < 0 or os.path.realpath(argv[at + 1]) != os.path.realpath(weights):
-        problem("the server does not pass --drafter {weights}: DSpark drafts from the checkpoint's mtp.safetensors")
-    manifest = os.path.join(args.out, "checkpoint.manifest.json")
-    write_json(manifest, pins["checkpoint"])
-    r = subprocess.run([sys.executable, "-I", HF_PINNED, "verify", manifest, weights], capture_output=True, text=True)
-    res["parts"]["checkpoint"] = {"dir": weights, "repo": pins["checkpoint"]["repo"],
-                                  "revision": pins["checkpoint"]["revision"], "files": len(pins["checkpoint"]["files"]),
-                                  "pass": r.returncode == 0, "problems": r.stderr.strip().splitlines()}
-    print(f"{pins['checkpoint']['repo']}@{pins['checkpoint']['revision'][:12]} in {weights}: "
-          f"{'ok' if r.returncode == 0 else 'MISMATCH'}", flush=True)
-    if r.returncode:
-        problem(f"{weights}: {r.stderr.strip()}")
+    if at < 0 or argv[at + 1] != drafter or drafter != pins["engines"][ENGINE]["drafter"]:
+        problem(f"the server does not pass --drafter {drafter}, the pinned DFlash2 drafter")
+    cache = options(tool).get("env", {}).get("HF_HUB_CACHE") or ""
+    snapshot = os.path.join(cache, "models--" + drafter.replace("/", "--"), "snapshots", pins["drafter"]["revision"])
+    for part, where in (("checkpoint", weights), ("drafter", snapshot)):
+        manifest = os.path.join(args.out, f"{part}.manifest.json")
+        write_json(manifest, pins[part])
+        r = subprocess.run([sys.executable, "-I", HF_PINNED, "verify", manifest, where], capture_output=True, text=True)
+        res["parts"][part] = {"dir": where, "repo": pins[part]["repo"], "revision": pins[part]["revision"],
+                              "files": len(pins[part]["files"]), "pass": r.returncode == 0,
+                              "problems": r.stderr.strip().splitlines()}
+        print(f"{pins[part]['repo']}@{pins[part]['revision'][:12]} in {where}: "
+              f"{'ok' if r.returncode == 0 else 'MISMATCH'}", flush=True)
+        if r.returncode:
+            problem(f"{where}: {r.stderr.strip()}")
     res["pins_sha256"] = sha256_file(PINS)
     res["pass"] = not res["problems"]
     write_json(os.path.join(args.out, "pins.json"), res)

@@ -2,7 +2,7 @@
 """Holds a LocalRouter tool's server argv to the one the recipe renders (standard library only):
     python3 -I check_args.py CONFIG SERVE_JSON [--tool ID]
 CONFIG: a daemon config ("-": stdin) with the tool ID (default Inkling-2-Mini). SERVE_JSON: what fetch.sh saved from
-`recipe serve PROFILE ENGINE MODEL --dry-run` (ROOT/serve-mac.json, ROOT/serve-spark.json).
+`recipe serve PROFILE ENGINE MODEL --dry-run` (ROOT/serve-mac.json, ROOT/serve-spark-mia-lane.json).
 
 The binary, `serve` and the model (the config's {weights} filled in) must be the recipe's, and every flag after them the
 recipe's, with the same values in the same order, except for these, which the daemon owns:

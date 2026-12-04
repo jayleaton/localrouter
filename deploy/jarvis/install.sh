@@ -34,6 +34,8 @@ source "$here/topology.sh"
 [ "$(uname -m)" = aarch64 ] || die "not aarch64"
 nvidia-smi -L | grep -q GB10 || die "no GB10"
 for t in jq curl python3 sha256sum systemctl systemd-run zig; do command -v $t > /dev/null || die "needs $t (zig: under $J/bin)"; done
+# the argv tools/chat/inkling2-mini/fetch.sh saved from the recipe profile pins.json names for the Spark
+INKLING_SERVE=$INKLING_ROOT/serve-$(jq -r .engines.cuda.profile "$repo/tools/chat/inkling2-mini/pins.json").json
 nvcc=${NVCC:-/usr/local/cuda/bin/nvcc}
 [ -x "$nvcc" ] || die "no nvcc at $nvcc"
 all=$(sed -e 's/@DRAMA_PORT@/0/' -e 's/@DRAMA_RESIDENT@/0/' "$here/config.json.in" | jq -r '[.tools[].id] | join(" ")')
@@ -94,8 +96,8 @@ if [ "${BUILD_ONLY:-0}" != 1 ]; then
   if wanted Inkling-2-Mini; then # tools/chat/inkling2-mini: the kit-built engine the marker qualified, the recipe's argv
     marker "$INKLING_MARKER" "$repo/tools/chat/inkling2-mini/pins.json" "Inkling-2-Mini"
     inkling_bin=$INKLING_ROOT/engine/$(jq -r .engines.cuda.binary "$repo/tools/chat/inkling2-mini/pins.json")
-    [ -x "$inkling_bin" ] && [ -d "$INKLING_MODELS/Inkling-2-Mini" ] && [ -f "$INKLING_ROOT/serve-spark.json" ] ||
-      die "Inkling-2-Mini: no engine, checkpoint or serve-spark.json under $INKLING_ROOT (tools/chat/inkling2-mini/fetch.sh)"
+    [ -x "$inkling_bin" ] && [ -d "$INKLING_MODELS/Inkling-2-Mini" ] && [ -f "$INKLING_SERVE" ] ||
+      die "Inkling-2-Mini: no engine, checkpoint or $INKLING_SERVE under $INKLING_ROOT (tools/chat/inkling2-mini/fetch.sh)"
     [ "$(jq -r .engine_sha256 "$INKLING_MARKER")" = "$(sha256sum "$inkling_bin" | cut -d' ' -f1)" ] ||
       die "Inkling-2-Mini: $INKLING_MARKER qualified another build than $inkling_bin: re-qualify first"
   fi
@@ -168,8 +170,8 @@ render "$here/config.json.in" | jq --arg t " $keep " --argjson pairing "$pairing
   | if $topo == null then . else .machine = $node | .host = $host | .topology = $topo end' > "$DEPLOY/config.json.new"
 jq -e '(.tools | length > 0) and (tostring | test("@[A-Z_]+@") | not)' "$DEPLOY/config.json.new" > /dev/null ||
   die "the rendered config is not valid (no tools, or a @…@ left)"
-if wanted Inkling-2-Mini; then # its server argv is the one the recipe's spark profile renders (check_args.py)
-  python3 -I "$repo/tools/chat/inkling2-mini/check_args.py" "$DEPLOY/config.json.new" "$INKLING_ROOT/serve-spark.json" ||
+if wanted Inkling-2-Mini; then # its server argv is the one the recipe's Spark profile renders (check_args.py)
+  python3 -I "$repo/tools/chat/inkling2-mini/check_args.py" "$DEPLOY/config.json.new" "$INKLING_SERVE" ||
     die "Inkling-2-Mini: config.json.in serves another argv than the recipe (above): rerun its fetch and setup, or align them"
 fi
 # with pairing required, these scripts' own token (read only: models and residency, env.sh), made once
