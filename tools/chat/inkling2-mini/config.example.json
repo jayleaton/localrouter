@@ -4,10 +4,10 @@
     {
       "id": "Inkling-2-Mini",
       "kind": "chat",
-      "name": "Inkling 2 Mini (TensorFold native CUDA from the kit recipe, NVFP4/MXFP8 + DSpark drafter, vision, 2 x 128k)",
+      "name": "Inkling 2 Mini (Mia's AI Lab's TensorFold CUDA recipe + the Compute Lane, DFlash2 drafter, vision, 8 x 256k)",
       "engine": "openai_server",
       "weights": "/opt/localrouter/inkling/models/Inkling-2-Mini",
-      "resident_bytes": 38654705664,
+      "resident_bytes": 74088185856,
       "working_bytes": 0,
       "keep_loaded": false,
       "priority": 50,
@@ -16,16 +16,16 @@
       "generate_timeout_s": 900,
       "qualification": "/opt/localrouter/inkling/inkling2-mini-qualification.json",
       "license": {"name": "Apache-2.0", "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini",
-                  "use": "the checkpoint (thinkingmachines/Inkling-2-Mini) and its own MTP drafter (mtp.safetensors)",
+                  "use": "the checkpoint (thinkingmachines/Inkling-2-Mini) and the incoai DFlash2 drafter",
                   "commercial": true},
       "options": {
         "server": ["/opt/localrouter/inkling/engine/zig-out/native/bin/tensorfold-native", "serve", "{weights}",
                    "--name", "{id}", "--host", "127.0.0.1", "--port", "{port}",
-                   "--context", "131072", "--parallel", "2", "--no-update-check", "--max-tokens", "32768",
+                   "--context", "262144", "--parallel", "8", "--max-tokens", "32768",
                    "--thinking", "--temperature", "1.0", "--top-p", "1.0", "--top-k", "0",
-                   "--prompt-cache-disk", "/opt/localrouter/inkling/sessions", "--drafter", "{weights}", "--vision"],
-        "env": {"HF_HUB_OFFLINE": "1", "TENSORFOLD_NO_UPDATE_CHECK": "1", "TF_DRAIN_S": "5", "TF_INKLING2_COMPUTE_LANE": "1", "TF_INKLING2_COMPUTE_LANE_BLAS_THREADS": "1", "TF_INKLING2_COMPUTE_LANE_CALL_ERRORS": "1", "TF_INKLING2_COMPUTE_LANE_STATE": "1", "TF_INKLING2_COMPUTE_LANE_MAX_CALLS": "16", "TF_INKLING2_COMPUTE_LANE_DEFAULT": "1", "TF_INKLING2_COMPUTE_LANE_SHORT_TOOL": "1"},
-        "memory": "resident_bytes 36 GiB is the live qualification's peak on one DGX Spark (report.json memory.peak_drop_bytes 36,915,630,080 B, 34.38 GiB, with DSpark and vision at 2x131072) plus 1.6 GiB margin",
+                   "--drafter", "incoai/Inkling-2-Mini-DFlash2", "--vision", "--kv-cache", "fp8"],
+        "env": {"HF_HUB_CACHE": "/opt/localrouter/inkling/hf", "HF_HUB_OFFLINE": "1", "TENSORFOLD_NO_UPDATE_CHECK": "1", "TF_DRAIN_S": "5", "TF_INKLING2_ATTN_FP8": "1", "TF_INKLING2_PREFILL_TC": "1", "TF_INKLING2_ATTN_FP8_TC": "1", "TENSORFOLD_MEMORY_RESERVE_GIB": "9", "TF_INKLING2_COMPUTE_LANE": "1", "TF_INKLING2_COMPUTE_LANE_BLAS_THREADS": "1", "TF_INKLING2_COMPUTE_LANE_CALL_ERRORS": "1", "TF_INKLING2_COMPUTE_LANE_STATE": "1", "TF_INKLING2_COMPUTE_LANE_MAX_CALLS": "16", "TF_INKLING2_COMPUTE_LANE_DEFAULT": "1", "TF_INKLING2_COMPUTE_LANE_SHORT_TOOL": "1"},
+        "memory": "resident_bytes 69 GiB is the largest fall in MemAvailable measured on one DGX Spark (72,324,505,600 B, 67.36 GiB, spark-mia-lane at 8x262144 with fp8 caches, DFlash2 and vision, a chat and a lane call) plus 1.6 GiB margin; the RAM prompt cache may add up to 16 GiB over long conversations",
         "health": "/health"
       }
     }

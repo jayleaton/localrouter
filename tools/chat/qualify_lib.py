@@ -208,6 +208,27 @@ def http_get(port, path, timeout=10):
         c.close()
 
 
+def http_post(port, path, timeout=60):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        c.request("POST", path, body=b"{}", headers={"Content-Type": "application/json"})
+        r = c.getresponse()
+        return r.status, r.read()
+    finally:
+        c.close()
+
+
+def tool_state(port, tool_id):
+    """The tool's /v1/tools entry: its state and resident bytes (state "error" when the daemon gave none)."""
+    listing = get_json(port, "/v1/tools")
+    entry = next((e for e in listing.get("data") or [] if e.get("id") == tool_id), None) or {}
+    return {"state": entry.get("state", "error"), "resident_bytes": entry.get("resident_bytes"),
+            "error": listing.get("error") or listing.get("body")}
+
+
+LOADED = ("ready", "busy")
+
+
 def get_json(port, path):
     try:
         status, body = http_get(port, path)
@@ -242,6 +263,7 @@ def parse_whole(status, data, rec):
     rec.update(usage_fields(obj.get("usage")))
     tf = obj.get("tensorfold") or {}
     rec["token_sha"] = tf.get("token_sha")
+    rec["compute_calls"] = (tf.get("compute_executed") or {}).get("calls")  # TensorFold's lane calls run in the reply
     rec["tokens_per_second"] = tf.get("tokens_per_second")
 
 
@@ -450,7 +472,9 @@ def direct(args, prompts):
 
 def daemon(args, prompts):
     """The same prompts through `LOCALROUTER serve` (the tool without its gate, keep_loaded false), whole and streamed,
-    and GET /v1/models; SIGTERMs the daemon, and the server must be gone. OUT/daemon.json."""
+    and GET /v1/models. The tool must start unloaded (the first prompt loads it on demand), and POST
+    /v1/tools/{id}/unload after the prompts must leave it unloaded, holding no bytes, with its server gone. Then
+    SIGTERMs the daemon. OUT/daemon.json."""
     cfg, tool = load_tool(args)
     data = os.path.join(args.out, "daemon-data")
     os.makedirs(data, exist_ok=True)
@@ -503,11 +527,22 @@ def daemon(args, prompts):
         res["models_entry"] = entry
         res["models_ok"] = bool(entry and entry.get("kind") == "chat"
                                 and "chat_completion" in (entry.get("capabilities") or []))
+        res["tools_start"] = tool_state(port, t["id"])
+        res["on_demand_ok"] = res["tools_start"]["state"] not in LOADED + ("error",) and not server_running(server)
         timeout = int(t.get("load_timeout_s") or 900) + int(t.get("generate_timeout_s") or 600) + 60
         run_prompts(port, t["id"], prompts, ("whole", "stream"), timeout, os.path.join(args.out, "daemon"),
                     res["runs"])
         res["tools_end"] = get_json(port, "/v1/tools")
         res["mem_available_loaded"] = mem_available()
+        t0 = time.monotonic()
+        status, body = http_post(port, f"/v1/tools/{t['id']}/unload", timeout=stop_grace(tool) + 60)
+        gone = not wait_gone(server, 30)
+        after = tool_state(port, t["id"])
+        res["unload"] = {"status": status, "body": body[:1024].decode(errors="replace") if status != 200 else None,
+                         "unload_s": round(time.monotonic() - t0, 3), **after, "server_gone": gone,
+                         "mem_available_after": mem_available()}
+        res["unload_ok"] = (status == 200 and after["state"] not in LOADED + ("error",)
+                            and after["resident_bytes"] == 0 and gone)
     except SystemExit:
         res["error"] = "terminated (SIGTERM)"
         raise
@@ -520,9 +555,10 @@ def daemon(args, prompts):
         res["server_gone"] = not res["left_running"]
         res["mem_available_after"] = mem_available()
         write_json(os.path.join(args.out, "daemon.json"), res)
-    print(json.dumps({"error": res["error"], "models_ok": res.get("models_ok"), "server_gone": res["server_gone"],
-                      "stop": res.get("stop")}))
-    ok = res["error"] is None and res["server_gone"] and res.get("models_ok") and runs_ok(res["runs"])
+    print(json.dumps({"error": res["error"], "models_ok": res.get("models_ok"), "on_demand_ok": res.get("on_demand_ok"),
+                      "unload": res.get("unload"), "server_gone": res["server_gone"], "stop": res.get("stop")}))
+    ok = (res["error"] is None and res["server_gone"] and res.get("models_ok") and res.get("on_demand_ok")
+          and res.get("unload_ok") and runs_ok(res["runs"]))
     return 0 if ok else 1
 
 
@@ -534,6 +570,10 @@ def expectation(kind, want, rec):
         return bool(content)
     if kind == "content_contains":
         return any(w.lower() in content.lower() for w in want)
+    if kind == "compute_calls_min":
+        return isinstance(rec.get("compute_calls"), int) and rec["compute_calls"] >= want
+    if kind == "no_tool_calls":
+        return not calls and rec.get("finish_reason") != "tool_calls"
     if kind == "reasoning":
         return bool(rec.get("reasoning_content"))
     if kind == "no_reasoning":
@@ -583,6 +623,8 @@ def compare(args, prompts, exceptions=None, relax=None):
     add("daemon.ran", m.get("error") is None, error=m.get("error"))
     add("daemon.models_lists_chat_tool", m.get("models_ok") is True, entry=m.get("models_entry"))
     add("daemon.server_gone", m.get("server_gone") is True, left_running=m.get("left_running"))
+    add("daemon.loaded_on_demand", m.get("on_demand_ok") is True, tools_start=m.get("tools_start"))
+    add("daemon.unloaded", m.get("unload_ok") is True, unload=m.get("unload"))
     for p in read_json(prompts)["prompts"]:
         pid = p["id"]
         recs = {f"direct.{k}": v for k, v in (d.get("runs") or {}).get(pid, {}).items()}

@@ -24,12 +24,13 @@ FLAGS = {
     "mac": ["--context", "131072", "--parallel", "2", "--no-update-check", "--max-tokens", "32768", "--thinking",
             "--temperature", "1.0", "--top-p", "1.0", "--top-k", "0", "--drafter", "incoai/Inkling-2-Mini-DFlash2",
             "--vision"],
-    "spark": ["--context", "131072", "--parallel", "2", "--no-update-check", "--max-tokens", "32768", "--thinking",
-              "--temperature", "1.0", "--top-p", "1.0", "--top-k", "0", "--prompt-cache-disk", ".recipe/sessions",
-              "--drafter", "{model}", "--vision"],
+    "spark-mia-lane": ["--context", "262144", "--parallel", "8", "--max-tokens", "32768", "--thinking", "--temperature",
+                       "1.0", "--top-p", "1.0", "--top-k", "0", "--drafter", "incoai/Inkling-2-Mini-DFlash2", "--vision",
+                       "--kv-cache", "fp8"],
+    "disk": ["--context", "131072", "--parallel", "2", "--prompt-cache-disk", ".recipe/sessions", "--vision"],
 }
 # and the environment the launch sets (the profile's product switches)
-ENV = {"mac": {}, "spark": {"TF_INKLING2_COMPUTE_LANE": "1", "TF_INKLING2_COMPUTE_LANE_BLAS_THREADS": "1", "TF_INKLING2_COMPUTE_LANE_CALL_ERRORS": "1", "TF_INKLING2_COMPUTE_LANE_STATE": "1", "TF_INKLING2_COMPUTE_LANE_MAX_CALLS": "16", "TF_INKLING2_COMPUTE_LANE_DEFAULT": "1", "TF_INKLING2_COMPUTE_LANE_SHORT_TOOL": "1"}}
+ENV = {"mac": {}, "disk": {}, "spark-mia-lane": {"TF_INKLING2_ATTN_FP8": "1", "TF_INKLING2_PREFILL_TC": "1", "TF_INKLING2_ATTN_FP8_TC": "1", "TENSORFOLD_MEMORY_RESERVE_GIB": "9", "TF_INKLING2_COMPUTE_LANE": "1", "TF_INKLING2_COMPUTE_LANE_BLAS_THREADS": "1", "TF_INKLING2_COMPUTE_LANE_CALL_ERRORS": "1", "TF_INKLING2_COMPUTE_LANE_STATE": "1", "TF_INKLING2_COMPUTE_LANE_MAX_CALLS": "16", "TF_INKLING2_COMPUTE_LANE_DEFAULT": "1", "TF_INKLING2_COMPUTE_LANE_SHORT_TOOL": "1"}}
 
 
 def launch(profile, binary, model):
@@ -71,21 +72,19 @@ class CheckArgs(unittest.TestCase):
         bad["options"]["server"][0] = "/elsewhere/tensorfold-native"
         self.assertTrue(check_args.check(bad, launch("mac", self.bin, self.model))[0])
 
-    def test_spark_needs_an_absolute_disk_tier(self):
-        flags = [self.model if f == "{model}" else f for f in FLAGS["spark"]]
+    def test_a_disk_tier_must_be_absolute(self):
+        flags = list(FLAGS["disk"])
         at = flags.index("--prompt-cache-disk") + 1
-        self.assertTrue(self.problems(flags, "spark"))  # .recipe/sessions as the recipe has it: relative
+        self.assertTrue(self.problems(flags, "disk"))  # .recipe/sessions as a recipe has it: relative
         flags[at] = "/r/sessions"
-        self.assertEqual(self.problems(flags, "spark"), [])
-        flags[at + 2] = "{weights}"  # --drafter {weights}: the checkpoint, as the recipe's {model}
-        self.assertEqual(self.problems(flags, "spark"), [])
+        self.assertEqual(self.problems(flags, "disk"), [])
 
     def test_the_launchs_env_must_be_set(self):
         self.assertTrue(self.problems(FLAGS["mac"], want_env={"TF_X": "1"}))
         self.assertEqual(self.problems(FLAGS["mac"], env={"TF_X": "1"}, want_env={"TF_X": "1"}), [])
 
     def spark(self, cfg, root, models):
-        serve = launch("spark", f"{root}/engine/zig-out/native/bin/tensorfold-native", f"{models}/Inkling-2-Mini")
+        serve = launch("spark-mia-lane", f"{root}/engine/zig-out/native/bin/tensorfold-native", f"{models}/Inkling-2-Mini")
         t = next(t for t in cfg["tools"] if t["id"] == "Inkling-2-Mini")
         return check_args.check(t, serve)[0]
 

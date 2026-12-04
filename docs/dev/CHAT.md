@@ -209,7 +209,9 @@ The tool's config names `qualification: /data/models/chat/qwen38-27b-qualificati
    schema, `stop` with `max_tokens`, a long multi-turn prompt) at `temperature: 0`, `seed: 7`, each whole twice and
    streamed once.
 3. **Through LocalRouter:** a separate daemon (port 0, its own data directory, the tool without the gate) serving the
-   same prompts whole and streamed through `/v1/chat/completions`.
+   same prompts whole and streamed through `/v1/chat/completions`. The tool must start unloaded, so the first prompt
+   loads it on demand. After the prompts, `POST /v1/tools/{id}/unload` must leave it `unloaded`, holding 0 bytes, with
+   its server process gone.
 4. **Compare:** per prompt, the two direct runs are equal (deterministic tokens at temperature 0), LocalRouter's
    reply equals TensorFold's (content, reasoning, tool calls, finish reason, completion tokens), each stream's joined
    deltas equal its whole reply, and each stream ends with `data: [DONE]`.
@@ -323,81 +325,131 @@ Prompt sizes are the server's `prompt_tokens`. Decode tok/s is (tokens - 1) / (w
 
 ## Inkling 2 Mini on the Spark
 
-`Inkling-2-Mini` is a second chat tool on the GB10, optional (`bootstrap.sh --models ...,inkling`; a default install
-leaves it out) and loaded on demand beside `qwen3.8-27b`, which stays the default:
-[thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (a looped mixture of
-experts: 26.4B parameters, 3.4B active; NVFP4 experts, MXFP8 layers 20–23) with DSpark, the checkpoint's own MTP head
-(`mtp.safetensors`) as its drafter, and its vision tower. The engine is TensorFold's native CUDA build of upstream main
-[`eff4e5b`](https://github.com/ashhart/TensorFold/tree/eff4e5b7545477750df78916a0fc07eb4a69bf1e) with the recipe's
-`patches/cuda` 0001–0032, built on the box by the TensorFold recipe kit release that the recipe's public tree
-[jayleaton/inkling-2-mini-recipe](https://github.com/jayleaton/inkling-2-mini-recipe) carries (no credentials). The Mac runs the same tool id from the same recipe's `mac` profile on
-TensorFold's Metal build (`deploy/mac`, [MAC-PORT.md](MAC-PORT.md)).
+`Inkling-2-Mini` is a second chat tool on the GB10. It is optional (`bootstrap.sh --models ...,inkling`); a default
+install leaves it out. It loads on demand beside `qwen3.8-27b`, which stays the default.
 
-**Status: not yet qualified on this engine.** Every machine runs `tools/chat/inkling2-mini/qualify.sh` itself: the tool
-is refused (503, not GPU-qualified) on a host until its own marker says qualified. The recipe's own receipts on one DGX
-Spark (`receipts/` at the pinned commit): `recipe gate spark` with DSpark and images passes conformance 5/5, token hashes
-12/12, nondeterminism, canary 3/3 and tool chains 2/2; `recipe bench spark-plain spark` measures DSpark at +39.2% (code)
-and +32.7% (chat) decode at one stream, +45.3% and +24.7% at two, with equal tokens; a 30-minute `recipe soak spark` ran
-129 requests with none failed.
+- **Model.** [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): a looped mixture
+  of experts, 26.4B parameters with 3.4B active, NVFP4 experts and MXFP8 layers 20–23. It serves with its vision tower
+  and drafts with Inco AI's DFlash2 drafter,
+  [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2).
+- **Engine.** The recipe [jayleaton/inkling-2-mini-recipe](https://github.com/jayleaton/inkling-2-mini-recipe)'s
+  `spark-mia-lane` profile:
+  - Mia's AI Lab's Inkling 2 Mini DGX Spark recipe v3.5 (`patches/mia` 0001–0050, unmodified);
+  - on Jürgen Schmied's Inkling 2 Mini CUDA engine (TensorFold #4441, `jschmied/TensorFold`
+    [`dc2ca8a1`](https://github.com/jschmied/TensorFold/tree/dc2ca8a1785df6ee5c8489ee7cd18e29cf7b4568));
+  - plus the recipe's Compute Lane (`patches/mia-lane` 0001–0012).
+- **Build.** The box builds it with the TensorFold recipe kit release that the recipe's public tree carries. No
+  credentials are needed.
+
+The Mac runs the same tool id from the same recipe's `mac` profile, on TensorFold's Metal build (`deploy/mac`,
+[MAC-PORT.md](MAC-PORT.md)).
+
+**Status: qualified on DGX-01 (GB10)** by `tools/chat/inkling2-mini/qualify.sh` on 2026-12-04, from a clean `fetch.sh
+--engine cuda` (recipe v1.0.0 at b53b4f5, the engine built with the pinned CUDA 13.3.1 toolkit, no sudo):
+- **342 of 342 checks, no exceptions.** P1-P10 direct (twice whole, once streamed) and through LocalRouter (whole and
+  streamed), every reply equal.
+- **On demand, then unloaded.** The tool started unloaded; the first prompt loaded it (59 s direct, 61 s through
+  LocalRouter, with the first reply). `POST /v1/tools/Inkling-2-Mini/unload` took 1.2 s and left it `unloaded`, 0 bytes,
+  with the server gone.
+- **The lane.** P10 got the exact `2427775640326329221` from two sandboxed `python` calls
+  (`tensorfold.compute_executed`), and no call reached the client.
+- **Memory.** The largest fall in `MemAvailable` was 67.70 GiB (72,690,003,968 B), under the 69 GiB booked.
+
+Every other machine runs qualify.sh itself: until its own marker says qualified, the tool is refused on that host (503,
+not GPU-qualified).
+
+What the recipe measured on one DGX Spark (its README and `docs/` at the pinned commit):
+- **Speed.** Prefill is within 4% of Mia's AI Lab's published sparkDash speeds, from 4,096 to 131,072 tokens.
+- **The lane's cost.** None at decode: every `recipe bench` cell is within 0.2% of `spark-mia`, with equal greedy tokens.
+- **The lane's gain.** Stock OpenCode passes 48 of 48 compute-heavy function-calling tasks with the lane, against 44
+  without it.
+- **Block Verification.** Mia's AI Lab's Block Verification keeps a sampled reply's distribution exact, but not its
+  seeded tokens across batching, so the kit gate's seeded sampled rows fail. Greedy rows match.
 
 ### How it runs
 
-The same `openai_server` engine as `qwen3.8-27b`: `options.server` is the kit-built `tensorfold-native serve` itself,
-in the worker's process group, on `127.0.0.1` and the free port the worker picked. Its flags are the ones `recipe serve
-spark ENGINE MODEL --dry-run` prints at the pinned recipe (`fetch.sh` saves them as `ROOT/serve-spark.json`), with only
-what the daemon owns changed: `--name {id}`, `--port {port}`, an added `--host 127.0.0.1`, and `--prompt-cache-disk` as
-an absolute path. `check_args.py` holds the config to that file in `setup.sh`, in qualify's pins step and in
-`deploy/jarvis/install.sh`, so the config cannot drift from the recipe.
+It uses the same `openai_server` engine as `qwen3.8-27b`:
+- `options.server` is the kit-built `tensorfold-native serve` itself, in the worker's process group.
+- It listens on `127.0.0.1`, on the free port the worker picked.
 
-| Server flag | Why |
+Its flags are the ones `recipe serve spark-mia-lane ENGINE MODEL --dry-run` prints at the pinned recipe. `fetch.sh` saves
+them as `ROOT/serve-spark-mia-lane.json`. Only what the daemon owns is changed: `--name {id}`, `--port {port}`, and an
+added `--host 127.0.0.1`. `check_args.py` holds the config to that file in three places, so the config cannot drift from
+the recipe:
+- `setup.sh`;
+- qualify's pins step;
+- `deploy/jarvis/install.sh`.
+
+| Server flag or env | Why |
 | --- | --- |
-| `--context 131072 --parallel 2` | the recipe's spark profile: two windows of 131,072 tokens. LocalRouter sends one request at a time |
-| `--drafter {weights}` | DSpark (`patches/cuda` 0010–0016): the checkpoint's `mtp.safetensors` drafts, batched across streams; the target verifies every draft, so replies are unchanged |
-| `--vision` | the vision tower (0017–0026): `image_url` parts (data URLs); a picture over `--vision-image-tokens` (default 4096) is refused where Metal resizes it |
-| `--prompt-cache-disk ROOT/sessions` | kept conversation states on the NVMe (0001): a later turn, or a reload, resumes from disk. The recipe's is `.recipe/sessions` under the directory `recipe serve` runs from |
+| `--context 262144 --parallel 8 --kv-cache fp8` | Mia's AI Lab's default: eight windows of 262,144 tokens with fp8 attention caches. LocalRouter sends one request at a time |
+| `--drafter incoai/Inkling-2-Mini-DFlash2` | the DFlash2 drafter, read from the Hugging Face cache `fetch.sh` fills (`ROOT/hf`, the tool's `HF_HUB_CACHE`, `HF_HUB_OFFLINE=1`). Block Verification keeps sampled replies' distribution exact |
+| `--vision` | the vision tower: `image_url` parts (data URLs). PNG needs nothing else; JPEG and WebP need libjpeg-turbo 3.1.4.1 and libwebp 1.6.0 on the loader path |
 | `--thinking`, `--temperature 1.0 --top-p 1.0 --top-k 0`, `--max-tokens 32768` | the checkpoint's generation config, as the recipe serves it |
-| `--no-update-check` | as the recipe passes it; `TENSORFOLD_NO_UPDATE_CHECK=1` in the env as well, as the other chat tools set it |
+| `TF_INKLING2_ATTN_FP8`, `_PREFILL_TC`, `_ATTN_FP8_TC` = 1, `TENSORFOLD_MEMORY_RESERVE_GIB=9` | Mia's AI Lab's engine settings, as her `start.sh` passes them: FP8 attention projections and tensor-core prompt paths (lossy, hers) |
+| `TF_INKLING2_COMPUTE_LANE*` | the Compute Lane. The engine offers a built-in Python tool to every thinking chat and runs its calls in a Landlock and seccomp sandbox inside the reply. No lane call reaches the client. A request opts out with `"tensorfold": {"compute_default": false}` |
 
-Unload is SIGTERM to the server (TensorFold drains for `TF_DRAIN_S`, 5 s), SIGKILL after `stop_timeout_s` (default 8).
+`TENSORFOLD_NO_UPDATE_CHECK=1` is set as the other chat tools set it. Unload is SIGTERM to the server: TensorFold drains
+for `TF_DRAIN_S` (5 s), then SIGKILL follows after `stop_timeout_s` (default 8).
 
 ### What it serves
 
-Everything `qwen3.8-27b` serves (the route, the fields passed through, the errors), and images: a user message's
-`image_url` content parts go to the server unchanged. Reasoning is on; `chat_template_kwargs.reasoning_effort` (`none`,
-`low`, `medium`, `high`) sets its effort per request, and the model card says the lowest still reasons a little. The
-thinking arrives as `reasoning_content`.
+It serves everything `qwen3.8-27b` serves (the route, the fields passed through, the errors), plus images: a user
+message's `image_url` content parts go to the server unchanged.
+
+Reasoning is on. `chat_template_kwargs.reasoning_effort` (`none`, `low`, `medium`, `high`) sets its effort per request;
+the model card says the lowest still reasons a little. The thinking arrives as `reasoning_content`.
 
 ### Memory
 
-`resident_bytes` is **36 GiB** (38,654,705,664), `working_bytes` 0, set from the live qualification on one DGX Spark
-(the recipe before the compute lane, DSpark and vision, both 131,072-token windows): the largest fall in `MemAvailable`
-was 36,915,630,080 B (34.38 GiB) in the direct step and 35,999,997,952 B (33.53 GiB) through the daemon; the server's
-`/health` `memory.peak` was 33,988,050,592 B. A clean install from the public recipe at `15eb435`, with the compute lane
-on, peaked at 35,854,168,064 B (33.39 GiB); one at `f83a8b9`, with the lane's fixes on, at 36,365,541,376 B (33.87 GiB); one at `a0fefc9`, with the lane armed by the engine, at 36,182,704,128 B (33.70 GiB). The booking keeps 1.6 GiB above the higher of the two (`report.json`
-`memory.peak_drop_bytes`). The recipe's spark profile does not bound the RAM prompt cache (`--prompt-cache-gib`);
-qualify's short prompts leave it nearly empty, so the measured peak does not include what long conversations add to it.
+`resident_bytes` is **69 GiB** (74,088,185,856) and `working_bytes` is 0. The figure comes from a live run on one DGX
+Spark (2026-12-04): the published `spark-mia-lane` tree's binary served `config.example.json`'s argv and env, answered
+one chat and one request whose reply made three lane calls.
+- The largest fall in `MemAvailable` was 72,324,505,600 B (67.36 GiB).
+- The server's `/health` `memory.peak` was 70,040,171,432 B.
+
+The booking keeps 1.6 GiB above that fall. The qualification's largest fall, with LocalRouter's daemon as well, was
+72,690,003,968 B (67.70 GiB). It does not cover the RAM prompt cache: that cache is bounded at 16 GiB, but
+short prompts leave it nearly empty, so long conversations can add up to 16 GiB. qualify's `free` precondition is 72 GiB.
 
 ### Setup and qualification
 
 ```sh
-tools/chat/inkling2-mini/fetch.sh ~/jarvis/inkling2-mini --engine cuda   # kit, recipe, 20 GB of weights, recipe prepare
+tools/chat/inkling2-mini/fetch.sh ~/jarvis/inkling2-mini --engine cuda   # recipe and kit, 21 GB of weights, recipe prepare
 tools/chat/inkling2-mini/setup.sh ~/jarvis/inkling2-mini                 # checks, prints the tool config
 tools/chat/inkling2-mini/qualify.sh ~/jarvis/inkling2-mini /path/to/localrouter OUT \
   ~/jarvis/inkling2-mini/inkling2-mini-qualification.json
 ```
 
-`fetch.sh` needs zig 0.17.0 and nvcc (`NVCC`, default `/usr/local/cuda/bin/nvcc`); the kit clones xgrammar from
-GitHub for libtfgrammar unless `XGRAMMAR=DIR` names a checkout. `--models` may name a directory that already holds
-`Inkling-2-Mini`: fetch.sh then only verifies it. A host without GitHub points git's `url.<mirror>.insteadOf` at
-mirrors of the recipe and TensorFold; the commits stay pinned.
+`fetch.sh` needs zig 0.17.0 and nvcc 13.2 or later: Mia's AI Lab's native FP4/FP8 decode needs that version, and a
+GB10's stock CUDA 13.0 is older. When `NVCC` (default `/usr/local/cuda/bin/nvcc`) is older, fetch.sh installs
+`pins.json`'s `cuda_toolkit` in `ROOT/cuda` with `tools/install/cuda_redist.py`: NVIDIA's CUDA 13.3.1 redistributable
+archives for linux-sbsa (nvcc, crt, cudart, libnvvm, CCCL), each checked by size and sha256, unpacked user-local with
+no sudo, and builds with that nvcc. A rerun keeps an install whose `ROOT/cuda/.verified` matches the pins.
+We chose this over building inside the CUDA container image: it needs no Docker or registry pull (about 74 MB against
+several GB), and the engine is built on the host it runs on.
+- **xgrammar.** The kit clones xgrammar from GitHub for libtfgrammar, unless `XGRAMMAR=DIR` names a checkout.
+- **Existing models.** `--models` may name a directory that already holds `Inkling-2-Mini`; fetch.sh then only verifies
+  it.
+- **Drafter cache.** `--hf` may name another Hugging Face cache for the drafter; pass the same to `setup.sh`.
+- **No GitHub.** A host without GitHub points git's `url.<mirror>.insteadOf` at mirrors of the recipe and TensorFold;
+  the commits stay pinned.
 
-The steps are `qwen3.8-27b`'s (`tools/chat/qualify.sh` and `qualify_lib.py` are shared): pins, direct, daemon, compare,
-marker. **Pins** checks the recipe checkout is at its commit and clean and carries the pinned kit release, the config runs the binary recipe
-prepare built in `ROOT/engine`, its server argv is the recipe's (`check_args.py` against `ROOT/serve-spark.json`), it
-drafts from `{weights}`, and every checkpoint file against `pins.json` by size and sha256. **Direct** and **daemon**
-send `tools/chat/inkling2-mini/prompts.json`: P1 to P7 as Qwen's (reasoning at low or no effort), P8 a 64x64 PNG data
-URL (the reply must name its colour), P9 the 2k-token conversation. The marker records the engine binary's sha256, and
-`deploy/jarvis/install.sh` refuses a marker whose engine is not the one `ROOT/engine` holds now.
+The steps are `qwen3.8-27b`'s: pins, direct, daemon, compare, marker (`tools/chat/qualify.sh` and `qualify_lib.py` are
+shared).
+- **Pins** checks:
+  - the recipe checkout is at its commit, clean, and carries the pinned kit release;
+  - the config runs the binary recipe prepare built in `ROOT/engine`;
+  - its server argv is the recipe's (`check_args.py` against `ROOT/serve-spark-mia-lane.json`);
+  - it drafts with the pinned drafter;
+  - every checkpoint and drafter file matches `pins.json` by size and sha256.
+- **Direct** and **daemon** send `tools/chat/inkling2-mini/prompts.json`:
+  - P1 to P7 are Qwen's (reasoning at low or no effort);
+  - P8 is a 64x64 PNG data URL (the reply must name its colour);
+  - P9 is the 2k-token conversation.
+
+The marker records the engine binary's sha256, and `deploy/jarvis/install.sh` refuses a marker whose engine is not the
+one `ROOT/engine` holds now.
 
 ### Pins
 
@@ -405,11 +457,12 @@ URL (the reply must name its colour), P9 the 2k-token conversation. The marker r
 
 | What | Pin |
 | --- | --- |
-| Recipe | jayleaton/inkling-2-mini-recipe `a0fefc9` (public): TensorFold `eff4e5b7` + `patches/cuda` 0001–0032, patched tree `15e0e007`; the compute lane on (`TF_INKLING2_COMPUTE_LANE`) with its fixes (`_BLAS_THREADS`, `_CALL_ERRORS`, `_STATE`, `_MAX_CALLS=16`), armed by the engine for every thinking chat with a one-line tool (`_DEFAULT`, `_SHORT_TOOL`) |
-| Kit | the release the recipe carries in `kit/`: `539b9139`, the recipe's `[kit] rev`, sha256 `445e4553…` |
-| Checkpoint | thinkingmachines/Inkling-2-Mini @ `7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6`: 13 files, 20,191,641,791 B; `model-00001-of-00001.safetensors` sha256 `65e60f51…`, `mtp.safetensors` `7c3b6513…` |
+| Recipe | jayleaton/inkling-2-mini-recipe `v1.0.0` (`b53b4f5`) (public). Spark: `jschmied/TensorFold` `dc2ca8a1` + `patches/mia` 0001–0050 + `patches/mia-lane` 0001–0012, patched tree `e0f0358a`, profile `spark-mia-lane` (Mia's AI Lab's default plus the Compute Lane, armed by the engine for every thinking chat) |
+| Kit | the release the recipe carries in `kit/`: `e98657dd`, the recipe's `[kit] rev`, sha256 `9ecd0dd7…` |
+| Checkpoint | thinkingmachines/Inkling-2-Mini @ `7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6`: 13 files, 20,191,641,791 B; `model-00001-of-00001.safetensors` sha256 `65e60f51…` |
+| Drafter | incoai/Inkling-2-Mini-DFlash2 @ `4f9088ea66c21f2b99ed657d1941c306b03e84d2`: 3 files; `model.safetensors` sha256 `217980ab…` |
 
-The engine binary is built on the box, so it is not pinned by hash: the recipe pins the patched tree, and each box's
+The engine binary is built on the box, so it is not pinned by hash. The recipe pins the patched tree, and each box's
 marker names the binary it qualified.
 
 ## Licences

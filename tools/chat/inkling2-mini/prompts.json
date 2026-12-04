@@ -1,5 +1,5 @@
 {
- "note": "The Inkling-2-Mini qualification prompt set: every body is sent as is, with model set to the tool id. temperature 0 and seed 7 everywhere. The chat template's reasoning_effort (chat_template_kwargs) is low for P2 and none from P3 on, so a run stays short; none still reasons a little (the model card), so no prompt expects an empty reasoning_content. P4 and P6 use the grammar library, P8 the vision tower. expect: structural checks on each reply (compare).",
+ "note": "The Inkling-2-Mini qualification prompt set: every body is sent as is, with model set to the tool id. temperature 0 and seed 7 everywhere. The chat template's reasoning_effort (chat_template_kwargs) is low for P2 and none for P3-P9 (P10 keeps the default, as the lane needs room to think), so a run stays short; none still reasons a little (the model card), so no prompt expects an empty reasoning_content. P4 and P6 use the grammar library, P8 the vision tower, P10 the Compute Lane. expect: structural checks on each reply (compare).",
  "prompts": [
   {
    "id": "P1",
@@ -326,6 +326,28 @@
    },
    "expect": {
     "content_or_length": true
+   }
+  },
+  {
+   "id": "P10",
+   "note": "the Compute Lane: exact arithmetic from the engine's own code_interpreter calls (tensorfold.compute_executed counts them), which never reach the client (no tools offered)",
+   "body": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Compute 987654321 * 123456789 + 2**61 exactly. Give the final integer only, digits with no commas."
+     }
+    ],
+    "temperature": 0,
+    "seed": 7,
+    "max_tokens": 8192
+   },
+   "expect": {
+    "content_contains": [
+     "2427775640326329221"
+    ],
+    "compute_calls_min": 1,
+    "no_tool_calls": true
    }
   }
  ]
