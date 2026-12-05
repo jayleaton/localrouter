@@ -1,5 +1,5 @@
 {
- "note": "Qwen4-35B-A3B in EXL3 4.08 bpw on a Mac (Metal): the checkpoint by Hugging Face revision and every file by size and sha256 (a tools/install/hf_pinned.py manifest). The engine is not pinned here: it is a TensorFold build with Qwen4 EXL3 Metal support, built locally from source that is not public, so its tensorfold-native is configuration (setup-macos.sh --engine BIN), as the Inkling-2-Mini Mac tool runs a locally built engine. bench_macos.py records the engine binary's sha256 and, when it sits in a git checkout, its commit, beside every measurement.",
+ "note": "Qwen4-35B-A3B in EXL3 4.08 bpw on a Mac (Metal): the checkpoint (its vision tower included) and the DFlash2 drafter, each by Hugging Face revision and every file by size and sha256 (tools/install/hf_pinned.py manifests). The engine is not pinned here: it is a TensorFold build with Qwen4 EXL3 Metal support, built locally from source that is not public, so its tensorfold-native is configuration (setup-macos.sh --engine BIN), as the Inkling-2-Mini Mac tool runs a locally built engine. bench_macos.py records the engine binary's sha256 and, when it sits in a git checkout, its commit, beside every measurement.",
  "engine": {
   "description": "a TensorFold build with Qwen4 EXL3 Metal support",
   "binary": "tensorfold-native",
@@ -11,6 +11,9 @@
    "--context",
    "--parallel",
    "--prompt-cache-gib",
+   "--vision",
+   "--vision-urls",
+   "--drafter",
    "--no-update-check"
   ]
  },
@@ -128,8 +131,22 @@
    ]
   }
  },
+ "drafter": {
+  "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+  "revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+  "files": {
+   "config.json": [
+    2072,
+    "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"
+   ],
+   "model.safetensors": [
+    790326352,
+    "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"
+   ]
+  }
+ },
  "unused": {
-  "model-vision.safetensors": "the vision tower: fetched and verified with the checkpoint, not served yet (text chat only)",
   "ngram_embedding.safetensors": "the BF16 n-gram embedding table (40,960,938,936 B): the engine memory-maps it, so its pages are file-backed and counted in RSS only while touched"
- }
+ },
+ "drafter_note": "RadixArk/Qwen4-35B-A3B-Dflash2: the DFlash2 draft for Qwen4-35B-A3B (BF16, 0.79 GB) that --drafter loads; drafted replies equal plain ones token for token. Its repository declares no licence."
 }
