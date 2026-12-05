@@ -3,8 +3,9 @@
 The `qwen4-35b-a3b` chat tool runs
 [jayleaton/Qwen4-35B-A3B-EXL3](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3) (EXL3, 4.08 bits per weight)
 on a TensorFold build with Qwen4 EXL3 Metal support (`tensorfold-native serve`), behind LocalRouter's
-`openai_server` engine. It is text only, optional, loaded on demand and unloaded when idle; `qwen3.8-27b` stays the
-default chat model. docs/dev/CHAT.md has the measured numbers and the memory booking.
+`openai_server` engine. It is text only and optional (its engine is built locally). When it is installed it is the
+Mac's default chat model and stays loaded; `qwen3.8-27b` then loads on demand when a request names it. Without it,
+`qwen3.8-27b` stays the default. docs/dev/CHAT.md has the measured numbers and the memory booking.
 
 The engine's source is not public, so nothing here fetches or pins it. Build it locally and name its binary:
 `setup-macos.sh --engine BIN` checks it and records its sha256 and git commit, and every bench run records them again

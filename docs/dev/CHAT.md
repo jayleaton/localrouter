@@ -467,7 +467,10 @@ marker names the binary it qualified.
 
 ## Qwen4 35B-A3B on the Mac (EXL3, TensorFold Metal)
 
-`qwen4-35b-a3b` is an optional chat tool on the Mac, loaded on demand beside `qwen3.8-27b`, which stays the default.
+`qwen4-35b-a3b` is an optional chat tool on the Mac (`bootstrap.sh --models ...,qwen4`; its engine is built locally).
+When it is installed it is the Mac's default chat model and stays loaded (residency `always`); `qwen3.8-27b` stays
+available and loads on demand when a request names it (the profile's `warm_unless`). A Mac without it keeps
+`qwen3.8-27b` as the warm default. The Spark and Strix Halo profiles are unchanged.
 
 - **Model.** [jayleaton/Qwen4-35B-A3B-EXL3](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3): Qwen4-35B-A3B (a
   mixture of experts, 256 experts with 8 active a token) in EXL3 at 4.08 bits per weight. The checkpoint carries a

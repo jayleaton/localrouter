@@ -24,13 +24,15 @@ jobs:
           for f in tools/install/*.sh deploy/jarvis/*.sh deploy/mac/*.sh deploy/strix-halo/*.sh tools/gufo/*.sh tools/chat/*.sh tools/chat/*/*.sh tools/spark/install.sh tools/spark/prepare.sh; do bash -n "$f"; done
           for f in deploy/profiles/*.json tools/twin/packs/sources/*.json tools/twin/packs/built/*.json; do jq empty "$f"; done
           for p in deploy/profiles/*.json; do tools/install/bootstrap.sh --profile "$(basename "$p" .json)" --prefix "$RUNNER_TEMP/jarvis" --dry-run; done
-          # the Mac service's config: default install renders non-optional models; all-models render covers optional ones too
+          # the Mac service's config: default install renders non-optional models (qwen3.8-27b the warm default chat); all-models render covers optional ones too (qwen4-35b-a3b the warm default chat, qwen3.8-27b on demand)
           JARVIS=$RUNNER_TEMP/jarvis RENDER_ONLY=1 deploy/mac/install.sh | jq -e --slurpfile p deploy/profiles/mac-apple-silicon.json '
             ($p[0].models | map(select(.optional != true) | {key: .id, value: .}) | from_entries) as $m
-            | (.tools | length) == ($m | length) and all(.tools[]; .resident_bytes == $m[.id].memory_bytes and .residency == (if $m[.id].warm == true then "always" else "on_demand" end))' > /dev/null
+            | [.tools[].id] as $ids | .defaults.chat_completion == "qwen3.8-27b"
+            and (.tools | length) == ($m | length) and all(.tools[]; .resident_bytes == $m[.id].memory_bytes and .residency == (if $m[.id].warm == true and all($m[.id].warm_unless[]?; . as $u | $ids | index($u) | not) then "always" else "on_demand" end))' > /dev/null
           JARVIS=$RUNNER_TEMP/jarvis TOOLS="$(jq -r '[.models[].id] | join(" ")' deploy/profiles/mac-apple-silicon.json)" RENDER_ONLY=1 deploy/mac/install.sh | jq -e --slurpfile p deploy/profiles/mac-apple-silicon.json '
             ($p[0].models | map({key: .id, value: .}) | from_entries) as $m
-            | (.tools | length) == ($m | length) and all(.tools[]; .resident_bytes == $m[.id].memory_bytes and .residency == (if $m[.id].warm == true then "always" else "on_demand" end))' > /dev/null
+            | [.tools[].id] as $ids | .defaults.chat_completion == "qwen4-35b-a3b"
+            and (.tools | length) == ($m | length) and all(.tools[]; .resident_bytes == $m[.id].memory_bytes and .residency == (if $m[.id].warm == true and all($m[.id].warm_unless[]?; . as $u | $ids | index($u) | not) then "always" else "on_demand" end))' > /dev/null
       - name: AMD detection against recorded hosts (tests/fixtures/amd; no GPU)
         run: bash tools/install/test_amd.sh
       - name: the openai_audio worker against a fake server (no GPU)

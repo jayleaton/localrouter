@@ -57,9 +57,12 @@ config() {
         error("config.json.in has the tools \([.tools[].id] | sort), the profile the models \($m | keys)") else . end
     | .tools |= map(select(.id | kept) | $m[.id] as $p
         | .resident_bytes = $p.memory_bytes | .working_bytes = ($p.working_bytes // 0)
-        | .residency = (if $p.warm == true then "always" else "on_demand" end) | del(.keep_loaded)
+        | .residency = (if $p.warm == true and all($p.warm_unless[]?; kept | not) then "always" else "on_demand" end)
+        | del(.keep_loaded)
         | if $p.reference_working_bytes then .options.reference_working_bytes = $p.reference_working_bytes else . end)
     | .voice.speech_models |= map(select(kept)) | .defaults |= with_entries(select(.value | kept))
+    | .defaults.chat_completion //= ([.tools[] | select(.kind == "chat") | .id] | first)
+    | if .defaults.chat_completion == null then del(.defaults.chat_completion) else . end
     | . + ($prof[0].deploy.daemon // {})
     | if $pairing == {} then . else .pairing = $pairing end'
 }

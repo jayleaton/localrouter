@@ -219,6 +219,7 @@
    "key": "chat",
    "id": "qwen3.8-27b",
    "warm": true,
+   "warm_unless": ["qwen4-35b-a3b"],
    "title": "Qwen3.8 27B chat: TensorFold 1.1.4 native Metal server, MLX 4-bit weights with the DFlash2 drafter",
    "licence": {
     "name": "Apache-2.0 (checkpoint, drafter and TensorFold)",
@@ -271,7 +272,7 @@
    "download_bytes": 21600000000,
    "disk_bytes": 27000000000,
    "memory_bytes": 23622320128,
-   "skip": "leave inkling out of --models; qwen3.8-27b remains the default chat model",
+   "skip": "leave inkling out of --models; the default chat model is unchanged",
    "steps": [
     {
      "id": "prepare",
@@ -288,7 +289,7 @@
    "key": "qwen4",
    "id": "qwen4-35b-a3b",
    "optional": true,
-   "warm": false,
+   "warm": true,
    "title": "Qwen4 35B-A3B chat: EXL3 4.08 bpw on a locally built TensorFold with Qwen4 EXL3 Metal support (text only, 32k context, 1 stream)",
    "licence": {
     "name": "Apache-2.0 (the checkpoint)",
@@ -298,7 +299,7 @@
    "download_bytes": 62051613340,
    "disk_bytes": 63000000000,
    "memory_bytes": 23890755584,
-   "skip": "leave qwen4 out of --models; qwen3.8-27b remains the default chat model",
+   "skip": "leave qwen4 out of --models; qwen3.8-27b is then the default chat model",
    "steps": [
     {
      "id": "fetch",

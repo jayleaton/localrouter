@@ -1,4 +1,7 @@
 {
+  "defaults": {
+    "chat_completion": "qwen4-35b-a3b"
+  },
   "tools": [
     {
       "id": "qwen4-35b-a3b",
@@ -8,8 +11,8 @@
       "weights": "/Users/USER/models/Qwen4-35B-A3B-EXL3",
       "resident_bytes": 23890755584,
       "working_bytes": 0,
-      "keep_loaded": false,
-      "priority": 97,
+      "keep_loaded": true,
+      "priority": 100,
       "idle_ttl_s": 600,
       "load_timeout_s": 900,
       "generate_timeout_s": 600,

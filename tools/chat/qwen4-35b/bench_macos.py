@@ -314,7 +314,8 @@ def daemon(args):
     binary = tool["options"]["server"][0]
     data = os.path.join(args.out, "data")
     os.makedirs(data)
-    t = dict(tool, idle_ttl_s=args.idle_ttl_s)
+    t = dict(tool, idle_ttl_s=args.idle_ttl_s, keep_loaded=False)
+    t.pop("residency", None)
     t.pop("qualification", None)
     dcfg = {"host": "127.0.0.1", "port": args.port, "data_dir": data, "reserve_bytes": 3 * GIB,
             "pairing": {"required": True}, "defaults": {"chat_completion": TOOL}, "tools": [t]}
