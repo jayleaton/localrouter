@@ -174,10 +174,12 @@ for s in "${todo[@]}"; do   # what the steps still to do (in this run: not the G
   fi
   need_dl=$((need_dl + $(jq '.download_bytes // 0' <<< "$s"))); need_disk=$((need_disk + $(jq '.disk_bytes // 0' <<< "$s")))
 done
+ids=$(for k in "${keys[@]}"; do model "$p" "$k" | jq -r .id; done | tr '\n' ' ')   # warm_unless names model ids
 for k in "${keys[@]}"; do
   m=$(model "$p" "$k")
   b=$(jq '.memory_bytes + (.working_bytes // 0)' <<< "$m")
-  if [ "$(jq .warm <<< "$m")" = true ] && [[ $fbk != *" $k "* ]]; then warm=$((warm + b)); elif [ "$b" -gt "$peak" ]; then peak=$b; fi
+  if [ "$(jq --arg ids " $ids" '.warm == true and all(.warm_unless[]?; . as $u | $ids | contains(" " + $u + " ") | not)' <<< "$m")" = true ] &&
+     [[ $fbk != *" $k "* ]]; then warm=$((warm + b)); elif [ "$b" -gt "$peak" ]; then peak=$b; fi
   while read -r a; do [ -n "$a" ] && accepts+=("$k: $a"); done < <(jq -r '.accept[]? // empty' <<< "$m")
 done
 free=$(hw_disk_free "$PREFIX") margin=$(($(jq .disk_margin_gib "$p") * 1073741824))

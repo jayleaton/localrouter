@@ -38,7 +38,8 @@ tools/install/bootstrap.sh --profile mac-apple-silicon --accept     # after read
 
 The run builds LocalRouter and downloads every model, about 60 GiB, each file checked against its pin. It then benches
 chat and runs Drama 3's Metal qualification, which writes the marker the daemon needs. `--models` picks a subset.
-Optional models (such as `Inkling-2-Mini`, key `inkling`) are skipped by default; include them explicitly with
+Optional models (such as `Inkling-2-Mini`, key `inkling`, and `qwen4-35b-a3b`, key `qwen4`, whose engine is built
+locally) are skipped by default; include them explicitly with
 `--models stt,decide,image,chat,inkling,tts,asset3d` (or `TOOLS="... Inkling-2-Mini" deploy/mac/install.sh`).
 Inkling's step (`tools/chat/inkling2-mini/fetch.sh --engine metal`) clones the recipe's public tree, which carries the
 recipe kit's release in `kit/` (no credentials). It builds the engine with `recipe prepare`, and `deploy/mac/install.sh` refuses a config whose Inkling argv is not the one the
@@ -52,7 +53,9 @@ Drama 3 and Whisper are warm.
   but not after a clean stop. Its models are its children and stop with it.
 - **The config** is generated, not hand-written: `$J/deploy/config.json`. `$J` is the `--prefix`, `~/jarvis` by
   default. Each selected model's tool entry comes from `deploy/mac/config.json.in`. Its booking and its residency
-  come from the profile, so the two never disagree: `always` for a warm model, `on_demand` for the rest. Settings
+  come from the profile, so the two never disagree: `always` for a warm model, `on_demand` for the rest. A model
+  whose `warm_unless` names a selected model is on demand instead: with `qwen4` selected, `qwen4-35b-a3b` is the warm
+  default chat model and `qwen3.8-27b` loads when a request names it. Settings
   can change a model's residency later (see Residency below) without a reinstall. The daemon's settings come from the profile's
   `deploy.daemon`, which holds `reserve_bytes` (see [Measured on the Mac](#measured-on-the-mac)).
 - **The log** is `$J/deploy/logs/daemon.log`. Each model's own log is under `$J/deploy/data/logs/`.

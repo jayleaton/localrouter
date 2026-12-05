@@ -83,6 +83,20 @@ class Bench(unittest.TestCase):
         with open(bm.DOC) as f:
             self.assertEqual(f.read(), text)
 
+    def test_record_keeps_parallel_and_renders_it(self):
+        self.record(run_fixture())
+        with open(bm.RESULTS) as f:
+            r = json.load(f)
+        r["parallel"] = {"4": {"engine_commit": "232f6161b6" + "0" * 30, "footprint_loaded_gib": 17.76,
+                               "footprint_peak_gib": 25.56, "wired_delta_peak_gib": 25.23, "single_decode_tok_s": 96.5,
+                               "aggregate_tok_s": 225.3, "per_stream_decode_tok_s": 57.8}}
+        with open(bm.RESULTS, "w") as f:
+            json.dump(r, f)
+        r = self.record(run_fixture())
+        self.assertIn("4", r["parallel"])
+        with open(bm.DOC) as f:
+            self.assertIn("4 at once 225.3 tok/s in all", f.read())
+
     def test_failed_run_is_not_recorded(self):
         for bad in ({"error": "Fail: x"}, {"left_running": ["server pid 1"]},
                     {"features": {"checks": 188, "failed": ["P1 whole1 = whole2 content"], "baseline": True}}):

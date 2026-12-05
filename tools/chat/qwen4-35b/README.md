@@ -3,8 +3,9 @@
 The `qwen4-35b-a3b` chat tool runs
 [jayleaton/Qwen4-35B-A3B-EXL3](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3) (EXL3, 4.08 bits per weight)
 on a TensorFold build with Qwen4 EXL3 Metal support (`tensorfold-native serve`), behind LocalRouter's
-`openai_server` engine. It is text only, optional, loaded on demand and unloaded when idle; `qwen3.8-27b` stays the
-default chat model. docs/dev/CHAT.md has the measured numbers and the memory booking.
+`openai_server` engine. It is text only and optional (its engine is built locally). When it is installed it is the
+Mac's default chat model and stays loaded; `qwen3.8-27b` then loads on demand when a request names it. Without it,
+`qwen3.8-27b` stays the default. docs/dev/CHAT.md has the measured numbers and the memory booking.
 
 The engine's source is not public, so nothing here fetches or pins it. Build it locally and name its binary:
 `setup-macos.sh --engine BIN` checks it and records its sha256 and git commit, and every bench run records them again
@@ -21,6 +22,7 @@ beside its numbers.
 | `bench_macos.py daemon\|record\|doc` | the measurement through a separate LocalRouter (pairing required, this tool alone): load, memory, prompts against the baseline, speed at ~2.5k and ~8k tokens, a cached next turn, idle unload; `--record` writes `results-macos.json` and the CHAT.md block |
 | `results-macos.json` | the last recorded run's numbers and engine commit |
 | `test_bench_macos.py` | `record` and `doc` without a GPU |
+| `parity_macos.py run\|matrix`, `parity_images.swift` | feature parity against another Mac chat tool (images, tools, thinking, streaming, sampling fields, context limit, prompt cache, logprobs, n, drafter, `/v1/responses`, MCP chat): the same real requests to each through a separate LocalRouter, every request and reply kept, then a matrix. Functional checks, not evals |
 
 ```sh
 tools/chat/qwen4-35b/fetch-macos.sh ROOT --models ~/models
@@ -32,3 +34,15 @@ python3 -I tools/chat/qwen4-35b/bench_macos.py daemon --bin zig-out/bin/localrou
 
 A newer engine that changes a greedy reply fails the baseline checks: look at the differences, then record a new
 baseline deliberately with `--write-baseline`.
+
+Parity with another chat tool, one model at a time, each from its own config (the images are drawn once):
+
+```sh
+swift tools/chat/qwen4-35b/parity_images.swift OUT/images
+python3 -I tools/chat/qwen4-35b/parity_macos.py run --bin zig-out/bin/localrouter --config ROOT/config.json \
+  --tool qwen4-35b-a3b --out OUT --images OUT/images
+python3 -I tools/chat/qwen4-35b/parity_macos.py run --bin zig-out/bin/localrouter --config OTHER.json \
+  --tool qwen3.8-27b --out OUT --images OUT/images
+python3 -I tools/chat/qwen4-35b/parity_macos.py matrix --out OUT --tools qwen3.8-27b qwen4-35b-a3b
+# after an engine change, re-run some sections into the same OUT: --only images[,context,...]
+```

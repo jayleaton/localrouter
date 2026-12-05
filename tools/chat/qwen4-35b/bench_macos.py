@@ -24,6 +24,11 @@ daemon  starts `LOCALROUTER serve` with this tool alone (its own config and data
 record  results-macos.json from a finished daemon run (the engine binary's sha256 and git commit, the host, memory,
         speed, the booking that peak suggests against config.macos.example.json's resident_bytes), then `doc`.
 doc     renders results-macos.json into docs/dev/CHAT.md between its qwen4-35b-a3b bench markers.
+parallel --config CONFIG --out OUT --n N
+        the cost of the server's --parallel N, which LocalRouter itself does not use (a lane runs one job at a time):
+        the tool's server argv started directly with --parallel N on a free loopback port, then N cold code prompts
+        (512 tokens) at once and one alone. Records the footprint and wired peaks and the single and aggregate decode
+        in results-macos.json under "parallel", then `doc`. Wrap it in the host's GPU lock.
 
 Speed: decode tok/s is (completion tokens - 1) / (wall - TTFT) of a stream; prompt sizes are the server's prompt_tokens
 (the documents are sized at 4 characters a token, the real count is 10 to 25% more or less).
@@ -204,8 +209,9 @@ SPEED_KEYS = ("prompt_tokens", "cached_tokens", "completion_tokens", "finish_rea
               "decode_tok_s", "prefill_tok_s")
 
 
-def speed_case(port, label, messages, max_tokens, out_dir, timeout):
-    body = dict(NO_THINK, model=TOOL, messages=messages, max_tokens=max_tokens, stream=True)
+def speed_case(port, label, messages, max_tokens, out_dir, timeout, extra=None):
+    body = dict(extra if extra is not None else NO_THINK, model=TOOL, messages=messages, max_tokens=max_tokens,
+                stream=True)
     rec = chat(port, body, timeout, os.path.join(out_dir, f"{label}.sse"))
     ttft, n = rec.get("ttft_s"), rec.get("completion_tokens")
     if ttft and n and rec["wall_s"] > ttft:
@@ -213,6 +219,7 @@ def speed_case(port, label, messages, max_tokens, out_dir, timeout):
     if ttft and rec.get("prompt_tokens"):
         rec["prefill_tok_s"] = round((rec["prompt_tokens"] - (rec.get("cached_tokens") or 0)) / ttft, 1)
     short = {k: rec.get(k) for k in ("status", "error") + SPEED_KEYS}
+    short["content"], short["reasoning_content"] = rec.get("content"), rec.get("reasoning_content")
     print(f"{label}: {json.dumps(short)}", flush=True)
     if rec.get("error"):
         raise Fail(f"{label}: {rec['error']}")
@@ -234,6 +241,25 @@ def speed(port, out_dir, timeout, salt, long):
             msgs += [{"role": "assistant", "content": reply},
                      {"role": "user", "content": "Which section of the document is the longest? Answer in one sentence."}]
             res[f"next_turn_{tag}"] = speed_case(port, f"next_turn_{tag}", msgs, 64, out_dir, timeout)
+            # The same turn again under a new cache_salt (the server keys its prompt cache by it): nothing is cached,
+            # and the greedy reply must be the cached turn's, token for token.
+            res[f"next_turn_uncached_{tag}"] = u = speed_case(port, f"next_turn_uncached_{tag}", msgs, 64, out_dir,
+                                                              timeout, dict(NO_THINK, cache_salt=f"{salt}-uncached"))
+            c = res[f"next_turn_{tag}"]
+            if (c["content"], c["completion_tokens"]) != (u["content"], u["completion_tokens"]):
+                raise Fail(f"the cached next turn differs from the uncached one: {c['content']!r} vs {u['content']!r}")
+            if u.get("cached_tokens"):
+                raise Fail(f"the salted turn still had {u['cached_tokens']} cached tokens")
+    # The Mac voice loop's request to the default chat model (deploy/mac/config.json.in voice.chat_extra and
+    # temperature): thinking off; no reasoning may come back, and the first token must come promptly.
+    v = speed_case(port, "voice", [{"role": "user", "content": f"[{salt}] Hi! What's a good name for a grey cat?"}],
+                   200, out_dir, timeout, {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "none",
+                                           "top_p": 0.8, "temperature": 0.7, "stream_options": {"include_usage": True}})
+    v["think_leak"] = bool(v.get("reasoning_content")) or "<think>" in (v.get("content") or "") or \
+        "</think>" in (v.get("content") or "")
+    res["voice"] = v
+    if v["think_leak"] or not v.get("content"):
+        raise Fail(f"voice request: reasoning came back or no content: {v}")
     return res
 
 
@@ -309,7 +335,8 @@ def daemon(args):
     binary = tool["options"]["server"][0]
     data = os.path.join(args.out, "data")
     os.makedirs(data)
-    t = dict(tool, idle_ttl_s=args.idle_ttl_s)
+    t = dict(tool, idle_ttl_s=args.idle_ttl_s, keep_loaded=False)
+    t.pop("residency", None)
     t.pop("qualification", None)
     dcfg = {"host": "127.0.0.1", "port": args.port, "data_dir": data, "reserve_bytes": 3 * GIB,
             "pairing": {"required": True}, "defaults": {"chat_completion": TOOL}, "tools": [t]}
@@ -453,6 +480,8 @@ def record_run(out):
         "idle_unload": dict(run["idle_unload"], idle_ttl_s=run["idle_ttl_s"]),
         "stop": run.get("stop"),
     }
+    if os.path.exists(RESULTS) and read_json(RESULTS).get("parallel"):
+        res["parallel"] = read_json(RESULTS)["parallel"]  # measured separately (`parallel`); kept until re-measured
     write_json(RESULTS, res)
     print(f"record: wrote {RESULTS}", flush=True)
     b = res["booking"]
@@ -488,13 +517,27 @@ def render(r):
                          f"(prefill {d.get('prefill_tok_s'):,} tok/s), decode {d.get('decode_tok_s')} tok/s |")
     n = row("next_turn_2.5k")
     if n:
+        u = row("next_turn_uncached_2.5k")
         lines.append(f"| Next turn of that ~2.5k conversation | TTFT {n.get('ttft_s')} s, `cached_tokens` "
-                     f"{n.get('cached_tokens'):,} of {n.get('prompt_tokens'):,} |")
+                     f"{n.get('cached_tokens'):,} of {n.get('prompt_tokens'):,}" + (
+                         f"; uncached (a new `cache_salt`) {u.get('ttft_s')} s, the same {u.get('completion_tokens')} "
+                         f"tokens" if u else "") + " |")
+    v = row("voice")
+    if v:
+        lines.append(f"| The voice loop's request (thinking off, `reasoning_effort` none, `top_p` 0.8, temperature 0.7) "
+                     f"| TTFT {v.get('ttft_s')} s, {v.get('completion_tokens')} tokens, no reasoning returned |")
     i = r["idle_unload"]
     lines += [
         f"| prompts.json (whole twice, streamed once; = baseline-macos.json) | {r['features']} checks pass |",
         f"| Idle unload (`idle_ttl_s` {i['idle_ttl_s']} for the run) | `{i['state']}` {i['after_s']} s after the last "
         f"reply, server gone |",
+    ]
+    for n, pr in sorted((r.get("parallel") or {}).items(), key=lambda kv: int(kv[0])):
+        lines.append(f"| `--parallel {n}` (direct, engine `{(pr.get('engine_commit') or 'unknown')[:10]}`) | "
+                     f"footprint {pr['footprint_loaded_gib']} GiB loaded, {pr['footprint_peak_gib']} GiB peak (wired "
+                     f"+{pr['wired_delta_peak_gib']} GiB); one stream {pr['single_decode_tok_s']} tok/s, {n} at once "
+                     f"{pr['aggregate_tok_s']} tok/s in all ({pr['per_stream_decode_tok_s']} each) |")
+    lines += [
         f"| `resident_bytes` | {b['configured_resident_bytes']:,} ({b['configured_resident_bytes'] / GIB:.2f} GiB): "
         f"the measured peak {b['measured_peak_bytes'] / GIB:.2f} GiB plus {b['margin_bytes'] / GIB:g} GiB, rounded up "
         f"to 0.25 GiB |",
@@ -518,6 +561,72 @@ def update_doc():
     print(f"doc: {DOC} {'updated' if new != text else 'unchanged'}", flush=True)
 
 
+def parallel(args):
+    cfg = read_json(args.config)
+    tool = next(t for t in cfg["tools"] if t.get("id") == TOOL)
+    port = ql.free_port()
+    argv = ql.server_argv(tool, port)
+    argv[argv.index("--parallel") + 1] = str(args.n)
+    binary = argv[0]
+    res = {"n": args.n, "argv": argv, "engine": engine_info(binary), "error": None}
+    log = os.path.join(args.out, "server.log")
+    w0 = wired()
+    p = sampler = None
+    try:
+        with open(log, "wb") as logf:
+            p = subprocess.Popen(argv, env=ql.server_env(tool), stdin=subprocess.DEVNULL, stdout=logf,
+                                 stderr=subprocess.STDOUT)
+        ql.wait_health(p, port, "/health", int(tool.get("load_timeout_s") or 900), log)
+        res["footprint_loaded"], _ = footprint(p.pid)
+        sampler = Sampler(p.pid, os.path.join(args.out, "memory.log"), w0)
+        sampler.start()
+        out_dir = os.path.join(args.out, "speed")
+        os.makedirs(out_dir)
+        salt = str(time.time_ns())
+        msgs = lambda i: [{"role": "user", "content": f"[{salt}-{i}] {CODE}"}]  # noqa: E731
+        res["single"] = speed_case(port, "single", msgs("single"), 512, out_dir, 900)
+        recs = [None] * args.n
+
+        def one(i):
+            recs[i] = speed_case(port, f"stream{i}", msgs(i), 512, out_dir, 900)
+        t0 = time.monotonic()
+        threads = [threading.Thread(target=one, args=(i,)) for i in range(args.n)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        wall = time.monotonic() - t0
+        if any(r is None for r in recs):
+            raise Fail("a concurrent stream failed (above)")
+        res["streams"], res["wall_s"] = recs, round(wall, 3)
+        res["aggregate_tok_s"] = round(sum(r["completion_tokens"] for r in recs) / wall, 1)
+        _, res["footprint_lifetime_max"] = footprint(p.pid)
+    except Exception as e:
+        res["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        if sampler is not None:
+            sampler.stop.set()
+            sampler.join()
+            res["peak"] = dict(sampler.peak, footprint=max(sampler.peak["footprint"], res.get("footprint_lifetime_max") or 0))
+        if p is not None:
+            res["stop"] = ql.stop_process(p, ql.STOP_GRACE_S)
+        write_json(os.path.join(args.out, "parallel.json"), res)
+    if res["error"]:
+        print(f"parallel: {res['error']}", flush=True)
+        return 1
+    g = lambda b: round(b / GIB, 2)  # noqa: E731
+    summary = {"engine_commit": res["engine"].get("commit"), "footprint_loaded_gib": g(res["footprint_loaded"]),
+               "footprint_peak_gib": g(res["peak"]["footprint"]), "wired_delta_peak_gib": g(res["peak"]["wired_delta"]),
+               "single_decode_tok_s": res["single"]["decode_tok_s"], "aggregate_tok_s": res["aggregate_tok_s"],
+               "per_stream_decode_tok_s": round(sum(r["decode_tok_s"] for r in res["streams"]) / args.n, 1)}
+    print(f"parallel {args.n}: {json.dumps(summary)}", flush=True)
+    r = read_json(RESULTS)
+    r.setdefault("parallel", {})[str(args.n)] = summary
+    write_json(RESULTS, r)
+    update_doc()
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="mode", required=True)
@@ -533,6 +642,10 @@ def main():
     r = sub.add_parser("record")
     r.add_argument("--run", required=True)
     sub.add_parser("doc")
+    q = sub.add_parser("parallel")
+    q.add_argument("--config", required=True)
+    q.add_argument("--out", required=True)
+    q.add_argument("--n", type=int, default=4)
     args = ap.parse_args()
     if args.mode == "record":
         record_run(args.run)
@@ -545,7 +658,7 @@ def main():
     if os.listdir(args.out):
         sys.exit(f"bench_macos.py: {args.out} is not empty: give each run a new OUT")
     signal.signal(signal.SIGTERM, ql.on_term)
-    return daemon(args)
+    return parallel(args) if args.mode == "parallel" else daemon(args)
 
 
 if __name__ == "__main__":
