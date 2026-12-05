@@ -9,7 +9,7 @@
       "name": "Qwen4 35B-A3B (EXL3 4.08 bpw, TensorFold Metal, DFlash2 drafter, vision)",
       "engine": "openai_server",
       "weights": "/Users/USER/models/Qwen4-35B-A3B-EXL3",
-      "resident_bytes": 30333206528,
+      "resident_bytes": 33285996544,
       "working_bytes": 0,
       "keep_loaded": true,
       "priority": 100,
@@ -25,7 +25,7 @@
                    "--drafter", "/Users/USER/models/Qwen4-35B-A3B-Dflash2", "--no-update-check"],
         "env": {"TENSORFOLD_NO_UPDATE_CHECK": "1", "TF_DRAIN_S": "5"},
         "health": "/health",
-        "memory": "measured on an M5 Ultra (96 GiB) through LocalRouter, engine commit 45c454b6ae with --vision and the DFlash2 drafter (docs/dev/CHAT.md, results-macos.json): phys_footprint 21.48 GiB loaded, 26.68 GiB peak over a 31.6k-token prompt, a 2560x1440 picture and the 4 GiB prompt cache; host wired memory +23.19 GiB at most; 28.25 GiB = that peak plus 1.5 GiB, rounded up to 0.25 GiB. RSS reached 40.17 GiB: the rest is the memory-mapped n-gram table's file-backed pages, not booked (when the host reclaims them, prompts read them from disk again: 46 s instead of 28 s to the first token at 31.6k with a cold page cache)"
+        "memory": "measured on an M5 Ultra (96 GiB) through LocalRouter, engine commit 9492d86334 with --vision and the DFlash2 drafter (docs/dev/CHAT.md, results-macos.json): phys_footprint 24.21 GiB loaded, 29.40 GiB peak over a 31.6k-token prompt, a 2560x1440 picture and the 4 GiB prompt cache; host wired memory +26.31 GiB at most; 31.00 GiB = that peak plus 1.5 GiB, rounded up to 0.25 GiB. RSS reached 41.85 GiB: the rest is the memory-mapped n-gram table's file-backed pages, not booked (when the host reclaims them, prompts read them from disk again: 46 s instead of 28 s to the first token at 31.6k with a cold page cache at 45c454b6ae)"
       }
     }
   ]

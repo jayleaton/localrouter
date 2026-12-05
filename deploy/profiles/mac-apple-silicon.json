@@ -298,7 +298,7 @@
    "pins": "tools/chat/qwen4-35b/pins-macos.json (the checkpoint and the drafter by revision, every file by size and sha256; the engine is not public and is built locally: QWEN4_BIN)",
    "download_bytes": 62841941764,
    "disk_bytes": 64000000000,
-   "memory_bytes": 30333206528,
+   "memory_bytes": 33285996544,
    "skip": "leave qwen4 out of --models; qwen3.8-27b is then the default chat model",
    "steps": [
     {

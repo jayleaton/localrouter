@@ -2,7 +2,7 @@
  "notes": [
   "Written by tools/chat/qwen4-35b/bench_macos.py record from a daemon run (bench.json); `bench_macos.py doc` renders it into docs/dev/CHAT.md."
  ],
- "measured_at": "2026-12-05T16:25:04+0800",
+ "measured_at": "2026-12-06T00:23:50+0800",
  "host": {
   "chip": "Apple M5 Ultra",
   "memory_gib": 96,
@@ -11,9 +11,9 @@
  "engine": {
   "description": "a TensorFold build with Qwen4 EXL3 Metal support",
   "version": "tensorfold-native 1.0.0",
-  "commit": "45c454b6ae47fb98c9618705037a3f14cf4e6b2f",
+  "commit": "9492d86334c318be2d862f7fceef3773ca0422bc",
   "dirty": false,
-  "binary_sha256": "bcef989fbe1f2426b5860776601e8655c503756ef12456b17f3fb5ea05036186"
+  "binary_sha256": "3ff6ca51f63e66a735e9c31b09d2643808e74eb3ae3fe3a0e88c8abd445f1898"
  },
  "checkpoint": {
   "repo": "jayleaton/Qwen4-35B-A3B-EXL3",
@@ -39,20 +39,20 @@
   "--no-update-check"
  ],
  "through": "LocalRouter (localrouter serve, pairing required, this tool alone)",
- "load_s": 4.23,
+ "load_s": 4.42,
  "memory_gib": {
-  "footprint_loaded": 21.48,
-  "footprint_peak": 26.68,
-  "wired_delta_loaded": 21.09,
-  "wired_delta_peak": 23.19,
+  "footprint_loaded": 24.21,
+  "footprint_peak": 29.4,
+  "wired_delta_loaded": 21.59,
+  "wired_delta_peak": 26.31,
   "rss_loaded": 36.36,
-  "rss_peak": 40.17
+  "rss_peak": 41.85
  },
  "booking": {
-  "measured_peak_bytes": 28647648080,
+  "measured_peak_bytes": 31567309648,
   "margin_bytes": 1610612736,
-  "suggested_resident_bytes": 30333206528,
-  "configured_resident_bytes": 30333206528
+  "suggested_resident_bytes": 33285996544,
+  "configured_resident_bytes": 33285996544
  },
  "features": "188 of 188",
  "baseline": true,
@@ -64,11 +64,11 @@
    "cached_tokens": 16,
    "completion_tokens": 512,
    "finish_reason": "length",
-   "ttft_s": 0.128,
-   "wall_s": 4.89,
-   "decode_tok_s": 107.3,
-   "prefill_tok_s": 539.1,
-   "content": "```python\n\"\"\"\nttllru.py \u2014 Thread-safe LRU Cache with per-entry TTL, memoization decorator,\nand comprehensive unit tests.\n\nFeatures\n--------\n1. **TTLLRUCache**: An LRU (Least Recently Used) cache where every entry\n   carries its own time-to-live (TTL).  Expired entries are lazily evicted\n   on access and eagerly evicted when capacity is exceeded.\n\n2. **@memoize**: A decorator that wraps any callable and transparently\n   caches its results in a TTLLRUCache instance.\n\n3. **unittest suite**: Tests covering basic operations, LRU eviction order,\n   TTL expiry, decorator behaviour, and multi-threaded concurrency safety.\n\nUsage\n-----\n    cache = TTLLRUCache(maxsize=128, default_ttl=60.0)\n\n    @memoize(cache)\n    def expensive(x):\n        ...\n\n    cache.put(\"key\", \"value\", ttl=30)\n    val = cache.get(\"key\")\n\"\"\"\n\nfrom __future__ import annotations\n\nimport functools\nimport threading\nimport time\nfrom collections import OrderedDict\nfrom typing import Any, Callable, Hashable, Optional\n\n\n# ---------------------------------------------------------------------------\n# Core cache implementation\n# ---------------------------------------------------------------------------\n\nclass TTLLRUCache:\n    \"\"\"Thread-safe LRU cache with per-entry TTL.\n\n    Parameters\n    ----------\n    maxsize : int\n        Maximum number of entries the cache may hold.  When the cache is\n        full and a new entry is inserted, the *least recently used* entry\n        is evicted first.\n    default_ttl : float | None\n        Default time-to-live in **seconds** for entries that do not supply\n        an explicit ``ttl`` argument.  ``None`` means entries never expire\n        (subject only to LRU eviction).\n\n    Notes\n    -----\n    * Every public method acquires an internal lock, making the cache safe\n      to use from multiple threads.\n    * Expiry is checked **lazily** on ``get`` / ``__contains__`` and\n      **eagerly** on ``put`` (the oldest expired entry is removed when\n      capacity is exceeded).\n    \"\"\"\n\n    def __init__(self, maxsize: int = 128, default_ttl: Optional[float] = None) -> None:\n        if maxsize < 1:",
+   "ttft_s": 0.126,
+   "wall_s": 3.747,
+   "decode_tok_s": 141.1,
+   "prefill_tok_s": 547.6,
+   "content": "```python\n\"\"\"\nttllru.py \u2014 Thread-safe LRU Cache with per-entry TTL, a memoization decorator,\nand comprehensive unit tests.\n\nFeatures\n--------\n1. **TTLLRUCache**: An LRU (Least Recently Used) eviction cache where every entry\n   carries its own time-to-live (TTL).  When an entry is accessed it is promoted to\n   \"most recently used\"; when the cache exceeds its capacity the least-recently-used\n   entry is evicted.  Expired entries are lazily removed on access and eagerly\n   removed by a background sweeper thread.\n\n2. **@cached(ttl, maxsize)**: A decorator that memoizes a function's return values\n   into a TTLLRUCache instance, keyed on the function's positional and keyword\n   arguments.\n\n3. **Unit tests**: Cover basic get/set, LRU eviction order, TTL expiry,\n   decorator correctness, and multi-threaded concurrency safety.\n\"\"\"\n\nfrom __future__ import annotations\n\nimport functools\nimport threading\nimport time\nfrom collections import OrderedDict\nfrom typing import Any, Callable, Hashable, Optional\n\n\n# ---------------------------------------------------------------------------\n# Core cache implementation\n# ---------------------------------------------------------------------------\n\nclass _Entry:\n    \"\"\"Internal container that pairs a value with its expiration timestamp.\"\"\"\n\n    __slots__ = (\"value\", \"expires_at\")\n\n    def __init__(self, value: Any, expires_at: float) -> None:\n        self.value = value\n        self.expires_at = expires_at\n\n    def is_expired(self, now: float) -> bool:\n        \"\"\"Return *True* if the entry's TTL has elapsed.\"\"\"\n        return now >= self.expires_at\n\n\nclass TTLLRUCache:\n    \"\"\"\n    A thread-safe LRU cache where every entry has an individual TTL.\n\n    Parameters\n    ----------\n    maxsize : int\n        Maximum number of entries the cache may hold.  Must be > 0.\n    default_ttl : float\n        Default time-to-live in **seconds** for entries that do not specify\n        their own TTL.\n    sweeper_interval : float | None\n        If set (e.g. 1.0), a daemon background thread will wake up every\n        *sweeper_interval* seconds and purge expired entries.  Set to *None*\n        to rely solely on lazy (on-access) expiry.\n\n    Notes\n    -----\n",
    "reasoning_content": ""
   },
   "doc_2.5k": {
@@ -78,11 +78,11 @@
    "cached_tokens": 16,
    "completion_tokens": 256,
    "finish_reason": "length",
-   "ttft_s": 3.149,
-   "wall_s": 5.495,
-   "decode_tok_s": 108.7,
-   "prefill_tok_s": 977.8,
-   "content": "\u2022 **Overview / Hero section** \u2014 LocalRouter is an early-stage, actively developed project that transforms a single NVIDIA DGX Spark into a full-duplex voice assistant (\"Jarvis\") capable of real-time conversation with barge-in support, image generation, and video generation, all running locally on the machine. It bundles chat (Qwen3.8 27B), voice synthesis (Fish Audio Drama 3 with six voices), speech recognition (Whisper large-v3-turbo with Silero VAD), image generation/editing (Qwen-Image 2.1 Turbo), and video generation with audio (MiniMax H3). A single Zig daemon manages the entire machine, keeping the voice loop and chat warm, loading other models on demand, managing memory, and exposing everything to agents via MCP and an OpenAI-compatible API.\n\n\u2022 **Quick Start** \u2014 Users can instruct a coding agent (Claude Code, Codex, T3, etc.) to read INSTALL.md and set up LocalRouter automatically. Alternatively, users can run the bootstrap script manually with a `--dry-run` flag to preview the plan (steps, downloads, disk, memory, licences) and then `--accept` to proceed. The installer downloads and qualifies all models",
+   "ttft_s": 3.081,
+   "wall_s": 4.863,
+   "decode_tok_s": 143.1,
+   "prefill_tok_s": 999.4,
+   "content": "Here is a detailed summary of the document, broken down by section:\n\n*   **Introduction and Overview**\n    *   LocalRouter is a software solution that transforms a single NVIDIA DGX Spark into a full-duplex \"Jarvis\" style AI system capable of two-way voice conversation, image generation, and video creation.\n    *   The system is designed to run entirely locally on the hardware, featuring a chat model (Qwen3.8 27B), voice synthesis (Fish Audio Drama 3), speech recognition (Whisper large-v3-turbo), and media generation tools (Qwen-Image and MiniMax H3).\n    *   It is managed by a lightweight Zig daemon that handles memory allocation, keeps models warm, and exposes tools via MCP and an OpenAI-compatible API.\n\n*   **Quick Start Instructions**\n    *   Users can instruct coding agents (like Claude Code or Codex) to read the `INSTALL.md` file to set up the system automatically.\n    *   Manual installation involves cloning the repository and running a bootstrap script (`tools/install/bootstrap.sh`) with specific profiles (e.g., `jarvis-gb10`), which handles downloading models, checking licenses, and setting up systemd",
    "reasoning_content": ""
   },
   "next_turn_2.5k": {
@@ -90,13 +90,13 @@
    "error": null,
    "prompt_tokens": 3377,
    "cached_tokens": 3356,
-   "completion_tokens": 35,
+   "completion_tokens": 31,
    "finish_reason": "stop",
-   "ttft_s": 0.271,
-   "wall_s": 0.656,
-   "decode_tok_s": 88.3,
-   "prefill_tok_s": 77.5,
-   "content": "The \"Measured on a DGX Spark\" section is the longest, containing a detailed table of performance benchmarks across voice, chat, image, video, and memory metrics.",
+   "ttft_s": 0.287,
+   "wall_s": 0.538,
+   "decode_tok_s": 119.5,
+   "prefill_tok_s": 73.2,
+   "content": "The \"Measured on a DGX Spark\" section is the longest, containing the most detailed performance metrics and timing data across its table and explanatory paragraphs.",
    "reasoning_content": ""
   },
   "next_turn_uncached_2.5k": {
@@ -104,13 +104,13 @@
    "error": null,
    "prompt_tokens": 3377,
    "cached_tokens": 0,
-   "completion_tokens": 35,
+   "completion_tokens": 31,
    "finish_reason": "stop",
-   "ttft_s": 2.917,
-   "wall_s": 3.258,
-   "decode_tok_s": 99.7,
-   "prefill_tok_s": 1157.7,
-   "content": "The \"Measured on a DGX Spark\" section is the longest, containing a detailed table of performance benchmarks across voice, chat, image, video, and memory metrics.",
+   "ttft_s": 2.85,
+   "wall_s": 3.109,
+   "decode_tok_s": 115.8,
+   "prefill_tok_s": 1184.9,
+   "content": "The \"Measured on a DGX Spark\" section is the longest, containing the most detailed performance metrics and timing data across its table and explanatory paragraphs.",
    "reasoning_content": ""
   },
   "doc_8k": {
@@ -120,11 +120,11 @@
    "cached_tokens": 16,
    "completion_tokens": 256,
    "finish_reason": "length",
-   "ttft_s": 8.354,
-   "wall_s": 10.976,
-   "decode_tok_s": 97.3,
-   "prefill_tok_s": 1138.9,
-   "content": "Here is a detailed summary of the document, broken down by section:\n\n*   **Introduction and Overview**\n    *   LocalRouter is a software solution designed to turn an NVIDIA DGX Spark into a full-duplex \"Jarvis\" style AI box capable of two-way voice interaction, image generation, and video creation.\n    *   The system runs entirely locally on the hardware, utilizing specific models for different tasks: Qwen3.8 27B for chat, Fish Audio Drama 3 for voice, Whisper for hearing, Qwen-Image for visuals, and MiniMax H3 for video.\n    *   It is managed by a single Zig daemon that handles memory allocation, model loading, and exposes the tools via MCP (Model Context Protocol) and an OpenAI-compatible API.\n    *   The project is currently in an early preview stage, meaning users should expect bugs and breaking changes.\n\n*   **Quick Start and Installation**\n    *   Installation is designed to be agent-driven, where a coding agent reads the `INSTALL.md` file to execute a deterministic sequence of commands.\n    *   Users can manually run a bootstrap script (`tools/install/bootstrap.sh`) which offers a \"dry-run\" mode to preview steps,",
+   "ttft_s": 8.189,
+   "wall_s": 10.371,
+   "decode_tok_s": 116.9,
+   "prefill_tok_s": 1161.8,
+   "content": "Here is a detailed summary of the document, broken down by section:\n\n*   **Introduction and Overview**\n    *   LocalRouter is a software solution designed to turn a single NVIDIA DGX Spark into a full-duplex \"Jarvis\" style AI box capable of two-way conversation, image generation, and video creation.\n    *   The system runs entirely locally on the hardware, utilizing specific models for different tasks: Qwen3.8 27B for chat, Fish Audio Drama 3 for voice, Whisper for hearing, Qwen-Image for visuals, and MiniMax H3 for video.\n    *   It is managed by a single Zig daemon that handles memory allocation, keeps models warm, and exposes tools via MCP and an OpenAI-compatible API.\n    *   The project is currently in an early preview stage, meaning users should expect bugs and potential breaking changes.\n\n*   **Quick Start and Installation**\n    *   Users can install the system by instructing a coding agent to read the `INSTALL.md` file or by running a bootstrap script manually.\n    *   The installation process involves a dry run to check the plan (downloads, disk space, licenses) followed by an acceptance step to begin the actual installation",
    "reasoning_content": ""
   },
   "doc_28k": {
@@ -134,11 +134,11 @@
    "cached_tokens": 16,
    "completion_tokens": 256,
    "finish_reason": "length",
-   "ttft_s": 27.914,
-   "wall_s": 30.715,
-   "decode_tok_s": 91.0,
-   "prefill_tok_s": 1131.9,
-   "content": "Here is a detailed summary of the provided documentation, broken down by section:\n\n**LocalRouter Overview**\n*   **Purpose:** LocalRouter is a software suite that transforms an NVIDIA DGX Spark into a fully capable, full-duplex AI assistant (\"Jarvis\") capable of voice interaction, image generation, and video creation.\n*   **Core Capabilities:** It handles chat (using Qwen3.8 27B), voice synthesis (Fish Audio Drama 3), speech-to-text (Whisper), image generation/editing (Qwen-Image 2.1), and video generation with audio (MiniMax H3).\n*   **Architecture:** A single Zig-based daemon manages the machine's resources, keeping the voice loop and chat models warm while loading other models on demand. It exposes these capabilities via MCP (Model Context Protocol) and an OpenAI-compatible API.\n*   **Installation:** The system is designed for easy setup via a bootstrap script that handles downloads, model qualification, and system configuration. It supports NVIDIA DGX Spark (GB10) and has a preview profile for Apple Silicon Macs.\n\n**Quick Start and Hardware Requirements**\n*   **Setup:** Users can install the system by running a bootstrap script which",
+   "ttft_s": 27.478,
+   "wall_s": 29.562,
+   "decode_tok_s": 122.4,
+   "prefill_tok_s": 1149.9,
+   "content": "Here is a detailed summary of the provided documentation, broken down by section:\n\n**LocalRouter Overview**\n*   **Purpose:** LocalRouter is a software suite that transforms an NVIDIA DGX Spark into a fully capable, local \"Jarvis-like\" AI assistant. It handles full-duplex voice conversations, image generation, and video generation entirely on the local machine.\n*   **Core Capabilities:** It supports chat (using Qwen3.8 27B), voice synthesis (Fish Audio Drama 3), speech-to-text (Whisper large-v3-turbo), text-to-image (Qwen-Image 2.1), and text-to-video (MiniMax H3).\n*   **Architecture:** A lightweight Zig daemon manages the hardware, keeping the voice loop and chat models warm in memory while dynamically loading and unloading other models (like image/video generators) as needed. It exposes these capabilities via MCP and an OpenAI-compatible API.\n*   **Installation:** The setup is designed to be executed by AI coding agents (like Claude Code or Codex) using a deterministic script (`bootstrap.sh`). It handles downloading models, verifying licenses, and setting up systemd services.\n*   **Performance:** On a DGX Spark,",
    "reasoning_content": ""
   },
   "image_2560": {
@@ -146,13 +146,13 @@
    "error": null,
    "prompt_tokens": 3653,
    "cached_tokens": 16,
-   "completion_tokens": 50,
+   "completion_tokens": 64,
    "finish_reason": "stop",
-   "ttft_s": 5.688,
-   "wall_s": 6.243,
-   "decode_tok_s": 88.3,
-   "prefill_tok_s": 639.4,
-   "content": "This image is a smooth, abstract color gradient that transitions diagonally from deep blue and magenta in the top-left corner to bright lime green and pale yellow in the bottom-right corner, blending through intermediate hues of teal, pink, and olive.",
+   "ttft_s": 5.658,
+   "wall_s": 6.247,
+   "decode_tok_s": 107.0,
+   "prefill_tok_s": 642.8,
+   "content": "This is a smooth, abstract gradient background that transitions diagonally from deep blue and purple in the upper-left corner, through teal and green in the lower-left, to warm pink, orange, and yellow in the upper-right and lower-right corners, creating a vibrant, modern color blend with no distinct objects or text.",
    "reasoning_content": ""
   },
   "voice": {
@@ -160,13 +160,13 @@
    "error": null,
    "prompt_tokens": 56,
    "cached_tokens": 16,
-   "completion_tokens": 164,
-   "finish_reason": "stop",
-   "ttft_s": 0.108,
-   "wall_s": 1.769,
-   "decode_tok_s": 98.1,
-   "prefill_tok_s": 370.4,
-   "content": "Here are some ideas, grouped by vibe:\n\n**Classic & Elegant**\n- Ash\n- Sterling\n- Smokey\n- Earl (grey, after tea)\n- Cinder\n\n**Food-Inspired**\n- Tofu\n- Meatball\n- Sesame\n- Truffle\n\n**Playful**\n- Muffin\n- Dust Bunny\n- Pixel\n- Flakes (like the cereal)\n\n**Mythological / Literary**\n- Luna\n- Odin\n- Storm\n- Shadow\n\n**Short & Punchy**\n- Gaz\n- Brie\n- Fig\n- Jet\n\nIf you can share anything about the cat's personality, coat pattern (solid grey, tabby-ish grey, silver), or gender, I can narrow it down further!",
+   "completion_tokens": 200,
+   "finish_reason": "length",
+   "ttft_s": 0.12,
+   "wall_s": 1.832,
+   "decode_tok_s": 116.2,
+   "prefill_tok_s": 333.3,
+   "content": "Here are some suggestions for a grey cat name:\n\n**Classic & Elegant**\n- Ash\n- Sterling\n- Smokey\n- Earl (as in Earl Grey)\n- Cinder\n\n**Nature-Inspired**\n- Foggy\n- Storm\n- Mist\n- Slate\n- Thunder\n\n**Food-Inspired**\n- Muffin (blueberry muffin vibes)\n- Toffee\n- Truffle\n- Sesame\n\n**Playful & Fun**\n- Button\n- Pixel\n- Biscuit\n- Whiskers\n- Dobby\n\n**Strong & Cool**\n- Shadow\n- Onyx\n- Phantom\n- Loki\n- Baloo\n\n**Soft & Sweet**\n- Dusty\n- Cloudy\n- Bubble\n- Mochi\n- Peppi\n\nA lot depends on the cat's personality and coat tone. A sleek, dark grey cat might suit something like Onyx or Phantom, while a lighter",
    "reasoning_content": "",
    "think_leak": false
   }
@@ -180,7 +180,7 @@
  },
  "stop": {
   "exit": 0,
-  "stop_s": 0.083,
+  "stop_s": 0.011,
   "killed": false
  },
  "parallel": {

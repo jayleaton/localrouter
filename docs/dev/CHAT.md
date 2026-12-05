@@ -508,9 +508,11 @@ bench_macos.py, baseline-macos.json, results-macos.json, parity_macos.py, parity
 the n-gram table is such a mapping, so the server's RSS also counts the table pages it has touched (they are read from
 the file again if the host reclaims them). Wired memory over the host's value before the load is measured beside it.
 `resident_bytes` books the larger of the peak footprint and the peak wired increase, plus 1.5 GiB, rounded up to
-0.25 GiB; the RSS above that (the touched table pages) is not booked. At `45c454b6ae` with the 4 GiB prompt cache, the
-vision tower and the drafter, over a 31.6k-token prompt and a 2560x1440 picture, that is 26.68 GiB + 1.5 = **28.25 GiB**
-(30,333,206,528), 2.5 GiB more than at `3a72469d6f` without them (25.75 GiB).
+0.25 GiB; the RSS above that (the touched table pages) is not booked. At `9492d86334` with the 4 GiB prompt cache, the
+vision tower and the drafter, over a 31.6k-token prompt and a 2560x1440 picture, that is 29.40 GiB + 1.5 = **31.00 GiB**
+(33,285,996,544): 5.25 GiB more than at `3a72469d6f` without them (25.75 GiB), of which about 2.2 GiB is the tower and
+the drafter (`45c454b6ae`: 26.68 GiB peak) and 2.7 GiB the newer engine's larger loaded footprint (24.21 against 21.48
+GiB).
 
 **Mac reference baseline.** As for `qwen3.8-27b` on the Mac, `baseline-macos.json` holds this Mac's greedy replies to
 `prompts.json` (the same eight prompts) on the engine commit it names, and every `bench_macos.py` run compares against
@@ -520,46 +522,57 @@ it. A newer engine that changes a reply needs a deliberate new baseline (`--writ
 the host's GPU lock):
 
 <!-- qwen4-35b-a3b bench: begin (bench_macos.py doc writes this block) -->
-Measured 2026-12-05 on Apple M5 Ultra (96 GiB, macOS 27.2), engine commit `45c454b6ae` (`tensorfold-native 1.0.0`, binary sha256 `bcef989fbe1f…`), jayleaton/Qwen4-35B-A3B-EXL3 @ `b1234ee8328f`, through LocalRouter (localrouter serve, pairing required, this tool alone); flags `--name {id} --host 127.0.0.1 --port {port} --context 32768 --parallel 1 --prompt-cache-gib 4 --vision --vision-urls --drafter DIR/Qwen4-35B-A3B-Dflash2 --no-update-check`. Greedy, reasoning off, every speed prompt cold.
+Measured 2026-12-06 on Apple M5 Ultra (96 GiB, macOS 27.2), engine commit `9492d86334` (`tensorfold-native 1.0.0`, binary sha256 `3ff6ca51f63e…`), jayleaton/Qwen4-35B-A3B-EXL3 @ `b1234ee8328f`, through LocalRouter (localrouter serve, pairing required, this tool alone); flags `--name {id} --host 127.0.0.1 --port {port} --context 32768 --parallel 1 --prompt-cache-gib 4 --vision --vision-urls --drafter DIR/Qwen4-35B-A3B-Dflash2 --no-update-check`. Greedy, reasoning off, every speed prompt cold.
 
 | | |
 | --- | --- |
-| Load (MCP `load_model`, warm page cache) | 4.2 s |
-| `phys_footprint` loaded / peak | 21.48 / **26.68 GiB** |
-| Host wired memory over its value before the load, loaded / peak | 21.09 / 23.19 GiB |
-| RSS loaded / peak (counts the n-gram table's touched, file-backed pages) | 36.36 / 40.17 GiB |
-| Decode, code, 512 tokens | **107.3 tok/s** |
-| Document summary at 3,095 prompt tokens | TTFT 3.149 s (prefill 977.8 tok/s), decode 108.7 tok/s |
-| Document summary at 9,530 prompt tokens | TTFT 8.354 s (prefill 1,138.9 tok/s), decode 97.3 tok/s |
-| Document summary at 31,612 prompt tokens | TTFT 27.914 s (prefill 1,131.9 tok/s), decode 91.0 tok/s |
-| Next turn of that ~2.5k conversation | TTFT 0.271 s, `cached_tokens` 3,356 of 3,377; uncached (a new `cache_salt`) 2.917 s, the same 35 tokens |
-| A 2560x1440 PNG and a question (`--vision`) | TTFT 5.688 s at 3,653 prompt tokens, decode 88.3 tok/s |
-| The voice loop's request (thinking off, `reasoning_effort` none, `top_p` 0.8, temperature 0.7) | TTFT 0.108 s, 164 tokens, no reasoning returned |
+| Load (MCP `load_model`, warm page cache) | 4.4 s |
+| `phys_footprint` loaded / peak | 24.21 / **29.4 GiB** |
+| Host wired memory over its value before the load, loaded / peak | 21.59 / 26.31 GiB |
+| RSS loaded / peak (counts the n-gram table's touched, file-backed pages) | 36.36 / 41.85 GiB |
+| Decode, code, 512 tokens | **141.1 tok/s** |
+| Document summary at 3,095 prompt tokens | TTFT 3.081 s (prefill 999.4 tok/s), decode 143.1 tok/s |
+| Document summary at 9,530 prompt tokens | TTFT 8.189 s (prefill 1,161.8 tok/s), decode 116.9 tok/s |
+| Document summary at 31,612 prompt tokens | TTFT 27.478 s (prefill 1,149.9 tok/s), decode 122.4 tok/s |
+| Next turn of that ~2.5k conversation | TTFT 0.287 s, `cached_tokens` 3,356 of 3,377; uncached (a new `cache_salt`) 2.85 s, the same 31 tokens |
+| A 2560x1440 PNG and a question (`--vision`) | TTFT 5.658 s at 3,653 prompt tokens, decode 107.0 tok/s |
+| The voice loop's request (thinking off, `reasoning_effort` none, `top_p` 0.8, temperature 0.7) | TTFT 0.12 s, 200 tokens, no reasoning returned |
 | prompts.json (whole twice, streamed once; = baseline-macos.json) | 188 of 188 checks pass |
 | Idle unload (`idle_ttl_s` 30 for the run) | `unloaded` 30.6 s after the last reply, server gone |
 | `--parallel 2` (direct, engine `232f6161b6`) | footprint 17.76 GiB loaded, 21.94 GiB peak (wired +21.59 GiB); one stream 100.5 tok/s, 2 at once 154.5 tok/s in all (78.7 each) |
 | `--parallel 4` (direct, engine `232f6161b6`) | footprint 17.76 GiB loaded, 25.56 GiB peak (wired +25.23 GiB); one stream 96.5 tok/s, 4 at once 225.3 tok/s in all (57.8 each) |
-| `resident_bytes` | 30,333,206,528 (28.25 GiB): the measured peak 26.68 GiB plus 1.5 GiB, rounded up to 0.25 GiB |
+| `resident_bytes` | 33,285,996,544 (31.00 GiB): the measured peak 29.40 GiB plus 1.5 GiB, rounded up to 0.25 GiB |
 <!-- qwen4-35b-a3b bench: end -->
 
 The load is fast because the weights are memory-mapped; the first reply after it pays for touching them. Decode is
-91 to 109 tok/s from short prompts to 31.6k tokens and prefill about 1,130 to 1,140 tok/s past 9k. Against the first
-commit measured (`96277aaa44`, 2026-12-05) that is about 7 times the decode (14 tok/s) and 16 times the prefill (63 to
-74 tok/s): TTFT at 9.5k tokens went from 128 s to 8.4 s, and at 31.6k from 438 s to 28 s.
+107 to 143 tok/s with the drafter, from short prompts to 31.6k tokens, and prefill about 1,150 to 1,160 tok/s past 9k.
+Against the first commit measured (`96277aaa44`, 2026-12-05) that is 8 to 10 times the decode (14 tok/s) and 16 times
+the prefill (63 to 74 tok/s): TTFT at 9.5k tokens went from 128 s to 8.2 s, and at 31.6k from 438 s to 27.5 s.
 
-- **Images and the drafter** (`45c454b6ae`). A 2560x1440 picture costs 5.7 s to the first token (its 3,653 prompt
-  tokens are mostly image rows); the parity run reads the text in it, and in a 64-pixel colour swatch, but misreads two
-  512x256 labels (below). The drafter is lossless and drafts about 2.4 tokens a round on the bench's code prompt (2.0
-  to 2.9 across `--parallel` 1 or 4 and the prompt cache on or off), which this tool's decode turns into little:
-  107 tok/s on code against 99 without it at `3a72469d6f`. The engine's own bench reports 173 on its code prompt;
-  `qwen3.8-27b`'s DFlash2 drafts 8 tokens a round and decodes code at 205 tok/s. Prefill is unchanged.
+- **The engine** is stage commit `9492d86334`: the newest staged build that passed every engine gate (KL 0.02130, top-1
+  95.78%; alone = serial = concurrent; drafted = plain 18 of 18 with the drafter, MTP drafts and auto; the prompt cache
+  and image checks). The next staged build, with tensor-unit prefill (about 3,300 tok/s plain), failed them: drafted
+  and cached replies diverged from plain ones, so it is not used.
+- **Drafting: `--drafter` alone.** The engine also offers MTP drafts (`--mtp-drafts N`, the checkpoint's own head) and
+  auto (both and prompt lookup). Measured here on the same engine, auto decoded no faster (code 128 against 141 tok/s,
+  documents 125 to 145 against 117 to 143), took longer to the first token (5.5 / 12.6 / 41.4 s at 3.1k / 9.5k /
+  31.6k against 3.1 / 8.2 / 27.5 s) and peaked 2.8 GiB higher (32.2 GiB), so the tool runs the drafter alone.
+- **Images and the drafter.** A 2560x1440 picture costs 5.7 s to the first token (its 3,653 prompt tokens are mostly
+  image rows); the parity run reads the text in it, and in a 64-pixel colour swatch, but misreads two 512x256 labels
+  (below; the engine's teacher-forced check puts it in the tower's precision against HF's). The drafter is lossless
+  and drafts 4.4 tokens a round on the parity run's code prompt, which decodes at 141 tok/s against about 100 without
+  it; `qwen3.8-27b`'s DFlash2 drafts 8 tokens a round and decodes code at 205 tok/s. The engine's own bench reports
+  261 tok/s on its code prompt.
+- **A long prompt after other requests.** In the parity run, the 31.8k-token prompt that comes after the image and
+  drafter cases took 44.8 s to its first token; alone on a fresh load it takes 28.2 s, as in the bench. The engine
+  lane has the repro.
 - **The page cache.** The n-gram table's pages are file-backed, so when the host reclaims them (another model loading,
-  a large download) the next prompts read them from disk again. With a cold page cache the same bench took 46 s to
-  the first token at 31.6k tokens, 14.6 s at 9.5k and decoded code at 77 tok/s; a warm rerun gave the numbers above.
-- **A second new baseline.** `45c454b6ae` routes experts on the bf16 router output, as HF does, which flips two
-  near-ties: P1 now says Canberra became the capital "when federation occurred in 1901", and P3 capitalises the
-  colours. `baseline-macos.json` was rewritten deliberately, and the replies were identical across the run's
-  repeats and a second load.
+  a large download) the next prompts read them from disk again. With a cold page cache the bench at `45c454b6ae`
+  took 46 s to the first token at 31.6k tokens, 14.6 s at 9.5k and decoded code at 77 tok/s; a warm rerun gave 28 s.
+- **A second new baseline.** `45c454b6ae` (and so `9492d86334`) routes experts on the bf16 router output, as HF does,
+  which flips two near-ties: P1 now says Canberra became the capital "when federation occurred in 1901", and P3
+  capitalises the colours. `baseline-macos.json` was rewritten deliberately, and the replies were identical across the
+  run's repeats and a second load.
 - **The prompt cache.** At `232f6161b6` any `--prompt-cache-gib` above 0 stopped the engine on its first request
   (`prompt cache: keeping 16 tokens failed (Qwen4SnapshotLogits)`), so that version of the tool ran without a cache.
   `3a72469d6f` fixes it: prompt snapshots keep the last logits in fp32. The tool is back at 4 GiB, as `qwen3.8-27b`
@@ -577,7 +590,7 @@ commit measured (`96277aaa44`, 2026-12-05) that is about 7 times the decode (14 
   at 4, against 20.25 GiB (wired +21.59 and +25.23 GiB against +20.63). The tool stays at `--parallel 1`. Concurrent chat
   through LocalRouter would need the scheduler to run several jobs on one tool first.
 - **Next to the warm models.** As the Mac's warm default it replaces `qwen3.8-27b` (26.75 GiB) in the warm set: with
-  Drama 3 and Whisper it books 61.5 GiB of a 77.8 GiB budget (this M5 Ultra's), which leaves 16.3 GiB for on-demand
+  Drama 3 and Whisper it books 64.2 GiB of a 77.8 GiB budget (this M5 Ultra's), which leaves 13.6 GiB for on-demand
   models. At `--parallel 4` the tool would book about 2 GiB more (25.56 against 24.20 GiB peak footprint, measured
   without the cache).
 
@@ -601,7 +614,7 @@ engine at `QWEN4_BIN`, the checkpoint at `QWEN4_MODEL` and the drafter at `QWEN4
 
 **Parity with `qwen3.8-27b`.** `parity_macos.py` sends the same requests to both through a separate LocalRouter, one
 model at a time, and keeps every request and reply. `qwen3.8-27b` ran as the live Mac tool runs it (TensorFold 1.1.4,
-the DFlash2 drafter); `qwen4-35b-a3b` at `45c454b6ae` with this config:
+the DFlash2 drafter); `qwen4-35b-a3b` at `9492d86334` with this config:
 
 | | `qwen3.8-27b` | `qwen4-35b-a3b` |
 | --- | --- | --- |
@@ -612,9 +625,9 @@ the DFlash2 drafter); `qwen4-35b-a3b` at `45c454b6ae` with this config:
 | Sampling: temperature, `top_p`, `top_k`, `min_p`, seed | honoured | honoured |
 | `presence_penalty`, `frequency_penalty` | ignored | honoured |
 | `repetition_penalty`, DRY | ignored | ignored |
-| Context 32,768: 31.8k answered, over the limit refused (400; an error event when streamed) | 26.5 s to the first token | 28.0 s |
-| Prompt cache, a 3.2k turn 2 cached / cold, same reply | 0.06 / 2.56 s | 0.16 / 2.78 s |
-| Code decode with the drafter (512 tokens, streamed) | 205 tok/s (8.1 tokens a round) | 107 tok/s (2.4 a round) |
+| Context 32,768: 31.8k answered, over the limit refused (400; an error event when streamed) | 26.5 s to the first token | 28.2 s alone (44.8 s after the image and drafter cases) |
+| Prompt cache, a 3.2k turn 2 cached / cold, same reply | 0.06 / 2.56 s | 0.19 / 2.81 s |
+| Code decode with the drafter (512 tokens, streamed) | 205 tok/s (8.1 tokens a round) | 141 tok/s (4.4 a round) |
 | `n` = 2 | refused | works |
 | `logprobs` | refused | refused |
 | `/v1/responses`, MCP `chat` | work | work |
