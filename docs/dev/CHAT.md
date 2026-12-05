@@ -485,17 +485,18 @@ bench_macos.py, baseline-macos.json, results-macos.json}`.
 
 | | |
 | --- | --- |
-| Server | `tensorfold-native serve {weights} --name {id} --host 127.0.0.1 --port {port} --context 32768 --parallel 1 --prompt-cache-gib 4 --no-update-check`: one window of 32,768 tokens, as LocalRouter sends one request at a time |
+| Server | `tensorfold-native serve {weights} --name {id} --host 127.0.0.1 --port {port} --context 32768 --parallel 1 --prompt-cache-gib 0 --no-update-check`: one window of 32,768 tokens, as LocalRouter sends one request at a time (below); no prompt cache (below) |
 | Reasoning | on by default (the template's `high`); `"reasoning_effort": "none"` or `"chat_template_kwargs": {"enable_thinking": false}` turns it off (the server maps `none` to the template's `off`). The thinking arrives as `reasoning_content` |
 | Residency | `keep_loaded: false` (loaded by its first request), `priority` 97 (below Inkling 2 Mini's 98), `idle_ttl_s` 600 |
-| Timeouts | `load_timeout_s` 900, `generate_timeout_s` 900: on the measured engine a 31.6k-token prompt takes 438 s to its first token, so 600 s would leave little room for a full window |
+| Timeouts | `load_timeout_s` 900, `generate_timeout_s` 600: a 31.6k-token prompt takes 27 s to its first token and a reply filling the rest of the window about 350 s at 94 tok/s |
 | Serves | what `qwen3.8-27b` serves ([What it serves](#what-it-serves)), text only |
 
 **Memory.** `phys_footprint` counts the model's Metal buffers and its anonymous memory but not clean file-backed pages;
 the n-gram table is such a mapping, so the server's RSS also counts the table pages it has touched (they are read from
 the file again if the host reclaims them). Wired memory over the host's value before the load is measured beside it.
 `resident_bytes` books the larger of the peak footprint and the peak wired increase, plus 1.5 GiB, rounded up to
-0.25 GiB; the RSS above that (the touched table pages) is not booked.
+0.25 GiB; the RSS above that (the touched table pages) is not booked. At `232f6161b6` that is 20.63 GiB + 1.5 =
+**22.25 GiB** (23,890,755,584).
 
 **Mac reference baseline.** As for `qwen3.8-27b` on the Mac, `baseline-macos.json` holds this Mac's greedy replies to
 `prompts.json` (the same eight prompts) on the engine commit it names, and every `bench_macos.py` run compares against
@@ -505,28 +506,51 @@ it. A newer engine that changes a reply needs a deliberate new baseline (`--writ
 the host's GPU lock):
 
 <!-- qwen4-35b-a3b bench: begin (bench_macos.py doc writes this block) -->
-Measured 2026-12-05 on Apple M5 Ultra (96 GiB, macOS 27.2), engine commit `96277aaa44` (`tensorfold-native 1.0.0`, binary sha256 `2656e0bbef6f…`), jayleaton/Qwen4-35B-A3B-EXL3 @ `b1234ee8328f`, through LocalRouter (localrouter serve, pairing required, this tool alone); flags `--name {id} --host 127.0.0.1 --port {port} --context 32768 --parallel 1 --prompt-cache-gib 4 --no-update-check`. Greedy, reasoning off, every speed prompt cold.
+Measured 2026-12-05 on Apple M5 Ultra (96 GiB, macOS 27.2), engine commit `232f6161b6` (`tensorfold-native 1.0.0`, binary sha256 `e329e6fb822f…`), jayleaton/Qwen4-35B-A3B-EXL3 @ `b1234ee8328f`, through LocalRouter (localrouter serve, pairing required, this tool alone); flags `--name {id} --host 127.0.0.1 --port {port} --context 32768 --parallel 1 --prompt-cache-gib 0 --no-update-check`. Greedy, reasoning off, every speed prompt cold.
 
 | | |
 | --- | --- |
 | Load (MCP `load_model`, warm page cache) | 2.4 s |
-| `phys_footprint` loaded / peak | 17.75 / **23.62 GiB** |
-| Host wired memory over its value before the load, loaded / peak | 0.68 / 20.93 GiB |
-| RSS loaded / peak (counts the n-gram table's touched, file-backed pages) | 35.11 / 39.74 GiB |
-| Decode, code, 512 tokens | **13.9 tok/s** |
-| Document summary at 3,095 prompt tokens | TTFT 48.901 s (prefill 63.0 tok/s), decode 13.5 tok/s |
-| Document summary at 9,530 prompt tokens | TTFT 128.125 s (prefill 74.3 tok/s), decode 14.1 tok/s |
-| Document summary at 31,612 prompt tokens | TTFT 437.642 s (prefill 72.2 tok/s), decode 14.0 tok/s |
-| Next turn of that ~2.5k conversation | TTFT 3.99 s, `cached_tokens` 3,356 of 3,377 |
+| `phys_footprint` loaded / peak | 17.76 / **20.25 GiB** |
+| Host wired memory over its value before the load, loaded / peak | -0.34 / 20.63 GiB |
+| RSS loaded / peak (counts the n-gram table's touched, file-backed pages) | 35.11 / 40.18 GiB |
+| Decode, code, 512 tokens | **93.3 tok/s** |
+| Document summary at 3,095 prompt tokens | TTFT 2.604 s (prefill 1,188.6 tok/s), decode 98.0 tok/s |
+| Document summary at 9,530 prompt tokens | TTFT 8.062 s (prefill 1,182.1 tok/s), decode 100.1 tok/s |
+| Document summary at 31,612 prompt tokens | TTFT 27.114 s (prefill 1,165.9 tok/s), decode 94.4 tok/s |
+| Next turn of that ~2.5k conversation | TTFT 2.793 s, `cached_tokens` 0 of 3,377 |
 | prompts.json (whole twice, streamed once; = baseline-macos.json) | 188 of 188 checks pass |
-| Idle unload (`idle_ttl_s` 30 for the run) | `unloaded` 30.6 s after the last reply, server gone |
-| `resident_bytes` | 27,111,981,056 (25.25 GiB): the measured peak 23.62 GiB plus 1.5 GiB, rounded up to 0.25 GiB |
+| Idle unload (`idle_ttl_s` 30 for the run) | `unloaded` 30.4 s after the last reply, server gone |
+| `--parallel 2` (direct, engine `232f6161b6`) | footprint 17.76 GiB loaded, 21.94 GiB peak (wired +21.59 GiB); one stream 100.5 tok/s, 2 at once 154.5 tok/s in all (78.7 each) |
+| `--parallel 4` (direct, engine `232f6161b6`) | footprint 17.76 GiB loaded, 25.56 GiB peak (wired +25.23 GiB); one stream 96.5 tok/s, 4 at once 225.3 tok/s in all (57.8 each) |
+| `resident_bytes` | 23,890,755,584 (22.25 GiB): the measured peak 20.63 GiB plus 1.5 GiB, rounded up to 0.25 GiB |
 <!-- qwen4-35b-a3b bench: end -->
 
-The load is fast because the weights are memory-mapped: the first reply after it pays for touching them (P1 took
-7.1 s on its first send and 4.7 s on the second). Decode is flat at about 14 tok/s from short prompts to 31.6k tokens;
-prefill, about 63 to 74 tok/s, is what makes long prompts slow on this engine commit. The engine is under active work,
-so expect these numbers to move.
+The load is fast because the weights are memory-mapped; the first reply after it pays for touching them. Decode is
+93 to 100 tok/s from short prompts to 31.6k tokens and prefill about 1,170 to 1,190 tok/s. Against the first commit
+measured (`96277aaa44`, 2026-12-05) that is about 7 times the decode (14 tok/s) and 16 times the prefill (63 to 74
+tok/s): TTFT at 9.5k tokens went from 128 s to 8.1 s, and at 31.6k from 438 s to 27 s.
+
+- **No prompt cache on this commit.** At `232f6161b6` any `--prompt-cache-gib` above 0 stops the engine on the first
+  request (`prompt cache: keeping 16 tokens failed (Qwen4SnapshotLogits)`, then `Qwen4 stopped after a device failure`;
+  the same request with `--prompt-cache-gib 0` succeeds). So the tool runs with 0, and a conversation's next turn is
+  prefilled again (2.8 s at 3.4k tokens). With `96277aaa44` and 4 GiB the same turn took 4.0 s with all but 21 tokens
+  cached, so nothing is lost at today's prefill speed. Turn it back on when the engine is fixed, and book the cache:
+  that run's peak footprint was 23.62 GiB against 20.25 GiB now.
+- **A new baseline.** The new kernels change four of the eight greedy replies (P1, P3, P4, P5). All are still correct:
+  P1 says Canberra was founded in 1913 rather than "when federation in 1901", P3 lower-cases the colours, P4 adds
+  `"unit": "celsius"`, P5 drops the markdown. `baseline-macos.json` was rewritten deliberately at `232f6161b6`, and
+  the replies were identical across two separate loads.
+- **`--parallel`.** The engine serves 225 tok/s in all with four streams at once (58 each) and 155 with two (79
+  each), against 94 to 100 alone (table above, measured directly with `bench_macos.py parallel`). LocalRouter cannot
+  use that: its scheduler runs one job at a time on each lane, and every chat tool shares the chat lane, so the server
+  never gets two requests at once. The extra windows would only cost memory: peak footprint 21.94 GiB at 2 and 25.56 GiB
+  at 4, against 20.25 GiB (wired +21.59 and +25.23 GiB against +20.63). The tool stays at `--parallel 1`. Concurrent chat
+  through LocalRouter would need the scheduler to run several jobs on one tool first.
+- **Next to the warm models.** On the Mac stack (budget 77.8 GiB), `qwen3.8-27b`, Drama 3 and Whisper book 60.0 GiB
+  between them, which leaves 17.8 GiB. Loading this tool (22.25 GiB) therefore unloads the lowest-priority warm model first
+  (Whisper, then Drama 3), as Inkling 2 Mini does, and they come back after it idles out. At `--parallel 4` it would
+  book about 26.75 GiB.
 
 Run it again when the engine changes; this rewrites `results-macos.json` and the block above:
 

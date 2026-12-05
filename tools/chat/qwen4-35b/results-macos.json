@@ -2,7 +2,7 @@
  "notes": [
   "Written by tools/chat/qwen4-35b/bench_macos.py record from a daemon run (bench.json); `bench_macos.py doc` renders it into docs/dev/CHAT.md."
  ],
- "measured_at": "2026-12-05T01:18:16+0800",
+ "measured_at": "2026-12-05T08:58:05+0800",
  "host": {
   "chip": "Apple M5 Ultra",
   "memory_gib": 96,
@@ -11,9 +11,9 @@
  "engine": {
   "description": "a TensorFold build with Qwen4 EXL3 Metal support",
   "version": "tensorfold-native 1.0.0",
-  "commit": "96277aaa4423f4a06a740779788e9c7ba76481e7",
+  "commit": "232f6161b670dd0f517e937c7f99ebc9e357317e",
   "dirty": false,
-  "binary_sha256": "2656e0bbef6f3eacf37f95f92957769e2d12db1201d3d1ca4f0bea872f7a0bff"
+  "binary_sha256": "e329e6fb822f2526f185b8de2a1ad071e3473544b711489b6b681c6b98321ae3"
  },
  "checkpoint": {
   "repo": "jayleaton/Qwen4-35B-A3B-EXL3",
@@ -31,24 +31,24 @@
   "--parallel",
   "1",
   "--prompt-cache-gib",
-  "4",
+  "0",
   "--no-update-check"
  ],
  "through": "LocalRouter (localrouter serve, pairing required, this tool alone)",
- "load_s": 2.39,
+ "load_s": 2.41,
  "memory_gib": {
-  "footprint_loaded": 17.75,
-  "footprint_peak": 23.62,
-  "wired_delta_loaded": 0.68,
-  "wired_delta_peak": 20.93,
+  "footprint_loaded": 17.76,
+  "footprint_peak": 20.25,
+  "wired_delta_loaded": -0.34,
+  "wired_delta_peak": 20.63,
   "rss_loaded": 35.11,
-  "rss_peak": 39.74
+  "rss_peak": 40.18
  },
  "booking": {
-  "measured_peak_bytes": 25366897400,
+  "measured_peak_bytes": 22156083200,
   "margin_bytes": 1610612736,
-  "suggested_resident_bytes": 27111981056,
-  "configured_resident_bytes": 27111981056
+  "suggested_resident_bytes": 23890755584,
+  "configured_resident_bytes": 23890755584
  },
  "features": "188 of 188",
  "baseline": true,
@@ -57,73 +57,93 @@
    "status": 200,
    "error": null,
    "prompt_tokens": 85,
-   "cached_tokens": 16,
+   "cached_tokens": 0,
    "completion_tokens": 512,
    "finish_reason": "length",
-   "ttft_s": 1.676,
-   "wall_s": 38.389,
-   "decode_tok_s": 13.9,
-   "prefill_tok_s": 41.2
+   "ttft_s": 0.084,
+   "wall_s": 5.56,
+   "decode_tok_s": 93.3,
+   "prefill_tok_s": 1011.9
   },
   "doc_2.5k": {
    "status": 200,
    "error": null,
    "prompt_tokens": 3095,
-   "cached_tokens": 16,
+   "cached_tokens": 0,
    "completion_tokens": 256,
    "finish_reason": "length",
-   "ttft_s": 48.901,
-   "wall_s": 67.755,
-   "decode_tok_s": 13.5,
-   "prefill_tok_s": 63.0
+   "ttft_s": 2.604,
+   "wall_s": 5.206,
+   "decode_tok_s": 98.0,
+   "prefill_tok_s": 1188.6
   },
   "next_turn_2.5k": {
    "status": 200,
    "error": null,
    "prompt_tokens": 3377,
-   "cached_tokens": 3356,
-   "completion_tokens": 45,
+   "cached_tokens": 0,
+   "completion_tokens": 34,
    "finish_reason": "stop",
-   "ttft_s": 3.99,
-   "wall_s": 7.138,
-   "decode_tok_s": 14.0,
-   "prefill_tok_s": 5.3
+   "ttft_s": 2.793,
+   "wall_s": 3.145,
+   "decode_tok_s": 93.8,
+   "prefill_tok_s": 1209.1
   },
   "doc_8k": {
    "status": 200,
    "error": null,
    "prompt_tokens": 9530,
-   "cached_tokens": 16,
+   "cached_tokens": 0,
    "completion_tokens": 256,
    "finish_reason": "length",
-   "ttft_s": 128.125,
-   "wall_s": 146.161,
-   "decode_tok_s": 14.1,
-   "prefill_tok_s": 74.3
+   "ttft_s": 8.062,
+   "wall_s": 10.61,
+   "decode_tok_s": 100.1,
+   "prefill_tok_s": 1182.1
   },
   "doc_28k": {
    "status": 200,
    "error": null,
    "prompt_tokens": 31612,
-   "cached_tokens": 16,
+   "cached_tokens": 0,
    "completion_tokens": 256,
    "finish_reason": "length",
-   "ttft_s": 437.642,
-   "wall_s": 455.838,
-   "decode_tok_s": 14.0,
-   "prefill_tok_s": 72.2
+   "ttft_s": 27.114,
+   "wall_s": 29.816,
+   "decode_tok_s": 94.4,
+   "prefill_tok_s": 1165.9
   }
  },
  "idle_unload": {
   "state": "unloaded",
-  "after_s": 30.6,
+  "after_s": 30.4,
   "server_left": null,
   "resident_bytes": 0,
   "idle_ttl_s": 30
  },
  "stop": {
   "exit": 0,
-  "stop_s": 0.038,
+  "stop_s": 0.028,
   "killed": false
+ },
+ "parallel": {
+  "4": {
+   "engine_commit": "232f6161b670dd0f517e937c7f99ebc9e357317e",
+   "footprint_loaded_gib": 17.76,
+   "footprint_peak_gib": 25.56,
+   "wired_delta_peak_gib": 25.23,
+   "single_decode_tok_s": 96.5,
+   "aggregate_tok_s": 225.3,
+   "per_stream_decode_tok_s": 57.8
+  },
+  "2": {
+   "engine_commit": "232f6161b670dd0f517e937c7f99ebc9e357317e",
+   "footprint_loaded_gib": 17.76,
+   "footprint_peak_gib": 21.94,
+   "wired_delta_peak_gib": 21.59,
+   "single_decode_tok_s": 100.5,
+   "aggregate_tok_s": 154.5,
+   "per_stream_decode_tok_s": 78.7
+  }
  }
 }
