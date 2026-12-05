@@ -83,6 +83,13 @@ class Bench(unittest.TestCase):
         with open(bm.DOC) as f:
             self.assertEqual(f.read(), text)
 
+    def test_record_writes_no_host_paths(self):
+        r = self.record(run_fixture(configured={"resident_bytes": 24 * GIB, "server": [
+            "serve", "{weights}", "--context", "32768", "--drafter", "/Users/USER/models/Drafter-DFlash2"]}))
+        self.assertIn("DIR/Drafter-DFlash2", r["server_flags"])
+        with open(bm.RESULTS) as f, open(bm.DOC) as g:
+            self.assertNotIn("/Users/", f.read() + g.read())
+
     def test_record_keeps_parallel_and_renders_it(self):
         self.record(run_fixture())
         with open(bm.RESULTS) as f:

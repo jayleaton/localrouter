@@ -3,7 +3,9 @@
 The `qwen4-35b-a3b` chat tool runs
 [jayleaton/Qwen4-35B-A3B-EXL3](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3) (EXL3, 4.08 bits per weight)
 on a TensorFold build with Qwen4 EXL3 Metal support (`tensorfold-native serve`), behind LocalRouter's
-`openai_server` engine. It is text only and optional (its engine is built locally). When it is installed it is the
+`openai_server` engine, with its vision tower (`--vision`, `--vision-urls`) and the
+[RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) DFlash2 drafter
+(`--drafter`). It is optional (its engine is built locally). When it is installed it is the
 Mac's default chat model and stays loaded; `qwen3.8-27b` then loads on demand when a request names it. Without it,
 `qwen3.8-27b` stays the default. docs/dev/CHAT.md has the measured numbers and the memory booking.
 
@@ -13,10 +15,10 @@ beside its numbers.
 
 | File | Does |
 | --- | --- |
-| `pins-macos.json` | the checkpoint's revision and every file by size and sha256 (a `tools/install/hf_pinned.py` manifest), and what the engine must be |
-| `fetch-macos.sh ROOT [--models DIR]` | the checkpoint into `DIR/Qwen4-35B-A3B-EXL3` (default `ROOT/models`; ~62 GB, resumable), every file checked; an existing copy is only verified |
-| `setup-macos.sh ROOT --engine BIN [--models DIR]` | the checkpoint against the pins; the engine runs here, is Metal with the qwen4 family in EXL3, takes every server flag, has `lib/libtfgrammar.dylib`; writes `ROOT/engine.json` and `ROOT/config.json` and prints the tool |
-| `config.macos.example.json` | the tool config: `keep_loaded` false, `priority` 97, `idle_ttl_s` 600, `resident_bytes` from this Mac's measurement |
+| `pins-macos.json` | the checkpoint's and the drafter's revisions and every file by size and sha256 (`tools/install/hf_pinned.py` manifests), and what the engine must be |
+| `fetch-macos.sh ROOT [--models DIR]` | the checkpoint into `DIR/Qwen4-35B-A3B-EXL3` (default `ROOT/models`; ~62 GB, resumable) and the drafter into `DIR/Qwen4-35B-A3B-Dflash2` (0.79 GB), every file checked; an existing copy is only verified |
+| `setup-macos.sh ROOT --engine BIN [--models DIR]` | the checkpoint and the drafter against the pins; the engine runs here, is Metal with the qwen4 family in EXL3, takes every server flag, has `lib/libtfgrammar.dylib`; writes `ROOT/engine.json` and `ROOT/config.json` (with the drafter's path) and prints the tool |
+| `config.macos.example.json` | the tool config: `keep_loaded` true, `priority` 100, `idle_ttl_s` 600, `--vision --vision-urls --drafter`, `resident_bytes` from this Mac's measurement |
 | `prompts.json` | `qwen3.8-27b`'s eight prompts (temperature 0, seed 7) |
 | `baseline-macos.json` | this Mac's greedy replies to them, with the engine commit they came from |
 | `bench_macos.py daemon\|record\|doc` | the measurement through a separate LocalRouter (pairing required, this tool alone): load, memory, prompts against the baseline, speed at ~2.5k and ~8k tokens, a cached next turn, idle unload; `--record` writes `results-macos.json` and the CHAT.md block |

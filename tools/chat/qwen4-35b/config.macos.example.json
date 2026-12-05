@@ -6,10 +6,10 @@
     {
       "id": "qwen4-35b-a3b",
       "kind": "chat",
-      "name": "Qwen4 35B-A3B (EXL3 4.08 bpw, TensorFold Metal)",
+      "name": "Qwen4 35B-A3B (EXL3 4.08 bpw, TensorFold Metal, DFlash2 drafter, vision)",
       "engine": "openai_server",
       "weights": "/Users/USER/models/Qwen4-35B-A3B-EXL3",
-      "resident_bytes": 27648851968,
+      "resident_bytes": 33285996544,
       "working_bytes": 0,
       "keep_loaded": true,
       "priority": 100,
@@ -17,14 +17,15 @@
       "load_timeout_s": 900,
       "generate_timeout_s": 600,
       "license": {"name": "Apache-2.0", "url": "https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3",
-                  "use": "the checkpoint (an EXL3 4.08 bpw quantization of Qwen4-35B-A3B)", "commercial": true},
+                  "use": "the checkpoint (an EXL3 4.08 bpw quantization of Qwen4-35B-A3B); the RadixArk DFlash2 drafter's repository declares no licence", "commercial": true},
       "options": {
         "server": ["/Users/USER/path/to/tensorfold-native", "serve", "{weights}", "--name", "{id}",
                    "--host", "127.0.0.1", "--port", "{port}", "--context", "32768", "--parallel", "1",
-                   "--prompt-cache-gib", "4", "--no-update-check"],
+                   "--prompt-cache-gib", "4", "--vision", "--vision-urls",
+                   "--drafter", "/Users/USER/models/Qwen4-35B-A3B-Dflash2", "--no-update-check"],
         "env": {"TENSORFOLD_NO_UPDATE_CHECK": "1", "TF_DRAIN_S": "5"},
         "health": "/health",
-        "memory": "measured on an M5 Ultra (96 GiB) through LocalRouter, engine commit 3a72469d6f (docs/dev/CHAT.md, results-macos.json): phys_footprint 17.76 GiB loaded, 24.20 GiB peak with a 31.6k-token prompt and the 4 GiB prompt cache; host wired memory +22.05 GiB at most; 25.75 GiB = that peak plus 1.5 GiB, rounded up to 0.25 GiB. RSS reached 40.20 GiB: the rest is the memory-mapped n-gram table's file-backed pages, not booked"
+        "memory": "measured on an M5 Ultra (96 GiB) through LocalRouter, engine commit cefb443e3b with --vision and the DFlash2 drafter (docs/dev/CHAT.md, results-macos.json): phys_footprint 24.15 GiB loaded, 29.48 GiB peak over a 31.6k-token prompt, a 2560x1440 picture and the 4 GiB prompt cache; host wired memory +26.64 GiB at most; 31.00 GiB = that peak plus 1.5 GiB, rounded up to 0.25 GiB. The memory-mapped n-gram table's file-backed pages are counted in RSS only while touched and are not booked (when the host reclaims them, prompts read them from disk again)"
       }
     }
   ]

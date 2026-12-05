@@ -290,24 +290,24 @@
    "id": "qwen4-35b-a3b",
    "optional": true,
    "warm": true,
-   "title": "Qwen4 35B-A3B chat: EXL3 4.08 bpw on a locally built TensorFold with Qwen4 EXL3 Metal support (text only, 32k context, 1 stream)",
+   "title": "Qwen4 35B-A3B chat: EXL3 4.08 bpw on a locally built TensorFold with Qwen4 EXL3 Metal support (images, DFlash2 drafter, 32k context, 1 stream)",
    "licence": {
     "name": "Apache-2.0 (the checkpoint)",
     "url": "https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3"
    },
-   "pins": "tools/chat/qwen4-35b/pins-macos.json (the checkpoint by revision, every file by size and sha256; the engine is not public and is built locally: QWEN4_BIN)",
-   "download_bytes": 62051613340,
-   "disk_bytes": 63000000000,
-   "memory_bytes": 27648851968,
+   "pins": "tools/chat/qwen4-35b/pins-macos.json (the checkpoint and the drafter by revision, every file by size and sha256; the engine is not public and is built locally: QWEN4_BIN)",
+   "download_bytes": 62841941764,
+   "disk_bytes": 64000000000,
+   "memory_bytes": 33285996544,
    "skip": "leave qwen4 out of --models; qwen3.8-27b is then the default chat model",
    "steps": [
     {
      "id": "fetch",
-     "download_bytes": 62051613340,
-     "disk_bytes": 63000000000,
-     "title": "the Qwen4-35B-A3B EXL3 checkpoint into ~/models/Qwen4-35B-A3B-EXL3 (62 GB, of which the n-gram table is 41 GB), every file against pins-macos.json",
+     "download_bytes": 62841941764,
+     "disk_bytes": 64000000000,
+     "title": "the Qwen4-35B-A3B EXL3 checkpoint into ~/models/Qwen4-35B-A3B-EXL3 (62 GB, of which the n-gram table is 41 GB) and its DFlash2 drafter into ~/models/Qwen4-35B-A3B-Dflash2 (0.79 GB), every file against pins-macos.json",
      "run": "bash $REPO/tools/chat/qwen4-35b/fetch-macos.sh $QWEN4_ROOT --models $HOME/models",
-     "done": "[ \"$(cat $QWEN4_ROOT/checkpoint.verified 2> /dev/null)\" = \"$(jq .checkpoint $REPO/tools/chat/qwen4-35b/pins-macos.json | shasum -a 256 | cut -c1-64) $HOME/models/Qwen4-35B-A3B-EXL3\" ]",
+     "done": "[ \"$(cat $QWEN4_ROOT/checkpoint.verified 2> /dev/null)\" = \"$(jq .checkpoint $REPO/tools/chat/qwen4-35b/pins-macos.json | shasum -a 256 | cut -c1-64) $HOME/models/Qwen4-35B-A3B-EXL3\" ] && [ \"$(cat $QWEN4_ROOT/drafter.verified 2> /dev/null)\" = \"$(jq .drafter $REPO/tools/chat/qwen4-35b/pins-macos.json | shasum -a 256 | cut -c1-64) $HOME/models/Qwen4-35B-A3B-Dflash2\" ]",
      "fix": "network: run again (partial files resume). 'exists with ... bytes' or 'differs from the pins': delete the named files and run again. HF_TOKEN, if huggingface.co asks for one"
     },
     {
