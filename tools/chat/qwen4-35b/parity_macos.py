@@ -338,6 +338,16 @@ def other(r):
     r.save("drafter", body, {"status": status, "tensorfold": tf, "speculative": spec},
            "works" if spec or tf.get("drafts") else "missing",
            f"drafts {tf.get('drafts')!r}; speculative {json.dumps(spec)[:120]}; {tf.get('tokens_per_second')} tok/s")
+    # Speculative decoding's effect: client-side decode speed of a 512-token greedy code reply, streamed
+    code = [{"role": "user", "content": f"[{time.time_ns()}] Write a complete, well commented Python module "
+                                        "implementing a thread-safe LRU cache with a TTL per entry, a decorator that "
+                                        "memoizes a function with it, and unittest tests."}]
+    b, rec = r.chat("spec_decode_code", dict(OFF, messages=code, temperature=0, max_tokens=512))
+    ttft, n, wall = rec.get("ttft_s"), rec.get("completion_tokens") or 0, rec.get("wall_s") or 0
+    tps = round((n - 1) / (wall - ttft), 1) if ttft and n > 1 and wall > ttft else None
+    rec["decode_tok_s"] = tps
+    r.save("spec_decode_code", b, rec, "works" if tps and not rec.get("error") else "broken",
+           f"decode {tps} tok/s over {n} tokens; TTFT {ttft} s")
     body = {"model": r.tool, "input": "What is the capital of France? Answer in one word.", "max_output_tokens": 64,
             "reasoning": {"effort": "none"}}
     status, data = request(r.port, "POST", "/v1/responses", body, 900)
@@ -408,7 +418,7 @@ ROWS = [("1. Images", ["img_one", "img_two", "img_followup", "img_small", "img_l
                          "sample_presence_penalty", "sample_frequency_penalty", "sample_dry"]),
         ("6. Context", ["context_configured", "context_near", "context_over", "context_over_whole"]),
         ("7. Prompt cache", ["cache_turn2"]),
-        ("8. Other", ["logprobs", "n_2", "drafter", "responses", "mcp_chat"])]
+        ("8. Other", ["logprobs", "n_2", "drafter", "spec_decode_code", "responses", "mcp_chat"])]
 
 
 def matrix(args):
