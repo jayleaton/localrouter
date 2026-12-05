@@ -4,8 +4,8 @@
  ],
  "engine": {
   "description": "a TensorFold build with Qwen4 EXL3 Metal support",
-  "commit": "96277aaa4423f4a06a740779788e9c7ba76481e7",
-  "binary_sha256": "2656e0bbef6f3eacf37f95f92957769e2d12db1201d3d1ca4f0bea872f7a0bff"
+  "commit": "232f6161b670dd0f517e937c7f99ebc9e357317e",
+  "binary_sha256": "e329e6fb822f2526f185b8de2a1ad071e3473544b711489b6b681c6b98321ae3"
  },
  "checkpoint": {
   "repo": "jayleaton/Qwen4-35B-A3B-EXL3",
@@ -15,11 +15,11 @@
  "backend": "metal",
  "prompts": {
   "P1": {
-   "content": "The capital of Australia is Canberra, a city in the Australian Capital Territory that was purpose-built as a compromise between Sydney and Melbourne when federation in 1901.",
+   "content": "The capital of Australia is Canberra, a city in the Australian Capital Territory that was purpose-built as a compromise between Sydney and Melbourne in 1913.",
    "reasoning_content": "The user asks a simple factual question: capital of Australia. Answer in one sentence.",
    "tool_calls": [],
    "finish_reason": "stop",
-   "completion_tokens": 53
+   "completion_tokens": 51
   },
   "P2": {
    "content": "**215**",
@@ -29,7 +29,7 @@
    "completion_tokens": 115
   },
   "P3": {
-   "content": "Red, Green, Blue",
+   "content": "Red, green, blue",
    "reasoning_content": "",
    "tool_calls": [],
    "finish_reason": "stop",
@@ -41,18 +41,18 @@
    "tool_calls": [
     {
      "name": "get_weather",
-     "arguments": "{\"city\":\"Lisbon\"}"
+     "arguments": "{\"city\":\"Lisbon\",\"unit\":\"celsius\"}"
     }
    ],
    "finish_reason": "tool_calls",
-   "completion_tokens": 28
+   "completion_tokens": 41
   },
   "P5": {
-   "content": "The current weather in Paris is **18\u00b0C (64\u00b0F)** with **light rain**. \n\nYou might want to grab an umbrella if you're heading out!",
+   "content": "The current weather in Paris is 18\u00b0C with light rain.",
    "reasoning_content": "",
    "tool_calls": [],
    "finish_reason": "stop",
-   "completion_tokens": 35
+   "completion_tokens": 15
   },
   "P6": {
    "content": "{\n  \"city\": \"Tokyo\",\n  \"country\": \"Japan\",\n  \"population_millions\": 13.96\n}",
