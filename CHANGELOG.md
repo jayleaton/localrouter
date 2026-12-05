@@ -6,12 +6,12 @@
   (`jayleaton/Qwen4-35B-A3B-EXL3`, pinned by revision and every file's sha256) on a locally built TensorFold with Qwen4
   EXL3 Metal support (`tools/chat/qwen4-35b`). The engine is not public, so the tool takes its `tensorfold-native` as
   configuration (`setup-macos.sh --engine`, `QWEN4_BIN` in `deploy/mac`), and every measurement names its commit. Text
-  only, optional (profile model `qwen4`), loaded on demand, `priority` 97, unloaded after `idle_ttl_s` 600; not the
-  default chat model. At engine commit 232f6161b6 on an M5 Ultra, through LocalRouter: 188 of 188 prompt checks
-  against the Mac baseline, decode 93 to 100 tok/s, TTFT 2.6 s at 3.1k, 8.1 s at 9.5k and 27 s at 31.6k prompt
-  tokens. Booked at 22.25 GiB from a measured peak of +20.63 GiB wired; the memory-mapped n-gram table's file pages are
-  not booked. `--prompt-cache-gib 0`, because a nonzero cache stops that engine commit on the first request.
-  `--parallel 1`: four streams give 225 tok/s in all but LocalRouter runs one chat job at a time. `bench_macos.py
+  only, optional (profile model `qwen4`); when installed it is the Mac's default chat model and stays loaded
+  (`priority` 100), and `qwen3.8-27b` loads on demand. At engine commit 3a72469d6f on an M5 Ultra, through LocalRouter: 188 of 188 prompt checks
+  against the Mac baseline, decode 93 to 100 tok/s, TTFT 3.1 s at 3.1k, 8.2 s at 9.5k and 27.5 s at 31.6k prompt
+  tokens. With the 4 GiB prompt cache, a cached next turn takes 0.29 s against 2.83 s uncached, with the same tokens.
+  Booked at 25.75 GiB from a measured 24.20 GiB peak footprint; the memory-mapped n-gram table's file pages are not
+  booked. `--parallel 1`: four streams give 225 tok/s in all but LocalRouter runs one chat job at a time. `bench_macos.py
   daemon --record` re-measures and rewrites the numbers in docs/dev/CHAT.md, and `bench_macos.py parallel` measures
   `--parallel N`. `qualify_lib` sends optional headers (a device token) to a daemon with pairing required.
 - `/voice` and the companion's chat: the attach button takes pictures, from the file picker or pasted or dropped onto

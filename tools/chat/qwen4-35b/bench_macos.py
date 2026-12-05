@@ -209,8 +209,9 @@ SPEED_KEYS = ("prompt_tokens", "cached_tokens", "completion_tokens", "finish_rea
               "decode_tok_s", "prefill_tok_s")
 
 
-def speed_case(port, label, messages, max_tokens, out_dir, timeout):
-    body = dict(NO_THINK, model=TOOL, messages=messages, max_tokens=max_tokens, stream=True)
+def speed_case(port, label, messages, max_tokens, out_dir, timeout, extra=None):
+    body = dict(extra if extra is not None else NO_THINK, model=TOOL, messages=messages, max_tokens=max_tokens,
+                stream=True)
     rec = chat(port, body, timeout, os.path.join(out_dir, f"{label}.sse"))
     ttft, n = rec.get("ttft_s"), rec.get("completion_tokens")
     if ttft and n and rec["wall_s"] > ttft:
@@ -218,6 +219,7 @@ def speed_case(port, label, messages, max_tokens, out_dir, timeout):
     if ttft and rec.get("prompt_tokens"):
         rec["prefill_tok_s"] = round((rec["prompt_tokens"] - (rec.get("cached_tokens") or 0)) / ttft, 1)
     short = {k: rec.get(k) for k in ("status", "error") + SPEED_KEYS}
+    short["content"], short["reasoning_content"] = rec.get("content"), rec.get("reasoning_content")
     print(f"{label}: {json.dumps(short)}", flush=True)
     if rec.get("error"):
         raise Fail(f"{label}: {rec['error']}")
@@ -239,6 +241,25 @@ def speed(port, out_dir, timeout, salt, long):
             msgs += [{"role": "assistant", "content": reply},
                      {"role": "user", "content": "Which section of the document is the longest? Answer in one sentence."}]
             res[f"next_turn_{tag}"] = speed_case(port, f"next_turn_{tag}", msgs, 64, out_dir, timeout)
+            # The same turn again under a new cache_salt (the server keys its prompt cache by it): nothing is cached,
+            # and the greedy reply must be the cached turn's, token for token.
+            res[f"next_turn_uncached_{tag}"] = u = speed_case(port, f"next_turn_uncached_{tag}", msgs, 64, out_dir,
+                                                              timeout, dict(NO_THINK, cache_salt=f"{salt}-uncached"))
+            c = res[f"next_turn_{tag}"]
+            if (c["content"], c["completion_tokens"]) != (u["content"], u["completion_tokens"]):
+                raise Fail(f"the cached next turn differs from the uncached one: {c['content']!r} vs {u['content']!r}")
+            if u.get("cached_tokens"):
+                raise Fail(f"the salted turn still had {u['cached_tokens']} cached tokens")
+    # The Mac voice loop's request to the default chat model (deploy/mac/config.json.in voice.chat_extra and
+    # temperature): thinking off; no reasoning may come back, and the first token must come promptly.
+    v = speed_case(port, "voice", [{"role": "user", "content": f"[{salt}] Hi! What's a good name for a grey cat?"}],
+                   200, out_dir, timeout, {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "none",
+                                           "top_p": 0.8, "temperature": 0.7, "stream_options": {"include_usage": True}})
+    v["think_leak"] = bool(v.get("reasoning_content")) or "<think>" in (v.get("content") or "") or \
+        "</think>" in (v.get("content") or "")
+    res["voice"] = v
+    if v["think_leak"] or not v.get("content"):
+        raise Fail(f"voice request: reasoning came back or no content: {v}")
     return res
 
 
@@ -496,8 +517,15 @@ def render(r):
                          f"(prefill {d.get('prefill_tok_s'):,} tok/s), decode {d.get('decode_tok_s')} tok/s |")
     n = row("next_turn_2.5k")
     if n:
+        u = row("next_turn_uncached_2.5k")
         lines.append(f"| Next turn of that ~2.5k conversation | TTFT {n.get('ttft_s')} s, `cached_tokens` "
-                     f"{n.get('cached_tokens'):,} of {n.get('prompt_tokens'):,} |")
+                     f"{n.get('cached_tokens'):,} of {n.get('prompt_tokens'):,}" + (
+                         f"; uncached (a new `cache_salt`) {u.get('ttft_s')} s, the same {u.get('completion_tokens')} "
+                         f"tokens" if u else "") + " |")
+    v = row("voice")
+    if v:
+        lines.append(f"| The voice loop's request (thinking off, `reasoning_effort` none, `top_p` 0.8, temperature 0.7) "
+                     f"| TTFT {v.get('ttft_s')} s, {v.get('completion_tokens')} tokens, no reasoning returned |")
     i = r["idle_unload"]
     lines += [
         f"| prompts.json (whole twice, streamed once; = baseline-macos.json) | {r['features']} checks pass |",
