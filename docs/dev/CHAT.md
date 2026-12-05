@@ -501,7 +501,7 @@ bench_macos.py, baseline-macos.json, results-macos.json, parity_macos.py, parity
 | Server | `tensorfold-native serve {weights} --name {id} --host 127.0.0.1 --port {port} --context 32768 --parallel 1 --prompt-cache-gib 4 --vision --vision-urls --drafter DRAFTER --no-update-check`: one window of 32,768 tokens, as LocalRouter sends one request at a time (below), a 4 GiB prompt cache as `qwen3.8-27b` has, images, and the DFlash2 drafter |
 | Reasoning | on by default (the template's `high`); `"reasoning_effort": "none"` or `"chat_template_kwargs": {"enable_thinking": false}` turns it off (the server maps `none` to the template's `off`). The thinking arrives as `reasoning_content` |
 | Residency | `keep_loaded: true` (residency `always` when installed), `priority` 100, `idle_ttl_s` 600 |
-| Timeouts | `load_timeout_s` 900, `generate_timeout_s` 600: a 31.6k-token prompt takes 27 s to its first token and a reply filling the rest of the window about 350 s at 94 tok/s |
+| Timeouts | `load_timeout_s` 900, `generate_timeout_s` 600: a 31.6k-token prompt takes 14 to 22 s to its first token and a reply filling the rest of the window about 350 s at 94 tok/s |
 | Serves | what `qwen3.8-27b` serves ([What it serves](#what-it-serves)), and images, `n` > 1, and `presence_penalty` / `frequency_penalty` (the parity matrix below) |
 
 **Memory.** `phys_footprint` counts the model's Metal buffers and its anonymous memory but not clean file-backed pages;
@@ -551,7 +551,7 @@ host, so prefill times vary by up to 1.6 times between runs). Against the first 
 2026-12-05) that is 7 to 11 times the decode (14 tok/s) and 19 to 35 times the prefill (63 to 74 tok/s): TTFT at 9.5k
 tokens went from 128 s to 6.9 s, and at 31.6k from 438 s to 14 to 22 s.
 
-- **The engine** is stage commit `cefb443e3b` (`doug/q4-rc2`), a build that passed every engine gate: KL 0.02130, top-1
+- **The engine** is stage commit `cefb443e3b`, a build that passed every engine gate: KL 0.02130, top-1
   95.78%; alone = serial = concurrent; drafted = plain 18 of 18 with the drafter, MTP drafts and auto; cached =
   uncached 18 of 18, the 4-turn chat included; the penalty, image and cancel-mid-reply checks. It adds tensor-unit
   prefill and the drafter's full-width taps (the 128-row prompt-chunk cap with a drafter loaded is gone) to the
