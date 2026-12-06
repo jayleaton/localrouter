@@ -13,12 +13,13 @@ daemon  starts `LOCALROUTER serve` with this tool alone (its own config and data
         MCP `chat` answers; prompts.json whole twice and streamed once, checked against each prompt's expectations,
         whole = whole, stream = whole and whole = baseline-macos.json; speed, streamed, reasoning off, every prompt
         cold (a unique first line): code at 512 tokens, document summaries at ~2.5k and ~8k prompt tokens (--long: also
-        ~28k), and a cached next turn of the ~2.5k conversation; idle unload: the tool's idle_ttl_s is set to
-        IDLE_TTL_S in this daemon's config, and after the last request the tool must go to `unloaded` with its server
-        gone. Last, SIGTERM to the daemon: no server may be left. Memory, every 0.5 s while the model is loaded: the
-        server's phys_footprint (and rusage lifetime maximum), its RSS, which counts the n-gram table's memory-mapped
-        file pages it touched, and the host's wired memory over its value before the load. Wrap the run in the host's
-        GPU lock; it touches nothing outside OUT and the server it starts.
+        ~28k), a cached next turn of the ~2.5k conversation, a 2560x1440 picture and the voice loop's request; idle
+        unload: the tool's idle_ttl_s is set to IDLE_TTL_S in this daemon's config, and after the last request the
+        tool must go to `unloaded` with its server gone. Last, SIGTERM to the daemon: no server may be left.
+        Memory, every 0.5 s while the model is loaded: the server's phys_footprint (and rusage lifetime
+        maximum), its RSS, which counts the n-gram table's memory-mapped file pages it touched, and the host's
+        wired memory over its value before the load. Wrap the run in the host's GPU lock; it touches nothing
+        outside OUT and the server it starts.
         --write-baseline saves this run's whole replies as baseline-macos.json (the engine commit in it) before the
         baseline check. --record also runs `record --run OUT` when every check passed.
 record  results-macos.json from a finished daemon run (the engine binary's sha256 and git commit, the host, memory,
@@ -35,6 +36,7 @@ Speed: decode tok/s is (completion tokens - 1) / (wall - TTFT) of a stream; prom
 """
 
 import argparse
+import base64
 import ctypes
 import glob
 import hashlib
@@ -44,10 +46,12 @@ import math
 import os
 import platform
 import signal
+import struct
 import subprocess
 import sys
 import threading
 import time
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))  # tools/chat, for qualify_lib (-I leaves the script's directory off sys.path)
@@ -205,6 +209,17 @@ NO_THINK = {"temperature": 0, "seed": 7, "chat_template_kwargs": {"enable_thinki
 CODE = ("Write a complete, well commented Python module implementing a thread-safe LRU cache with a TTL per entry, "
         "a decorator that memoizes a function with it, and unittest tests covering eviction, expiry and concurrency.")
 SUMMARY = "Summarize the document above as a detailed bulleted list, one bullet per section, in plain English."
+def png(w, h):
+    """A w x h RGB PNG (gradients, standard library only): the bench's picture, the same bytes every run."""
+    raw = b"".join(b"\0" + bytes(v for x in range(w) for v in (x * 255 // w, y * 255 // h, 128))
+                   for y in range(h))
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + \
+        chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
+
+
 SPEED_KEYS = ("prompt_tokens", "cached_tokens", "completion_tokens", "finish_reason", "ttft_s", "wall_s",
               "decode_tok_s", "prefill_tok_s")
 
@@ -250,6 +265,11 @@ def speed(port, out_dir, timeout, salt, long):
                 raise Fail(f"the cached next turn differs from the uncached one: {c['content']!r} vs {u['content']!r}")
             if u.get("cached_tokens"):
                 raise Fail(f"the salted turn still had {u['cached_tokens']} cached tokens")
+    # A 2560x1440 picture (--vision): the tower's time is in the TTFT and its memory in the peak the booking takes.
+    img = "data:image/png;base64," + base64.b64encode(png(2560, 1440)).decode()
+    res["image_2560"] = speed_case(port, "image_2560", [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": img}},
+        {"type": "text", "text": f"[{salt}] Describe this picture in one sentence."}]}], 64, out_dir, timeout)
     # The Mac voice loop's request to the default chat model (deploy/mac/config.json.in voice.chat_extra and
     # temperature): thinking off; no reasoning may come back, and the first token must come promptly.
     v = speed_case(port, "voice", [{"role": "user", "content": f"[{salt}] Hi! What's a good name for a grey cat?"}],
@@ -466,7 +486,8 @@ def record_run(out):
         "measured_at": run["started_at"], "host": run["host"],
         "engine": {k: run["engine"].get(k) for k in ("description", "version", "commit", "dirty", "binary_sha256")},
         "checkpoint": {k: read_json(PINS)["checkpoint"][k] for k in ("repo", "revision")},
-        "server_flags": run["configured"]["server"][2:],
+        # an absolute path (the drafter's) as DIR/<its name>: no host paths in the committed results
+        "server_flags": [f"DIR/{os.path.basename(a)}" if a.startswith("/") else a for a in run["configured"]["server"][2:]],
         "through": "LocalRouter (localrouter serve, pairing required, this tool alone)",
         "load_s": run["load_s"],
         "memory_gib": {"footprint_loaded": g(run["footprint_loaded"]), "footprint_peak": g(peak["footprint"]),
@@ -522,6 +543,10 @@ def render(r):
                      f"{n.get('cached_tokens'):,} of {n.get('prompt_tokens'):,}" + (
                          f"; uncached (a new `cache_salt`) {u.get('ttft_s')} s, the same {u.get('completion_tokens')} "
                          f"tokens" if u else "") + " |")
+    im = row("image_2560")
+    if im:
+        lines.append(f"| A 2560x1440 PNG and a question (`--vision`) | TTFT {im.get('ttft_s')} s at "
+                     f"{im.get('prompt_tokens'):,} prompt tokens, decode {im.get('decode_tok_s')} tok/s |")
     v = row("voice")
     if v:
         lines.append(f"| The voice loop's request (thinking off, `reasoning_effort` none, `top_p` 0.8, temperature 0.7) "

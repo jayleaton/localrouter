@@ -4,16 +4,22 @@
 
 - Chat on the Mac: `qwen4-35b-a3b`, Qwen4-35B-A3B in EXL3 at 4.08 bits per weight
   (`jayleaton/Qwen4-35B-A3B-EXL3`, pinned by revision and every file's sha256) on a locally built TensorFold with Qwen4
-  EXL3 Metal support (`tools/chat/qwen4-35b`). The engine is not public, so the tool takes its `tensorfold-native` as
-  configuration (`setup-macos.sh --engine`, `QWEN4_BIN` in `deploy/mac`), and every measurement names its commit. Text
-  only, optional (profile model `qwen4`); when installed it is the Mac's default chat model and stays loaded
-  (`priority` 100), and `qwen3.8-27b` loads on demand. At engine commit 3a72469d6f on an M5 Ultra, through LocalRouter: 188 of 188 prompt checks
-  against the Mac baseline, decode 93 to 100 tok/s, TTFT 3.1 s at 3.1k, 8.2 s at 9.5k and 27.5 s at 31.6k prompt
-  tokens. With the 4 GiB prompt cache, a cached next turn takes 0.29 s against 2.83 s uncached, with the same tokens.
-  Booked at 25.75 GiB from a measured 24.20 GiB peak footprint; the memory-mapped n-gram table's file pages are not
-  booked. `--parallel 1`: four streams give 225 tok/s in all but LocalRouter runs one chat job at a time. `bench_macos.py
-  daemon --record` re-measures and rewrites the numbers in docs/dev/CHAT.md, and `bench_macos.py parallel` measures
-  `--parallel N`. `qualify_lib` sends optional headers (a device token) to a daemon with pairing required.
+  EXL3 Metal support (`tools/chat/qwen4-35b`), with its vision tower (`--vision --vision-urls`: `image_url` parts, at
+  most 4 a request) and the `RadixArk/Qwen4-35B-A3B-Dflash2` DFlash2 drafter (`--drafter`, pinned beside the
+  checkpoint; its repository declares no licence). The engine is not public, so the tool takes its `tensorfold-native`
+  as configuration (`setup-macos.sh --engine`, `QWEN4_BIN` in `deploy/mac`; the drafter is `QWEN4_DRAFTER`), and every
+  measurement names its commit. Optional (profile model `qwen4`); when installed it is the Mac's default chat model and
+  stays loaded (`priority` 100), and `qwen3.8-27b` loads on demand. At engine commit 5b49ef108c on an M5 Ultra, through
+  LocalRouter: 188 of 188 prompt checks against the Mac baseline, decode 108 to 189 tok/s with the drafter (189 on
+  code), TTFT 1.5 s at 3.1k, 3.8 s at 9.5k and 12.8 s at 31.6k prompt tokens, 4.2 s with a 2560x1440 picture, and
+  0.11 s for the voice loop's request. With the 4 GiB prompt cache, a cached next turn takes 0.20 s against 1.39 s
+  uncached, with the same tokens. Booked at 31.00 GiB from a measured 29.48 GiB peak footprint; the memory-mapped n-gram
+  table's file pages are not booked. `--parallel 1`: four streams give 225 tok/s in all but LocalRouter runs one chat
+  job at a time. `bench_macos.py daemon --record` re-measures and rewrites the numbers in docs/dev/CHAT.md (a recorded
+  flag that is a path is written as `DIR/<name>`), `bench_macos.py parallel` measures `--parallel N`, and
+  `parity_macos.py` compares the tool feature by feature with another chat tool (images, tools, thinking, streaming,
+  sampling fields, context limit, prompt cache, `n`, the drafter, `/v1/responses`, MCP chat). `qualify_lib` sends
+  optional headers (a device token) to a daemon with pairing required.
 - `/voice` and the companion's chat: the attach button takes pictures, from the file picker or pasted or dropped onto
   the message box. The page scales a picture to at most 1536 px on its longest side (a PNG stays PNG, others become
   JPEG) and sends it with the next typed message, as `image_url` parts before the text; the message shows it. Pictures
