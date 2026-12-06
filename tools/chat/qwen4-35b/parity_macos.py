@@ -20,6 +20,7 @@ fixed) changes a reply that is otherwise reproducible, which the same-seed and u
 
 import argparse
 import base64
+import http.client
 import json
 import os
 import re
@@ -348,6 +349,29 @@ def other(r):
     rec["decode_tok_s"] = tps
     r.save("spec_decode_code", b, rec, "works" if tps and not rec.get("error") else "broken",
            f"decode {tps} tok/s over {n} tokens; TTFT {ttft} s")
+    # Cancel recovery: a streamed reply dropped by the client after a few chunks, then the same short question twice;
+    # the server must answer both, with the same greedy reply, and stay loaded
+    long_ask = [{"role": "user", "content": f"[{time.time_ns()}] Write a 2000-word story about a lighthouse keeper."}]
+    conn = http.client.HTTPConnection("127.0.0.1", r.port, timeout=120)
+    conn.request("POST", "/v1/chat/completions", json.dumps(dict(OFF, model=r.tool, messages=long_ask, temperature=0,
+                                                                   max_tokens=2000, stream=True)),
+                 dict(ql.HEADERS, **{"Content-Type": "application/json"}))
+    resp = conn.getresponse()
+    got = 0
+    while got < 20 and resp.readline():
+        got += 1
+    conn.close()  # drop the stream mid-reply
+    after = []
+    for i in range(2):
+        b, rec = r.chat(f"cancel_after_{i}", dict(OFF, messages=ask, temperature=0, max_tokens=8))
+        after.append(rec)
+    st_ = json.loads(request(r.port, "GET", "/v1/tools")[1]).get("data", [{}])[0].get("state")
+    ok = resp.status == 200 and all(not a.get("error") and "Paris" in text(a) for a in after) \
+        and text(after[0]) == text(after[1]) and st_ in ql.LOADED
+    r.save("cancel_recovery", {"dropped_after_lines": got, "then": ask}, {"after": after, "tool_state": st_},
+           "works" if ok else "broken",
+           f"dropped a stream after {got} lines; next replies {[text(a) for a in after]!r} "
+           f"(TTFT {[a.get('ttft_s') for a in after]}); tool {st_}")
     body = {"model": r.tool, "input": "What is the capital of France? Answer in one word.", "max_output_tokens": 64,
             "reasoning": {"effort": "none"}}
     status, data = request(r.port, "POST", "/v1/responses", body, 900)
@@ -418,7 +442,7 @@ ROWS = [("1. Images", ["img_one", "img_two", "img_followup", "img_small", "img_l
                          "sample_presence_penalty", "sample_frequency_penalty", "sample_dry"]),
         ("6. Context", ["context_configured", "context_near", "context_over", "context_over_whole"]),
         ("7. Prompt cache", ["cache_turn2"]),
-        ("8. Other", ["logprobs", "n_2", "drafter", "spec_decode_code", "responses", "mcp_chat"])]
+        ("8. Other", ["logprobs", "n_2", "drafter", "spec_decode_code", "cancel_recovery", "responses", "mcp_chat"])]
 
 
 def matrix(args):

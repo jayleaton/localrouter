@@ -9,10 +9,10 @@
   checkpoint; its repository declares no licence). The engine is not public, so the tool takes its `tensorfold-native`
   as configuration (`setup-macos.sh --engine`, `QWEN4_BIN` in `deploy/mac`; the drafter is `QWEN4_DRAFTER`), and every
   measurement names its commit. Optional (profile model `qwen4`); when installed it is the Mac's default chat model and
-  stays loaded (`priority` 100), and `qwen3.8-27b` loads on demand. At engine commit cefb443e3b on an M5 Ultra, through
-  LocalRouter: 188 of 188 prompt checks against the Mac baseline, decode 94 to 156 tok/s with the drafter (156 on
-  code), TTFT 3.0 s at 3.1k, 6.9 s at 9.5k and 14 to 22 s at 31.6k prompt tokens, 4.2 s with a 2560x1440 picture, and
-  0.09 s for the voice loop's request. With the 4 GiB prompt cache, a cached next turn takes 0.22 s against 1.50 s
+  stays loaded (`priority` 100), and `qwen3.8-27b` loads on demand. At engine commit 5b49ef108c on an M5 Ultra, through
+  LocalRouter: 188 of 188 prompt checks against the Mac baseline, decode 108 to 189 tok/s with the drafter (189 on
+  code), TTFT 1.5 s at 3.1k, 3.8 s at 9.5k and 12.8 s at 31.6k prompt tokens, 4.2 s with a 2560x1440 picture, and
+  0.11 s for the voice loop's request. With the 4 GiB prompt cache, a cached next turn takes 0.20 s against 1.39 s
   uncached, with the same tokens. Booked at 31.00 GiB from a measured 29.48 GiB peak footprint; the memory-mapped n-gram
   table's file pages are not booked. `--parallel 1`: four streams give 225 tok/s in all but LocalRouter runs one chat
   job at a time. `bench_macos.py daemon --record` re-measures and rewrites the numbers in docs/dev/CHAT.md (a recorded

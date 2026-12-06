@@ -4,8 +4,8 @@
  ],
  "engine": {
   "description": "a TensorFold build with Qwen4 EXL3 Metal support",
-  "commit": "cefb443e3ba2522b372edcc54e321cdc647a7791",
-  "binary_sha256": "bd5a4cd4159cf07dc3a0afc0e13b55f3dd96ddd62b2d14a9ebdbe3b551191bda"
+  "commit": "5b49ef108cb48a2f9fc28b7bff4c3a2fd5bc27ee",
+  "binary_sha256": "88539ebea4c93cd860ab4375114509df15e188d85adac307d8d8a1e7042866f1"
  },
  "checkpoint": {
   "repo": "jayleaton/Qwen4-35B-A3B-EXL3",
