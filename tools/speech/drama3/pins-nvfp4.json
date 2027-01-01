@@ -14,9 +14,10 @@
  },
  "engine_patches": {
   "dir": "patches/engine-nvfp4",
-  "head": "f4a0eff0892bf02a2772f3b82ef53bbfe49d7f9d",
+  "head": "30915768edcbc991632adf6bc9a17dbf0fe9bd36",
   "files": {
-   "0001-drama-a-voice-s-reference-rows-are-prefilled-once-an.patch": "9cc17b87fbca5b562b450aad94fcb508d07dbf4ef627dba42c3c7105bce851b1"
+   "0001-drama-a-voice-s-reference-rows-are-prefilled-once-an.patch": "9cc17b87fbca5b562b450aad94fcb508d07dbf4ef627dba42c3c7105bce851b1",
+   "0002-drama-allow-two-concurrent-CUDA-syntheses.patch": "134588d92a40da801a5a04846ef061cd9458c922862c4310d3d1d45cc8728238"
   }
  },
  "build": {

@@ -471,6 +471,14 @@ without the flags (unguided; not what upstream measured). A marker for it carrie
 `variant_pins_sha256` beside `pins_sha256`, and the worker refuses one for the other weights, so the two installs
 qualify independently and switching between them is the tool entry alone (`DRAMA_VARIANT` on the Jarvis box).
 
+**Two native CUDA streams (opt-in).** For direct clients of the NVFP4 binary built by
+`build.sh ROOT --variant nvfp4`, pass `--parallel 2` to `tensorfold-native serve` to allow two
+concurrent syntheses. The default is one. The streams share the backbone weights. Each has a separate
+sequence, guidance state, codebook tower, codec and prefix cache. Budget memory for both caches.
+A third concurrent request can receive HTTP 503. The LocalRouter worker still processes one job at a
+time and uses the default. Rebuild and requalify NVFP4 after updating the pins. Existing qualification
+results below describe the previous build.
+
 **The prefix cache, ported** (`patches/engine-nvfp4/`). LocalRouter's engine patch for the full build does not apply
 to this engine: its backbone keeps a request's DeltaNet states, KV cache and position in a `Sequence` (the guidance
 sequence is a second one), and the host's prompt pass is a function shared with its probe tool. The port takes the
