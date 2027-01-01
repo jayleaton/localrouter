@@ -31,6 +31,7 @@ Audited 2026-10-31 against the latest upstream default branches:
 | 12 | Idol pipeline built with local, ungated encoders (no `from_pretrained` option for them) | speridlabs/idol-sdk | [#3](https://github.com/speridlabs/idol-sdk/pull/3) | drop the hand-built `IdolPipeline` once the SDK takes encoder paths |
 | 13 | Wan worker: one large module on the GPU at a time under model CPU offload (forward pre-hooks) | huggingface/diffusers | none, kept local: a general exclusive offload breaks pipelines that call submodules outside the top-level hooks, and Diffusers is moving offload strategies into modular pipelines (#14304) | drop the hooks and `Engine.alone` once a pinned release offloads exclusively |
 | 14 | Wan worker: the VAE's `encode` and `decode` wrapped to take the GPU alone | huggingface/diffusers | none, kept local with 13 | as 13 |
+| 15 | Optional second CUDA speech lane for NVFP4 | plotarmordev/TensorFold `drama-nvfp4` | [#167](https://github.com/plotarmordev/TensorFold/pull/167) | drop 0002 when the pinned engine supports two lanes |
 
 Not ours, and not listed above:
 - The series pinned by hash in `tools/speech/drama3/pins.json` (59 patches, `engine/patches/` at drama-tensorfold
@@ -228,3 +229,14 @@ Not ours, and not listed above:
 - **General?** Part of 13: with that option, `apply_forward_hook` would apply it to `encode` and `decode` too.
 - **PR:** none; kept local with 13, for 13's reason. The wrappers exist only to apply 13's rule to the VAE's methods,
   so they go together with 13's hooks.
+
+### 15. Two speech lanes in the CUDA NVFP4 engine
+
+- **Here:** `tools/speech/drama3/patches/engine-nvfp4/0002-…patch`, applied after the voice prefix cache.
+  Direct clients of the built server can opt into `--parallel 2` on a single GPU. The ordinary worker still
+  serves one request at a time. Each lane keeps its own reference cache and borrows the same backbone weights.
+- **Upstream:** [plotarmordev/TensorFold#167](https://github.com/plotarmordev/TensorFold/pull/167) targets
+  the branch used for these weights. The default branch already implements multiple lanes. The
+  [disconnect check](https://github.com/plotarmordev/TensorFold/pull/168) targets that branch.
+- **Removal:** drop 0002 once the pinned NVFP4 engine supports both lane counts. Verify the reference
+  cache port, recompute the patched head and requalify the variant.
