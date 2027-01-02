@@ -40,9 +40,14 @@ PYTHON=$(command -v python3 || echo python3)   # absolute: launchd's PATH is not
 render() {
   sed -e "s|@J@|$J|g" -e "s|@SRC@|$DEPLOY/current|g" -e "s|@DEPLOY@|$DEPLOY|g" -e "s|@PORT@|$PORT|g" \
       -e "s|@LABEL@|$LABEL|g" -e "s|@LOG@|$LOG|g" -e "s|@PYTHON@|$PYTHON|g" -e "s|@HF_HUB@|$HF_HUB|g" \
-      -e "s|@CHAT_BIN@|$CHAT_BIN|g" -e "s|@INKLING_BIN@|$INKLING_BIN|g" \
+      -e "s|@CHAT_BIN@|$CHAT_BIN|g" -e "s|@INKLING_BIN@|$INKLING_BIN|g" -e "s|@KNOWLINE_CORE@|$KNOWLINE_CORE|g" \
       -e "s|@INKLING_MODEL@|$INKLING_MODEL|g" -e "s|@INKLING_DRAFTER@|$INKLING_DRAFTER|g" \
+      -e "s|@INKLING_CORE@|$INKLING_CORE|g" -e "s|@SUBFRAME_BIN@|$SUBFRAME_BIN|g" \
+      -e "s|@INKLING_DRAFTER_DIR@|$INKLING_DRAFTER_DIR|g" \
+      -e "s|@QWEN38_MANIFEST@|$QWEN38_MANIFEST|g" \
       -e "s|@QWEN4_BIN@|$QWEN4_BIN|g" -e "s|@QWEN4_MODEL@|$QWEN4_MODEL|g" -e "s|@QWEN4_DRAFTER@|$QWEN4_DRAFTER|g" \
+      -e "s|@QWEN4_CORE@|$QWEN4_CORE|g" -e "s|@QWEN4_MANIFEST@|$QWEN4_MANIFEST|g" \
+      -e "s|@IDOL_NATIVE_BIN@|$IDOL_NATIVE_BIN|g" \
       -e "s|@DRAMA_ROOT@|$DRAMA_ROOT|g" -e "s|@DRAMA_MARKER@|$DRAMA_MARKER|g" \
       -e "s|@DRAMA_PORT@|$DRAMA_PORT|g" -e "s|@WHISPER@|$WHISPER|g" -e "s|@IMAGE_ROOT@|$IMAGE_ROOT|g" "$1"
 }
@@ -78,18 +83,23 @@ if [ "${CHECK_MODELS:-1}" = 1 ]; then
   echo "== preflight: $TOOLS"
   # have WHAT PATH...: every PATH is there, else the step that makes it
   have() { local what=$1 f; shift; for f in "$@"; do [ -e "$f" ] || die "$what: no $f (run bootstrap.sh --profile mac-apple-silicon for it)"; done; echo "  $what: installed"; }
-  if wanted qwen3.8-27b; then have qwen3.8-27b "$CHAT_BIN" "$HF_HUB/models--TensorFold--Qwen3.8-27B-MLX-4bit"; fi
-  if wanted Inkling-2-Mini; then # tools/chat/inkling2-mini: the drafter is a snapshot in HF_HUB; the argv is the recipe's
-    inkling_rev=$(jq -r .drafter.revision "$repo/tools/chat/inkling2-mini/pins.json")
-    have Inkling-2-Mini "$INKLING_BIN" "$INKLING_MODEL" "$HF_HUB/models--${INKLING_DRAFTER//\//--}/snapshots/$inkling_rev" \
-      "$INKLING_ROOT/serve-mac.json"
-    config "$pairing" | python3 -I "$repo/tools/chat/inkling2-mini/check_args.py" - "$INKLING_ROOT/serve-mac.json" ||
-      die "Inkling-2-Mini: config.json.in or env.sh serves another argv than the recipe (above): rerun the inkling step, or align them"
+  if wanted qwen3.8-27b; then # tools/chat/qwen38-27b/subframe: the SubFrame core, its Mac manifest and model view
+    have qwen3.8-27b "$QWEN38_CORE" "$QWEN38_MANIFEST" "$QWEN38_SUBFRAME_DIR/model" \
+      "$HF_HUB/models--TensorFold--Qwen3.8-27B-MLX-4bit" "$HF_HUB/models--z-lab--Qwen3.8-27B-DFlash2"
+    command -v "$SUBFRAME_BIN" > /dev/null || die "qwen3.8-27b: no subframe CLI at $SUBFRAME_BIN (put it on PATH or set SUBFRAME_BIN)"
   fi
-  if wanted qwen4-35b-a3b; then # tools/chat/qwen4-35b: the locally built engine and its grammar library, the checkpoint, the drafter
-    have qwen4-35b-a3b "$QWEN4_BIN" "$(dirname "$(dirname "$QWEN4_BIN")")/lib/libtfgrammar.dylib" \
+  if wanted Inkling-2-Mini; then # tools/chat/inkling2-mini: the SubFrame core on the recipe's TensorFold engine
+    have Inkling-2-Mini "$INKLING_CORE" "$INKLING_MODEL" "$INKLING_DRAFTER_DIR" "$INKLING_ROOT/serve-mac-subframe.json" \
+      "$repo/tools/chat/inkling2-mini/subframe/subframe.toml"
+    command -v "$SUBFRAME_BIN" > /dev/null || die "Inkling-2-Mini: no subframe CLI at $SUBFRAME_BIN (put it on PATH or set SUBFRAME_BIN)"
+    config "$pairing" | python3 -I "$repo/tools/chat/inkling2-mini/check_args.py" - "$INKLING_ROOT/serve-mac-subframe.json" ||
+      die "Inkling-2-Mini: config.json.in or env.sh serves another argv than the SubFrame launch (above): rerun the inkling subframe step, or align them"
+  fi
+  if wanted qwen4-35b-a3b; then # tools/chat/qwen4-35b: the SubFrame core built from the recipe, its Mac manifest, the checkpoint and drafter
+    have qwen4-35b-a3b "$QWEN4_CORE" "$QWEN4_MANIFEST" \
       "$QWEN4_MODEL/ngram_embedding.safetensors" "$QWEN4_ROOT/checkpoint.verified" \
       "$QWEN4_DRAFTER/model.safetensors" "$QWEN4_ROOT/drafter.verified"
+    command -v "$SUBFRAME_BIN" > /dev/null || die "qwen4-35b-a3b: no subframe CLI at $SUBFRAME_BIN (put it on PATH or set SUBFRAME_BIN)"
   fi
   if wanted fishaudio/drama-3; then
     have fishaudio/drama-3 "$DRAMA_ROOT" "$DRAMA_MARKER"
@@ -98,9 +108,12 @@ if [ "${CHECK_MODELS:-1}" = 1 ]; then
       die "fishaudio/drama-3: $DRAMA_MARKER is not qualified with this tree's pins ($want): re-run the tts/qualify step"
   fi
   if wanted whisper-large-v3-turbo; then have whisper-large-v3-turbo "$J/venvs/whisper-mlx/bin/python" "$WHISPER" "$J/models/vad/silero_vad.jit"; fi
-  if wanted knowline-4b; then have knowline-4b "$J/venvs/decide-mlx/bin/python" "$J/models/decide/knowline-4b-gen5.5"; fi
+  if wanted knowline-4b; then have knowline-4b "$J/venvs/decide-mlx/bin/python" "$J/models/decide/knowline-4b-gen5.5" "$KNOWLINE_CORE"; fi
   if wanted qwen-image-2.1-turbo; then
     have qwen-image-2.1-turbo "$IMAGE_ROOT/venv/bin/python" "$IMAGE_ROOT/qwen-image-2.1-turbo-mlx-q4" "$IMAGE_ROOT/mlx-serve-macos-arm64/mlx-serve"
+  fi
+  if wanted idol-native; then
+    have idol-native "$J/venvs/asset3d-idol/bin/python" "$J/models/idol" "$IDOL_NATIVE_BIN"
   fi
 else
   echo "== preflight: CHECK_MODELS=0, the models are not checked (each fails to load until it is installed)"

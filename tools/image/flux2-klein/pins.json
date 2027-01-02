@@ -1,0 +1,88 @@
+{
+ "note": "macOS (Apple Silicon) only: the FLUX.2 klein 4B media worker (worker.py). fetch.sh downloads and checks these; the model part is in tools/package/verify_assets.py form (selected_files).",
+ "mlx_serve": {
+  "version": "26.12.6",
+  "url": "https://github.com/ddalcu/mlx-serve/releases/download/v26.12.6/mlx-serve-bin-macos-arm64.tar.gz",
+  "sha256": "0fc4cddd1fdb2ec8735685be384a15e49909de6186fb05c8b172ffdd93635fdf",
+  "source_commit": "a00efdb9d1a65c1dbfd7ba9433ed2ab041bad42c",
+  "dir": "mlx-serve-macos-arm64",
+  "license": "MIT (LICENSE), bundled MLX and libraries Apache-2.0 (LICENSE-APACHE-2.0, NOTICE)",
+  "min_version": "26.12.6"
+ },
+ "repo_id": "mlx-community/flux2-klein-4b-4bit",
+ "revision": "860e87183ceb29e39627c0612ebd66d8ea66e68c",
+ "base_model": "black-forest-labs/FLUX.2-klein-4B",
+ "license": {
+  "name": "Apache-2.0",
+  "url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/blob/main/LICENSE.md"
+ },
+ "dir": "flux2-klein-4b-4bit",
+ "total_bytes": 4619702304,
+ "selected_files": [
+  {
+   "path": ".gitattributes",
+   "size_bytes": 1580,
+   "sha256": "caf3ca02d5e883f643e939cbed54f94237f94c171797f0dfea5e25c7e33315b3"
+  },
+  {
+   "path": "README.md",
+   "size_bytes": 607,
+   "sha256": "4c174f9d276005fdfae439c61688798fa0bed25824b1f40d8a4337f91eff4fd7"
+  },
+  {
+   "path": "text_encoder/0.safetensors",
+   "size_bytes": 2135435122,
+   "sha256": "c2d90b9bcb81b6f4205033e592af5117b13bda0e2ef1e4c5d910920d20102234"
+  },
+  {
+   "path": "text_encoder/1.safetensors",
+   "size_bytes": 127582140,
+   "sha256": "6f9fd41251913a84119daf7ddb3620f37f7ab65d1bcfdffcd33e858cb36774f7"
+  },
+  {
+   "path": "text_encoder/model.safetensors.index.json",
+   "size_bytes": 51369,
+   "sha256": "f8b6d410ab678a0b867d5fa82fb15bf2566a2ba68e217fe1da73b3ce9a32e8f3"
+  },
+  {
+   "path": "tokenizer/chat_template.jinja",
+   "size_bytes": 4168,
+   "sha256": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8"
+  },
+  {
+   "path": "tokenizer/tokenizer.json",
+   "size_bytes": 11422650,
+   "sha256": "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506"
+  },
+  {
+   "path": "tokenizer/tokenizer_config.json",
+   "size_bytes": 703,
+   "sha256": "12d954e6dd43cefa344345292406442871ea7f3237065d2f068f6a0402f92bf6"
+  },
+  {
+   "path": "transformer/0.safetensors",
+   "size_bytes": 2145323732,
+   "sha256": "3a75fc123a9ceb583b0d0202cc37166da3e1fc0ac8cd4a430987ceaf8e845b27"
+  },
+  {
+   "path": "transformer/1.safetensors",
+   "size_bytes": 34727761,
+   "sha256": "06998c075c1d9543f17f1cc7ae7170c365cdb3c09a1f78056804a252bb168fd5"
+  },
+  {
+   "path": "transformer/model.safetensors.index.json",
+   "size_bytes": 26945,
+   "sha256": "dc46409ae5d1a10ad3c5b87c615efd1d23e4b9f1c5caf46b8d92e459dadc48b9"
+  },
+  {
+   "path": "vae/0.safetensors",
+   "size_bytes": 165107943,
+   "sha256": "efd1802b013d6b17f30946574b1d23c89b8c8e8181876220c00089efac6a0a2c"
+  },
+  {
+   "path": "vae/model.safetensors.index.json",
+   "size_bytes": 17584,
+   "sha256": "99aab8da8867a7c654e91e3e882179c5d38b9edd993e5d3059c45045c079b3ee"
+  }
+ ]
+}

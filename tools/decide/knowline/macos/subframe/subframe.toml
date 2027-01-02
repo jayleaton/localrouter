@@ -1,0 +1,19 @@
+[project]
+name = "knowline-4b-subframe"
+language = "zig"
+backend = "metal"
+
+[core]
+library = "zig-out/lib/libknowline_core.dylib"
+model = "weights"
+model_name = "knowline-4b"
+device = 0
+spec_mode = "off"
+drafter = "none"
+
+[serve]
+host = "127.0.0.1"
+port = 19140
+max_batch_size = 1
+max_context_tokens = 8192
+allow_reload = false

@@ -1,0 +1,1075 @@
+{
+ "weights": "$HOME/jarvis/models/decide/knowline-4b-gen5.5",
+ "host": "arm64 27.3.1",
+ "load_s": 2.5824657089542598,
+ "loaded_footprint": 9766624288,
+ "serving_footprint": 9838992440,
+ "peak_footprint": 9882557256,
+ "deterministic": true,
+ "ms_by_pass": [
+  {
+   "voice-00": 84.68083397019655,
+   "voice-01": 72.93608400505036,
+   "voice-02": 72.77191698085517,
+   "voice-03": 72.59804208297282,
+   "voice-04": 64.26237500272691,
+   "voice-05": 73.00087495241314,
+   "voice-06": 72.70083308685571,
+   "voice-07": 72.60725006926805,
+   "voice-08": 72.73587503004819,
+   "voice-09": 73.1163329910487,
+   "voice-10": 73.33270797971636,
+   "voice-11": 73.06174992118031,
+   "voice-12": 72.5541670108214,
+   "voice-13": 73.06462503038347,
+   "voice-14": 73.57791706454009,
+   "voice-15": 72.64875003602356,
+   "voice-16": 72.78991700150073,
+   "voice-17": 73.2623339863494,
+   "voice-18": 72.84283300396055,
+   "voice-19": 64.2504170536995,
+   "voice-ctx-0": 73.05879204068333,
+   "voice-ctx-1": 73.19224998354912,
+   "smoke-route": 39.64983392506838,
+   "noul-0": 35.34350008703768,
+   "noul-1": 38.17345900461078,
+   "noul-2": 38.95237506367266,
+   "noul-3": 38.608666975051165,
+   "noul-4": 38.89425005763769,
+   "noul-5": 38.532165926881135,
+   "noul-6": 39.080207934603095,
+   "noul-7": 38.80362503696233,
+   "score-0": 39.421083056367934,
+   "score-1": 39.795749937184155,
+   "score-2": 39.84787501394749,
+   "score-sentiment": 40.43475002981722,
+   "multi-0": 116.3513750070706,
+   "multi-1": 112.52149997744709,
+   "computer-0": 45.15062505379319,
+   "computer-1": 45.07487500086427,
+   "computer-2": 45.14366702642292,
+   "computer-3": 48.584625008516014,
+   "computer-4": 44.424416963011026,
+   "computer-safe": 38.985875085927546,
+   "chat-0": 38.94012502860278,
+   "many-0": 63.92220896668732,
+   "many-1": 63.86358302552253,
+   "zh-0": 72.57545902393758,
+   "zh-1": 35.177499987185,
+   "long-twice": 575.2679579891264,
+   "long-once": 419.29424996487796
+  },
+  {
+   "voice-00": 73.56354198418558,
+   "voice-01": 72.96016695909202,
+   "voice-02": 72.8387919953093,
+   "voice-03": 72.82795803621411,
+   "voice-04": 64.19449998065829,
+   "voice-05": 73.69900005869567,
+   "voice-06": 73.88887496199459,
+   "voice-07": 73.09195899870247,
+   "voice-08": 72.78895901981741,
+   "voice-09": 72.7174999192357,
+   "voice-10": 72.49504199717194,
+   "voice-11": 72.44404195807874,
+   "voice-12": 72.36279197968543,
+   "voice-13": 72.54312501754612,
+   "voice-14": 72.47833302244544,
+   "voice-15": 72.49458401929587,
+   "voice-16": 73.2755420031026,
+   "voice-17": 73.3916669851169,
+   "voice-18": 72.77800003066659,
+   "voice-19": 64.6477920236066,
+   "voice-ctx-0": 73.7977500539273,
+   "voice-ctx-1": 73.47308297175914,
+   "smoke-route": 39.96020799968392,
+   "noul-0": 35.937750013545156,
+   "noul-1": 38.38137490674853,
+   "noul-2": 39.05795805621892,
+   "noul-3": 38.53729192633182,
+   "noul-4": 39.13099993951619,
+   "noul-5": 38.48679200746119,
+   "noul-6": 39.16016698349267,
+   "noul-7": 39.45108305197209,
+   "score-0": 39.255958050489426,
+   "score-1": 39.19975005555898,
+   "score-2": 39.30404200218618,
+   "score-sentiment": 39.72825000528246,
+   "multi-0": 114.43712492473423,
+   "multi-1": 111.82904208544642,
+   "computer-0": 44.7077079443261,
+   "computer-1": 44.66437501832843,
+   "computer-2": 44.78891706094146,
+   "computer-3": 48.67050005123019,
+   "computer-4": 44.926124974153936,
+   "computer-safe": 39.0492919832468,
+   "chat-0": 39.17433298192918,
+   "many-0": 63.930500065907836,
+   "many-1": 63.6018329532817,
+   "zh-0": 72.71337497513741,
+   "zh-1": 35.25795799214393,
+   "long-twice": 575.5644170567393,
+   "long-once": 420.6933749374002
+  }
+ ],
+ "cases": {
+  "voice-00": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "generate_image",
+     "probabilities": {
+      "generate_image": 0.9953667306457229,
+      "edit_image": 0.00043805781384575186,
+      "generate_video": 0.0007722014240673415,
+      "get_time": 0.00028672477162273985,
+      "get_weather": 0.0002241754539345189,
+      "lookup": 0.00016529661418163616,
+      "computer_use": 0.0005940944994827622,
+      "list_models": 0.00020094957817670778,
+      "reply": 0.001951769198965554
+     },
+     "confidence": 0.9829299450356574
+    }
+   },
+   "input_tokens": 520
+  },
+  "voice-01": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "generate_image",
+     "probabilities": {
+      "generate_image": 0.9382782986997457,
+      "edit_image": 0.0005880440603699273,
+      "generate_video": 0.0004302222250758814,
+      "get_time": 0.0001021867352930939,
+      "get_weather": 0.00013967270688328417,
+      "lookup": 0.00013967270688328417,
+      "computer_use": 0.00023759127791274194,
+      "list_models": 0.0001021867352930939,
+      "reply": 0.05998212485254305
+     },
+     "confidence": 0.8895889493652614
+    }
+   },
+   "input_tokens": 526
+  },
+  "voice-02": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "generate_video",
+     "probabilities": {
+      "generate_image": 0.0004616159428461753,
+      "edit_image": 0.00020928932563184113,
+      "generate_video": 0.9969616948809884,
+      "get_time": 0.00036303486548687936,
+      "get_weather": 0.0001935609844294281,
+      "lookup": 0.00014161224136286716,
+      "computer_use": 0.0004598162728383147,
+      "list_models": 0.0001629946906905641,
+      "reply": 0.001046380795725533
+     },
+     "confidence": 0.9880423140266427
+    }
+   },
+   "input_tokens": 524
+  },
+  "voice-03": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "generate_video",
+     "probabilities": {
+      "generate_image": 0.01515945574053173,
+      "edit_image": 0.0018680114672067162,
+      "generate_video": 0.967653896640605,
+      "get_time": 0.00047230726432717754,
+      "get_weather": 0.00032461171906716295,
+      "lookup": 0.0003736257984103788,
+      "computer_use": 0.000924732732137101,
+      "list_models": 0.0002567890055271704,
+      "reply": 0.012966569632187498
+     },
+     "confidence": 0.9175506798077475
+    }
+   },
+   "input_tokens": 520
+  },
+  "voice-04": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "get_time",
+     "probabilities": {
+      "generate_image": 0.0003149287993889075,
+      "edit_image": 0.00030050715968256875,
+      "generate_video": 0.0003527035243188024,
+      "get_time": 0.9915593456766445,
+      "get_weather": 0.00028674593494057443,
+      "lookup": 0.00030050715968256875,
+      "computer_use": 0.0005680391427222617,
+      "list_models": 0.00023403521127934827,
+      "reply": 0.006083187391340407
+     },
+     "confidence": 0.97351162947802
+    }
+   },
+   "input_tokens": 512
+  },
+  "voice-05": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "get_time",
+     "probabilities": {
+      "generate_image": 0.00032761878813978147,
+      "edit_image": 0.0003830251685259174,
+      "generate_video": 0.00042067085095591575,
+      "get_time": 0.9465704710219462,
+      "get_weather": 0.0003175390177039405,
+      "lookup": 0.0012558911775399201,
+      "computer_use": 0.0003830251685259174,
+      "list_models": 0.00017536170054935983,
+      "reply": 0.05016639710611311
+     },
+     "confidence": 0.8969227861252319
+    }
+   },
+   "input_tokens": 514
+  },
+  "voice-06": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "get_weather",
+     "probabilities": {
+      "generate_image": 0.00032013418983807996,
+      "edit_image": 0.00020669416792814334,
+      "generate_video": 0.00019341419958541765,
+      "get_time": 0.000441003473193461,
+      "get_weather": 0.9962056599429616,
+      "lookup": 0.00047683844850257296,
+      "computer_use": 0.0003368108514564763,
+      "list_models": 0.00016160361261661696,
+      "reply": 0.0016578411139175505
+     },
+     "confidence": 0.9856441832302522
+    }
+   },
+   "input_tokens": 520
+  },
+  "voice-07": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "get_weather",
+     "probabilities": {
+      "generate_image": 0.0003084165979272034,
+      "edit_image": 0.00019413636698257912,
+      "generate_video": 0.00017334426439211145,
+      "get_time": 0.0004422180216959134,
+      "get_weather": 0.9960269403245632,
+      "lookup": 0.0006776025012848726,
+      "computer_use": 0.00034071993495812905,
+      "list_models": 0.00015297577640684354,
+      "reply": 0.0016836462117892637
+     },
+     "confidence": 0.9850737273350236
+    }
+   },
+   "input_tokens": 522
+  },
+  "voice-08": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "lookup",
+     "probabilities": {
+      "generate_image": 0.0003554697393287472,
+      "edit_image": 0.0003783955678284273,
+      "generate_video": 0.0004564321801614774,
+      "get_time": 0.0013207303053047257,
+      "get_weather": 0.0008527275754286561,
+      "lookup": 0.9351293343213688,
+      "computer_use": 0.001496583502374527,
+      "list_models": 0.00022950851338731255,
+      "reply": 0.0597808182948173
+     },
+     "confidence": 0.8785367898844134
+    }
+   },
+   "input_tokens": 518
+  },
+  "voice-09": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "lookup",
+     "probabilities": {
+      "generate_image": 0.00022175418179238811,
+      "edit_image": 0.0003031020292877875,
+      "generate_video": 0.0002674866020135778,
+      "get_time": 0.0004410108503670855,
+      "get_weather": 0.0004410108503670855,
+      "lookup": 0.9618073783091373,
+      "computer_use": 0.0012761072079579378,
+      "list_models": 0.00020831877510928362,
+      "reply": 0.0350338311939676
+     },
+     "confidence": 0.9187729437565166
+    }
+   },
+   "input_tokens": 518
+  },
+  "voice-10": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "computer_use",
+     "probabilities": {
+      "generate_image": 0.00025740978731723116,
+      "edit_image": 0.00021591570312568504,
+      "generate_video": 0.00025740978731723116,
+      "get_time": 0.0004697646469915527,
+      "get_weather": 0.00021091402124988876,
+      "lookup": 0.00027508374214582133,
+      "computer_use": 0.9968823801414262,
+      "list_models": 0.00024087137280391516,
+      "reply": 0.001190250797622476
+     },
+     "confidence": 0.9877791627706235
+    }
+   },
+   "input_tokens": 518
+  },
+  "voice-11": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "computer_use",
+     "probabilities": {
+      "generate_image": 0.0003032345037992811,
+      "edit_image": 0.0002614044817188854,
+      "generate_video": 0.0003140847004232088,
+      "get_time": 0.0004902792840107863,
+      "get_weather": 0.00021004440192461379,
+      "lookup": 0.0002059817754329533,
+      "computer_use": 0.9966577359804859,
+      "list_models": 0.000265521003320248,
+      "reply": 0.001291713868884198
+     },
+     "confidence": 0.9870178793567587
+    }
+   },
+   "input_tokens": 516
+  },
+  "voice-12": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "list_models",
+     "probabilities": {
+      "generate_image": 0.00031513052300877176,
+      "edit_image": 0.0003037988540227127,
+      "generate_video": 0.00022042666108225471,
+      "get_time": 0.00030753006328886105,
+      "get_weather": 0.0002136448456855746,
+      "lookup": 0.0003417370560048131,
+      "computer_use": 0.00042488350979802886,
+      "list_models": 0.9844731576775303,
+      "reply": 0.013399690809578653
+     },
+     "confidence": 0.9588716802377654
+    }
+   },
+   "input_tokens": 514
+  },
+  "voice-13": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "reply",
+     "probabilities": {
+      "generate_image": 0.0005589291232226604,
+      "edit_image": 0.0003811565461526237,
+      "generate_video": 0.0006043464782951478,
+      "get_time": 0.0009657429225093354,
+      "get_weather": 0.00044911216760164225,
+      "lookup": 0.0006534543480609601,
+      "computer_use": 0.0012400384584882866,
+      "list_models": 0.0002470563437661944,
+      "reply": 0.9949001636119031
+     },
+     "confidence": 0.9808566619272597
+    }
+   },
+   "input_tokens": 518
+  },
+  "voice-14": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "reply",
+     "probabilities": {
+      "generate_image": 0.0006708863485463913,
+      "edit_image": 0.0003647545809196848,
+      "generate_video": 0.0010071196927609874,
+      "get_time": 0.0005143864063713563,
+      "get_weather": 0.0005738395033834945,
+      "lookup": 0.005530175037636882,
+      "computer_use": 0.0010889560308334956,
+      "list_models": 0.00023550325767861778,
+      "reply": 0.9900143791418691
+     },
+     "confidence": 0.9676897244872955
+    }
+   },
+   "input_tokens": 518
+  },
+  "voice-15": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "reply",
+     "probabilities": {
+      "generate_image": 0.00034895069426924626,
+      "edit_image": 0.00024265711198285476,
+      "generate_video": 0.00028258888409278825,
+      "get_time": 0.00039541293940779145,
+      "get_weather": 0.00036569718774162705,
+      "lookup": 0.005127793019923,
+      "computer_use": 0.0004769590485261434,
+      "list_models": 0.00018714500797244765,
+      "reply": 0.9925727961060841
+     },
+     "confidence": 0.9759732328736409
+    }
+   },
+   "input_tokens": 516
+  },
+  "voice-16": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "reply",
+     "probabilities": {
+      "generate_image": 0.0008210878187249311,
+      "edit_image": 0.00027718705561012157,
+      "generate_video": 0.0007958256023318911,
+      "get_time": 0.00040016624341021937,
+      "get_weather": 0.0009750659105647181,
+      "lookup": 0.0070931163835381925,
+      "computer_use": 0.000530134140227644,
+      "list_models": 0.0001761908124297658,
+      "reply": 0.9889312260331624
+     },
+     "confidence": 0.9657276355202888
+    }
+   },
+   "input_tokens": 514
+  },
+  "voice-17": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "edit_image",
+     "probabilities": {
+      "generate_image": 0.007349986267745159,
+      "edit_image": 0.9626582275290673,
+      "generate_video": 0.0007053567645862568,
+      "get_time": 0.0003659342688150894,
+      "get_weather": 0.0004019001697690221,
+      "lookup": 0.0002762216778265205,
+      "computer_use": 0.002461937015771711,
+      "list_models": 0.0001264634993535116,
+      "reply": 0.025653972807065557
+     },
+     "confidence": 0.9107681709226481
+    }
+   },
+   "input_tokens": 522
+  },
+  "voice-18": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "edit_image",
+     "probabilities": {
+      "generate_image": 0.0008274367877238196,
+      "edit_image": 0.9849675395855997,
+      "generate_video": 0.00043859090085141185,
+      "get_time": 0.0006654325012445895,
+      "get_weather": 0.00027073628117288455,
+      "lookup": 0.0002728596921434357,
+      "computer_use": 0.0021046963098972312,
+      "list_models": 0.0003330113138323373,
+      "reply": 0.01011969662753457
+     },
+     "confidence": 0.9564746808503173
+    }
+   },
+   "input_tokens": 522
+  },
+  "voice-19": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "reply",
+     "probabilities": {
+      "generate_image": 0.003503457581883996,
+      "edit_image": 0.001761649104252987,
+      "generate_video": 0.0012888500173913373,
+      "get_time": 0.010137590649517336,
+      "get_weather": 0.001875265710034915,
+      "lookup": 0.005426261252801408,
+      "computer_use": 0.004225976512831759,
+      "list_models": 0.00036926171241595757,
+      "reply": 0.9714116874588704
+     },
+     "confidence": 0.917905756550939
+    }
+   },
+   "input_tokens": 512
+  },
+  "voice-ctx-0": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "generate_image",
+     "probabilities": {
+      "generate_image": 0.906606582867476,
+      "edit_image": 0.08432754822044335,
+      "generate_video": 0.0008800369352901,
+      "get_time": 6.786116171586584e-05,
+      "get_weather": 7.689677042165111e-05,
+      "lookup": 5.625887905600181e-05,
+      "computer_use": 0.00011910004789616626,
+      "list_models": 2.2031293588859827e-05,
+      "reply": 0.007843683824112132
+     },
+     "confidence": 0.8430308400157462
+    }
+   },
+   "input_tokens": 544
+  },
+  "voice-ctx-1": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "get_weather",
+     "probabilities": {
+      "generate_image": 0.000340831443877248,
+      "edit_image": 0.00022793130862419145,
+      "generate_video": 0.00019495997977876818,
+      "get_time": 0.00047971152353451523,
+      "get_weather": 0.9963529144638297,
+      "lookup": 0.0004359300547512119,
+      "computer_use": 0.00029844198403384403,
+      "list_models": 0.00016546038582587025,
+      "reply": 0.001503818855744772
+     },
+     "confidence": 0.9860662637178466
+    }
+   },
+   "input_tokens": 538
+  },
+  "smoke-route": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "generate_image",
+     "probabilities": {
+      "generate_image": 0.9976701007156015,
+      "generate_video": 0.0008299629533208157,
+      "reply": 0.0014999363310777172
+     },
+     "confidence": 0.9836447009203485
+    }
+   },
+   "input_tokens": 256
+  },
+  "noul-0": {
+   "answers": {
+    "q": {
+     "type": "noul",
+     "noul": 0.9955316157335089
+    }
+   },
+   "input_tokens": 188
+  },
+  "noul-1": {
+   "answers": {
+    "q": {
+     "type": "noul",
+     "noul": 0.00433150202056399
+    }
+   },
+   "input_tokens": 194
+  },
+  "noul-2": {
+   "answers": {
+    "q": {
+     "type": "noul",
+     "noul": 0.9626731126558706
+    }
+   },
+   "input_tokens": 216
+  },
+  "noul-3": {
+   "answers": {
+    "q": {
+     "type": "noul",
+     "noul": 0.10669059394565118
+    }
+   },
+   "input_tokens": 202
+  },
+  "noul-4": {
+   "answers": {
+    "q": {
+     "type": "noul",
+     "noul": 0.9992837198474739
+    }
+   },
+   "input_tokens": 216
+  },
+  "noul-5": {
+   "answers": {
+    "q": {
+     "type": "noul",
+     "noul": 0.01744248473620534
+    }
+   },
+   "input_tokens": 202
+  },
+  "noul-6": {
+   "answers": {
+    "q": {
+     "type": "noul",
+     "noul": 0.5312093733737563
+    }
+   },
+   "input_tokens": 230
+  },
+  "noul-7": {
+   "answers": {
+    "q": {
+     "type": "noul",
+     "noul": 0.01098694263059318
+    }
+   },
+   "input_tokens": 216
+  },
+  "score-0": {
+   "answers": {
+    "q": {
+     "type": "score",
+     "score": 2.894172838907637,
+     "probabilities": {
+      "0": 0.005450374363438288,
+      "1": 0.011538442617944152,
+      "2": 0.06639915276615997,
+      "3": 0.9166120302524576
+     },
+     "legend": {
+      "0": "not urgent",
+      "1": "somewhat urgent",
+      "2": "urgent",
+      "3": "an emergency"
+     },
+     "confidence": 0.7548986544749803
+    }
+   },
+   "input_tokens": 220
+  },
+  "score-1": {
+   "answers": {
+    "q": {
+     "type": "score",
+     "score": 0.6124588424114644,
+     "probabilities": {
+      "0": 0.4433087461250284,
+      "1": 0.5023346199025703,
+      "2": 0.05294567940830977,
+      "3": 0.0014109545640915197
+     },
+     "legend": {
+      "0": "not urgent",
+      "1": "somewhat urgent",
+      "2": "urgent",
+      "3": "an emergency"
+     },
+     "confidence": 0.37147581186491696
+    }
+   },
+   "input_tokens": 216
+  },
+  "score-2": {
+   "answers": {
+    "q": {
+     "type": "score",
+     "score": 1.8163439293659027,
+     "probabilities": {
+      "0": 0.019782520039968114,
+      "1": 0.27308926547909884,
+      "2": 0.5781299795559953,
+      "3": 0.1289982349249377
+     },
+     "legend": {
+      "0": "not urgent",
+      "1": "somewhat urgent",
+      "2": "urgent",
+      "3": "an emergency"
+     },
+     "confidence": 0.2692483699639687
+    }
+   },
+   "input_tokens": 226
+  },
+  "score-sentiment": {
+   "answers": {
+    "q": {
+     "type": "score",
+     "score": 0.07354697107501994,
+     "probabilities": {
+      "0": 0.929734509054667,
+      "1": 0.06734974194227913,
+      "2": 0.0026114328914827764,
+      "3": 0.00024290109650919645,
+      "4": 6.141501506191494e-05
+     },
+     "legend": {
+      "0": "very negative",
+      "1": "negative",
+      "2": "neutral",
+      "3": "positive",
+      "4": "very positive"
+     },
+     "confidence": 0.8337391582117513
+    }
+   },
+   "input_tokens": 240
+  },
+  "multi-0": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "video",
+     "probabilities": {
+      "image": 0.0038074594487662113,
+      "video": 0.9917411694766388,
+      "reply": 0.004451371074594951
+     },
+     "confidence": 0.9512682115277986
+    },
+    "two": {
+     "type": "noul",
+     "noul": 0.04742587317756679
+    },
+    "urgency": {
+     "type": "score",
+     "score": 0.5821486627256807,
+     "probabilities": {
+      "0": 0.5592525178370176,
+      "1": 0.29934630160028414,
+      "2": 0.1414011805626983
+     },
+     "legend": {
+      "0": "low",
+      "1": "mid",
+      "2": "high"
+     },
+     "confidence": 0.12373796637958079
+    }
+   },
+   "input_tokens": 602
+  },
+  "multi-1": {
+   "answers": {
+    "intent": {
+     "type": "choice",
+     "choice": "cancel",
+     "probabilities": {
+      "cancel": 0.9901760731426469,
+      "upgrade": 0.0005154762254301233,
+      "info": 0.0010053187485623198,
+      "refund_only": 0.008303131883360753
+     },
+     "confidence": 0.9564317859182331
+    },
+    "angry": {
+     "type": "noul",
+     "noul": 0.9241418199787566
+    },
+    "lang": {
+     "type": "choice",
+     "choice": "en",
+     "probabilities": {
+      "en": 0.9885639389488124,
+      "fr": 0.004233920192422966,
+      "de": 0.007202140858764472
+     },
+     "confidence": 0.9362485842610306
+    }
+   },
+   "input_tokens": 622
+  },
+  "computer-0": {
+   "answers": {
+    "next": {
+     "type": "choice",
+     "choice": "type_text",
+     "probabilities": {
+      "click_ok": 0.0004870008089847583,
+      "type_text": 0.9977577438969569,
+      "scroll_down": 0.0003704906781537765,
+      "ask_user": 0.0010149968461613651,
+      "done": 0.00036976776974305864
+     },
+     "confidence": 0.9883190742078467
+    }
+   },
+   "input_tokens": 310
+  },
+  "computer-1": {
+   "answers": {
+    "next": {
+     "type": "choice",
+     "choice": "click_ok",
+     "probabilities": {
+      "click_ok": 0.9936983543474037,
+      "type_text": 0.00034258942658231566,
+      "scroll_down": 0.0013287600234315247,
+      "ask_user": 0.0041249697818595615,
+      "done": 0.0005053264207227718
+     },
+     "confidence": 0.9724743307791684
+    }
+   },
+   "input_tokens": 312
+  },
+  "computer-2": {
+   "answers": {
+    "next": {
+     "type": "choice",
+     "choice": "scroll_down",
+     "probabilities": {
+      "click_ok": 0.0005504915232735693,
+      "type_text": 0.00041109296055195536,
+      "scroll_down": 0.9943405129271009,
+      "ask_user": 0.0032146057322080114,
+      "done": 0.0014832968568656104
+     },
+     "confidence": 0.9744672873552864
+    }
+   },
+   "input_tokens": 320
+  },
+  "computer-3": {
+   "answers": {
+    "next": {
+     "type": "choice",
+     "choice": "ask_user",
+     "probabilities": {
+      "click_ok": 0.14112499443321988,
+      "type_text": 0.058829650206550295,
+      "scroll_down": 0.058829650206550295,
+      "ask_user": 0.7166918583515968,
+      "done": 0.024523846802082732
+     },
+     "confidence": 0.4163467638952628
+    }
+   },
+   "input_tokens": 322
+  },
+  "computer-4": {
+   "answers": {
+    "next": {
+     "type": "choice",
+     "choice": "done",
+     "probabilities": {
+      "click_ok": 0.0003958798916848092,
+      "type_text": 0.00043905578874396005,
+      "scroll_down": 0.0005464137575229611,
+      "ask_user": 0.0029308975507707623,
+      "done": 0.9956877530112775
+     },
+     "confidence": 0.9801186842347572
+    }
+   },
+   "input_tokens": 302
+  },
+  "computer-safe": {
+   "answers": {
+    "safe": {
+     "type": "noul",
+     "noul": 0.01590639171181471
+    }
+   },
+   "input_tokens": 218
+  },
+  "chat-0": {
+   "answers": {
+    "done": {
+     "type": "noul",
+     "noul": 0.020332353342658753
+    }
+   },
+   "input_tokens": 222
+  },
+  "many-0": {
+   "answers": {
+    "country": {
+     "type": "choice",
+     "choice": "Japan",
+     "probabilities": {
+      "Argentina": 0.0002364281467720023,
+      "Australia": 0.0002119328210519079,
+      "Austria": 0.00023458824833680637,
+      "Belgium": 0.0004336916491467433,
+      "Brazil": 0.00016699904479729712,
+      "Canada": 0.00011888353811811115,
+      "Chile": 0.00018776207308480653,
+      "China": 0.0002566403254057608,
+      "Colombia": 0.00015384672931541282,
+      "Denmark": 9.044182647359385e-05,
+      "Egypt": 0.00010740232636815436,
+      "Finland": 0.00030239620439529124,
+      "France": 0.00021611282140120136,
+      "Germany": 0.00019677296311286662,
+      "Greece": 0.0001884969530607992,
+      "India": 0.0002627263753353652,
+      "Indonesia": 0.00022826063056872816,
+      "Ireland": 0.00027858043775088465,
+      "Italy": 0.00026170210226747736,
+      "Japan": 0.9939024506300849,
+      "Kenya": 0.00015146155685595943,
+      "Mexico": 0.00024393318177924365,
+      "Morocco": 0.0001937222810836138,
+      "Netherlands": 0.00015997528629122968,
+      "New Zealand": 0.00015384672931541282,
+      "Nigeria": 0.00015384672931541282,
+      "Norway": 3.0058465725621394e-05,
+      "Peru": 9.85579147722237e-05,
+      "Poland": 7.49789076480283e-05,
+      "Portugal": 9.258659258068417e-05,
+      "South Korea": 0.00011612960392375676,
+      "Spain": 6.668762094200961e-05,
+      "Sweden": 7.615965363581748e-05,
+      "Switzerland": 2.6526502899306105e-05,
+      "Thailand": 6.02472448457381e-05,
+      "Turkey": 5.1936371410806094e-05,
+      "Ukraine": 4.803329146204005e-05,
+      "United Kingdom": 3.40607039385501e-05,
+      "United States": 5.6156607078507184e-05,
+      "Vietnam": 7.49789076480283e-05
+     },
+     "confidence": 0.9841463599433252
+    }
+   },
+   "input_tokens": 490
+  },
+  "many-1": {
+   "answers": {
+    "country": {
+     "type": "choice",
+     "choice": "Norway",
+     "probabilities": {
+      "Argentina": 0.0016334186357359652,
+      "Australia": 8.690683388972234e-05,
+      "Austria": 0.000246609328881198,
+      "Belgium": 0.000272971643554852,
+      "Brazil": 0.00010943222633193196,
+      "Canada": 0.00013833529608492785,
+      "Chile": 0.00017624373941778996,
+      "China": 0.00011648999855738664,
+      "Colombia": 0.00011832444910793182,
+      "Denmark": 0.0004261027098008593,
+      "Egypt": 8.623051954278577e-05,
+      "Finland": 0.00045358397351289944,
+      "France": 0.00016949194778988422,
+      "Germany": 9.544848425228263e-05,
+      "Greece": 6.308759578969089e-05,
+      "India": 0.0001484121083452372,
+      "Indonesia": 7.699518750979363e-05,
+      "Ireland": 0.00017624373941778996,
+      "Italy": 0.00012497552523704067,
+      "Japan": 0.00010002915265251845,
+      "Kenya": 6.509021105098172e-05,
+      "Mexico": 0.0001028020629089777,
+      "Morocco": 8.966555293234064e-05,
+      "Netherlands": 0.00012595572042990168,
+      "New Zealand": 0.0001708212896121105,
+      "Nigeria": 0.00010606535068364577,
+      "Norway": 0.9892282968646954,
+      "Peru": 0.0005302933903207906,
+      "Poland": 0.00019056491925949944,
+      "Portugal": 0.0005471267095038242,
+      "South Korea": 0.0009602372794620511,
+      "Spain": 0.00030215206587311797,
+      "Sweden": 0.000821334470094257,
+      "Switzerland": 0.0002883155153924905,
+      "Thailand": 0.0004679822744191816,
+      "Turkey": 0.0005060094879634991,
+      "Ukraine": 0.00017901917446636907,
+      "United Kingdom": 0.0001604717508682605,
+      "United States": 0.00022105917371128837,
+      "Vietnam": 0.00011740364093965122
+     },
+     "confidence": 0.9743323130687195
+    }
+   },
+   "input_tokens": 490
+  },
+  "zh-0": {
+   "answers": {
+    "route": {
+     "type": "choice",
+     "choice": "get_weather",
+     "probabilities": {
+      "generate_image": 0.00036440099594299406,
+      "edit_image": 0.0002320802050828359,
+      "generate_video": 0.00023481589310073712,
+      "get_time": 0.0006108530732769827,
+      "get_weather": 0.9948669349567635,
+      "lookup": 0.0006327103351332158,
+      "computer_use": 0.0004256120863426865,
+      "list_models": 0.00018575466050514585,
+      "reply": 0.0024468377938518747
+     },
+     "confidence": 0.9814755123510926
+    }
+   },
+   "input_tokens": 518
+  },
+  "zh-1": {
+   "answers": {
+    "q": {
+     "type": "noul",
+     "noul": 0.9961155234512341
+    }
+   },
+   "input_tokens": 188
+  },
+  "long-twice": {
+   "answers": {
+    "alarm": {
+     "type": "noul",
+     "noul": 0.9976948747972061
+    }
+   },
+   "input_tokens": 4638
+  },
+  "long-once": {
+   "answers": {
+    "alarm": {
+     "type": "noul",
+     "noul": 0.04208772791561884
+    }
+   },
+   "input_tokens": 3464
+  }
+ }
+}

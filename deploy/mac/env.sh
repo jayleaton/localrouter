@@ -19,18 +19,35 @@ INKLING_ROOT=${INKLING_ROOT:-$J/inkling2-mini}
 INKLING_BIN=${INKLING_BIN:-$INKLING_ROOT/engine/zig-out/native/bin/tensorfold-native}
 INKLING_MODEL=${INKLING_MODEL:-$HOME/models/hf/Inkling-2-Mini}
 INKLING_DRAFTER=${INKLING_DRAFTER:-incoai/Inkling-2-Mini-DFlash2}
-# Qwen4 35B-A3B (tools/chat/qwen4-35b): fetch-macos.sh's root, the checkpoint and its DFlash2 drafter, and QWEN4_BIN,
-# a locally built TensorFold with Qwen4 EXL3 Metal support (not fetched: its source is not public; setup-macos.sh
-# --engine checks it).
+INKLING_CORE=${INKLING_CORE:-$INKLING_ROOT/engine/zig-out/lib/libinkling2_core.dylib}
+# The SubFrame CLI (subframe serve --manifest ...), shared by every SubFrame model on the Mac.
+SUBFRAME_BIN=${SUBFRAME_BIN:-$(command -v subframe || echo "$HOME/subframe-localrouter/subframe/target/release/subframe")}
+# Qwen3.8-27B (tools/chat/qwen38-27b/subframe): the SubFrame Metal Zig core built from the pinned TensorFold source,
+# its Mac subframe.toml (setup-macos.sh) and the model view the manifest names.
+QWEN38_SUBFRAME_DIR=${QWEN38_SUBFRAME_DIR:-$CHAT_ROOT/subframe}
+QWEN38_CORE=${QWEN38_CORE:-$QWEN38_SUBFRAME_DIR/libqwen38_27b_subframe.dylib}
+QWEN38_MANIFEST=${QWEN38_MANIFEST:-$QWEN38_SUBFRAME_DIR/subframe.toml}
+QWEN38_TF_SRC=${QWEN38_TF_SRC:-$CHAT_ROOT/tensorfold-1.1.4-src}
+# KnowLine-4B (tools/decide/knowline/macos/subframe): the SubFrame Metal Zig core built by the profile's decide step
+KNOWLINE_CORE=${KNOWLINE_CORE:-$J/decide-subframe/libknowline_core.dylib}
+# Qwen4 35B-A3B (tools/chat/qwen4-35b): fetch-macos.sh's root, the checkpoint and its DFlash2 drafter, and the
+# SubFrame Metal Zig core built from the recipe (recipe/build.sh) with its Mac subframe.toml.
 QWEN4_ROOT=${QWEN4_ROOT:-$J/qwen4-35b}
 QWEN4_MODEL=${QWEN4_MODEL:-$HOME/models/Qwen4-35B-A3B-EXL3}
 QWEN4_BIN=${QWEN4_BIN:-$QWEN4_ROOT/engine/zig-out/native/bin/tensorfold-native}
 QWEN4_DRAFTER=${QWEN4_DRAFTER:-$HOME/models/Qwen4-35B-A3B-Dflash2}
+QWEN4_CORE=${QWEN4_CORE:-$QWEN4_ROOT/libqwen4_35b_a3b_metal.dylib}
+QWEN4_MANIFEST=${QWEN4_MANIFEST:-$QWEN4_ROOT/subframe.toml}
+QWEN4_TF_SRC=${QWEN4_TF_SRC:-$QWEN4_ROOT/tensorfold-rc13}
 DRAMA_ROOT=${DRAMA_ROOT:-$J/qualify-drama3/root}
 DRAMA_MARKER=${DRAMA_MARKER:-$J/qualify-drama3/drama3-macos-qualification.json}
 DRAMA_PORT=${DRAMA_PORT:-$((PORT + 10603))}   # the Drama 3 server, on 127.0.0.1
 IMAGE_ROOT=${IMAGE_ROOT:-$J/image-mac}
 HF_HUB=${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}   # chat's checkpoint and drafter (chat/fetch)
+# Idol-native (tools/asset3d/idol): the TensorFold tf-idol-generate binary built from f0490dad5 + the BiRefNet patch.
+IDOL_NATIVE_BIN=${IDOL_NATIVE_BIN:-$J/engines/tf-idol-generate/tf-idol-generate}
+IDOL_TF_SRC=${IDOL_TF_SRC:-$J/engines/tensorfold-idol-src}
+INKLING_DRAFTER_DIR=${INKLING_DRAFTER_DIR:-$HF_HUB/models--${INKLING_DRAFTER//\//--}/snapshots/$(jq -r .drafter.revision "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/tools/chat/inkling2-mini/pins.json")}
 URL=http://127.0.0.1:$PORT
 # The deployment's own token (scope read), for these scripts once pairing.required is on; install.sh makes it.
 # $LOCALROUTER_TOKEN wins when set.

@@ -1,0 +1,14 @@
+[
+ {
+  "gate": "readiness",
+  "passed": true,
+  "line": "3/3 checks",
+  "skipped": false,
+  "seconds": 111.62290674995165,
+  "rows": [],
+  "metrics": {
+   "passed": 3,
+   "total": 3
+  }
+ }
+]

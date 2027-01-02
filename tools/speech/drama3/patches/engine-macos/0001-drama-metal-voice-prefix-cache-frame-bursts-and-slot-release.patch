@@ -1,0 +1,634 @@
+From 5cb37a1bdad5ccba4fd02c8a35dcaa447512a72e Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 00:00:00 +0000
+Subject: [PATCH] drama3 metal: voice prefix cache, frame bursts and speech
+ slot release
+
+---
+ zig/src/core/engine_api.zig           |   4 +
+ zig/src/native/drama_host.zig         | 101 +++++++------
+ zig/src/native/drama_open.zig         |  16 ++
+ zig/src/native/drama_prefix_metal.zig | 205 ++++++++++++++++++++++++++
+ zig/src/server/cli.zig                |  18 +++
+ zig/src/server/speech.zig             |  43 +++++-
+ 6 files changed, 338 insertions(+), 49 deletions(-)
+ create mode 100644 zig/src/native/drama_prefix_metal.zig
+
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 21a962d3..fcf9a76c 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -299,6 +299,10 @@ pub const Open = struct {
+     /// --device and --segments (CUDA); null: the backend's environment fallback, then its default.
+     device: ?u32 = null,
+     segments: ?u32 = null,
++    /// --prefix-cache: Metal Drama voice prefix cache entries (null: the engine's default); 0: off.
++    prefix_cache: ?u32 = null,
++    /// --prefix-cache-gib: host GiB the Metal Drama prefix cache entries may hold (null: the engine's default).
++    prefix_cache_gib: ?f64 = null,
+     /// --precision (CUDA): an NVFP4 checkpoint's math, NVIDIA's own or full precision; null: the family's default.
+     precision: ?Precision = null,
+     /// --mtp-drafts and --mtp-confidence; null: the engine's defaults.
+diff --git a/zig/src/native/drama_host.zig b/zig/src/native/drama_host.zig
+index fde1bfc0..1fa3dfbd 100644
+--- a/zig/src/native/drama_host.zig
++++ b/zig/src/native/drama_host.zig
+@@ -6,7 +6,10 @@ const completion = d3.completion;
+ const decode = d3.speech_decode;
+ const rounds = @import("core").frame_rounds;
+ const reference = d3.reference_cache;
++const prefix_cache = @import("drama_prefix_metal.zig");
+ const is_cuda = !@hasDecl(d3, "gpu");
++/// Frames a burst: the first is one frame (first audio stays immediate), later bursts grow to this.
++const codec_chunk: usize = 16;
+ const cuda = if (is_cuda) @import("cuda") else struct {};
+ const Limit = if (is_cuda) @import("drama_limit.zig").Limit else struct {
+     fn init(_: *@This(), _: std.mem.Allocator, _: std.Io, _: u32) !void {}
+@@ -16,13 +19,8 @@ const Warm = if (is_cuda) struct {} else d3.residency.Warm;
+ const Session = struct {
+     e: *d3.Engine,
+     t: *d3.tts.Tts,
+-    /// Valid only while this lane's prefix KV remains untouched; snapshots own no KV copies.
+-    prefix: reference.Prefix = .{},
+-    cache: Snap = .{},
+     guide: ?Guide = null,
+ };
+-/// Metal snapshot buffers belong to the shared GPU owner; CUDA keeps its uncached path.
+-const Snap = if (is_cuda) struct {} else d3.Snapshot;
+ const Guide = if (is_cuda) struct {} else d3.guidance.Guide;
+ const Job = struct {
+     id: api.Id,
+@@ -32,6 +30,7 @@ const Job = struct {
+     samples: usize = 0,
+     guard: api.speech_guard.Guard = .{},
+     frame_length: usize = 0,
++    burst_next: usize = 1,
+ 
+     fn incremental(j: *const Job) bool {
+         return j.request.stream or j.guard.limit > 0;
+@@ -44,6 +43,8 @@ pub const Options = struct {
+     silence: api.speech_guard.Config = .{},
+     max_frames: ?u32 = null,
+     prefill_rows: u32 = @intCast(d3.common.single_row), // rows a prompt chunk: one row until a caller opts in
++    reference_entries: u32 = prefix_cache.default_entries, // Metal voice prefix cache entries; 0: off
++    reference_bytes: u64 = prefix_cache.default_bytes, // host bytes the entries may hold
+     cfg_enabled: bool = false,
+     cfg_batched: bool = false,
+ };
+@@ -63,6 +64,7 @@ const Host = struct {
+     worker: ?std.Thread = null,
+     closing: bool = false,
+     failed: completion.State = .{},
++    prefixes: prefix_cache.Cache = .{},
+     const vtable: api.Engine.VTable = .{
+         .info = info,
+         .submit = submitText,
+@@ -197,7 +199,6 @@ const Host = struct {
+     fn advance(h: *Host, work: rounds.Work) !void {
+         const i = work.lane;
+         const lane = &h.sessions[i];
+-        errdefer if (!is_cuda) lane.prefix.invalidate();
+         const s = lane.*;
+         const j = &h.jobs[i].?;
+         const r = j.request;
+@@ -215,13 +216,19 @@ const Host = struct {
+                 const ref_rows = reference.prefillRows(r.frames.len, r.reference_rows, s.e.o.max_rows);
+                 if (!j.state.started) {
+                     if (lane.guide) |*guide| try guide.begin(r.unconditioned, r.cfg_gamma);
+-                    // Invalidate before reset, GPU work or any fallible preparation for a miss.
+-                    if (try lane.prefix.begin(h.gpa, r.frames, ref_rows)) {
+-                        try s.e.restore(&lane.cache);
+-                        try s.e.beginPromptFrom(r.frames, ref_rows);
+-                        j.state.prompt = ref_rows;
+-                        std.log.info("drama3: reference cache hit ({d} rows restored)", .{ref_rows});
+-                    } else {
++                    var hit = false;
++                    if (ref_rows > 0) if (h.prefixes.find(r.frames, ref_rows)) |idx| {
++                        if (h.prefixes.restore(s.e, idx)) |_| {
++                            try s.e.beginPromptFrom(r.frames, ref_rows);
++                            j.state.prompt = ref_rows;
++                            hit = true;
++                            std.log.info("drama3: reference cache hit ({d} rows restored)", .{ref_rows});
++                        } else |err| {
++                            std.log.warn("drama3: reference cache restore failed ({s}); prefilling whole", .{@errorName(err)});
++                            h.prefixes.drop(idx);
++                        }
++                    };
++                    if (!hit) {
+                         try s.e.startPrompt(r.frames);
+                         j.state.prompt = 0;
+                     }
+@@ -233,15 +240,11 @@ const Host = struct {
+                     return;
+                 };
+                 var count = s.e.o.promptRows(r.frames.len - j.state.prompt);
+-                const want_snapshot = ref_rows > 0 and !lane.prefix.valid;
++                const want_snapshot = ref_rows > 0 and j.state.prompt < ref_rows;
+                 if (want_snapshot and j.state.prompt < ref_rows) count = @min(count, ref_rows - j.state.prompt);
+                 try s.e.promptChunk(r.frames.len, j.state.prompt, count, null);
+                 j.state.prompt += count;
+-                if (want_snapshot and j.state.prompt == ref_rows) {
+-                    try s.e.snapshot(&lane.cache);
+-                    lane.prefix.saved();
+-                    std.log.info("drama3: reference cache built ({d} rows)", .{ref_rows});
+-                }
++                if (want_snapshot and j.state.prompt == ref_rows) h.prefixes.store(s.e, r.frames, ref_rows);
+             }
+             if (j.state.prompt == r.frames.len) {
+                 try s.e.finishPrompt(r.frames);
+@@ -254,29 +257,45 @@ const Host = struct {
+             return;
+         }
+         const smp: d3.Sampling = .{ .temperature = r.temperature, .top_k = @intCast(r.top_k), .top_p = r.top_p, .seed = r.seed };
+-        if (!is_cuda and lane.guide != null)
+-            try lane.guide.?.frame(s.e, smp)
+-        else
+-            try s.e.frameStep(smp, true, null);
+-        var frame: d3.model.Frame = undefined;
+-        try s.e.download(s.e.frames_out + j.state.frames * 11 * 4, std.mem.asBytes(&frame));
+-        try h.produced(i, s.t, frame[0] == s.e.c.ids.eos);
++        const start = j.state.frames;
++        const burst = @min(j.burst_next, r.max_frames - start);
++        for (0..burst) |_| {
++            if (!is_cuda and lane.guide != null)
++                try lane.guide.?.frame(s.e, smp)
++            else
++                try s.e.frameStep(smp, true, null);
++        }
++        var host: [codec_chunk]d3.model.Frame = undefined;
++        try s.e.download(s.e.frames_out + start * 11 * 4, std.mem.sliceAsBytes(host[0..burst]));
++        var good = burst;
++        var eos = false;
++        for (host[0..burst], 0..) |f, k| if (f[0] == s.e.c.ids.eos) {
++            eos = true;
++            good = k;
++            break;
++        };
++        try h.finishAfter(i, s.t, start, good, eos);
++        if (h.jobs[i] != null) j.burst_next = if (j.burst_next < 4) 4 else @min(codec_chunk, j.burst_next * 2);
+     }
+-    /// After a frame step: decodes its frame, or at end of speech the rest, and finishes the job if it ended.
+-    fn produced(h: *Host, i: usize, t: anytype, eos: bool) !void {
++    /// Decodes the frames a burst produced and ends the job at EOS, the frame limit or a silence trip.
++    fn finishAfter(h: *Host, i: usize, t: anytype, start: usize, good: usize, eos: bool) !void {
+         const j = &h.jobs[i].?;
+         const r = j.request;
++        j.state.frames = start + good;
++        const done = eos or j.state.frames == r.max_frames;
++        try decode.flush(t, j.incremental(), start, start + good, done, @as(d3.tts.Sink, .{ .ctx = j, .audio = copyAudio }));
++        if (r.stream and good > 0) j.sink.event(j.sink.ctx, j.id, &.{ .audio = j.samples });
++        if (j.guard.tripped) return h.finish(i, .silence, "");
+         if (eos) {
+-            try decode.flush(t, j.incremental(), j.state.frames, j.state.frames, true, @as(d3.tts.Sink, .{ .ctx = j, .audio = copyAudio }));
+             j.guard.endSpeech();
+             return h.finish(i, if (j.guard.tripped) .silence else .stop, "");
+         }
+-        const from = j.state.frames;
+-        j.state.frames += 1;
+-        try decode.flush(t, j.incremental(), from, j.state.frames, j.state.frames == r.max_frames, @as(d3.tts.Sink, .{ .ctx = j, .audio = copyAudio }));
+-        if (r.stream) j.sink.event(j.sink.ctx, j.id, &.{ .audio = j.samples });
+-        if (j.guard.tripped) return h.finish(i, .silence, "");
+-        if (j.state.frames == r.max_frames) h.finish(i, .length, "");
++        if (j.state.frames == r.max_frames) return h.finish(i, .length, "");
++    }
++    /// One frame for the host tests: the same decode and finish path a burst takes.
++    fn produced(h: *Host, i: usize, t: anytype, eos: bool) !void {
++        const start = h.jobs[i].?.state.frames;
++        return h.finishAfter(i, t, start, if (eos) 0 else 1, eos);
+     }
+     fn copyAudio(p: *anyopaque, samples: []const f32) !void {
+         const j: *Job = @ptrCast(@alignCast(p));
+@@ -291,10 +310,7 @@ const Host = struct {
+         const completed = state.settle(&.{.{ .ctx = &h.sessions[lane], .call = waitSession }});
+         const final_reason: api.Reason = if (completed) reason else .failed;
+         const final_message = if (completed) message else "speech drain failed: engine closed; storage retained";
+-        if (!is_cuda) {
+-            if (h.sessions[lane].guide) |*guide| guide.clear();
+-            if (final_reason == .cancelled or final_reason == .failed) h.sessions[lane].prefix.invalidate();
+-        }
++        if (h.sessions[lane].guide) |*guide| guide.clear();
+         h.lock();
+         if (!completed) h.failed.closed = true;
+         const j = h.jobs[lane].?;
+@@ -325,7 +341,7 @@ const Host = struct {
+     fn close(p: *anyopaque) void {
+         const h = self(p);
+         drain(h);
+-        for (h.sessions[0..h.queue.lanes]) |*s| if (!is_cuda) s.prefix.deinit(h.gpa);
++        h.prefixes.deinit();
+         var safe = true;
+         for (h.sessions[0..h.queue.lanes]) |*s| waitSession(s) catch {
+             safe = false;
+@@ -364,13 +380,14 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, _: []const u8,
+         .queue = try rounds.Queue.init(o.lanes),
+         .info_ = .{},
+         .silence = o.silence,
++        .prefixes = prefix_cache.Cache.init(gpa, o.reference_entries, o.reference_bytes),
+     };
++    errdefer h.prefixes.deinit();
+     try h.limit.init(gpa, io, o.device);
+     errdefer h.limit.deinit();
+     var made: usize = 0;
+     errdefer while (made > 0) {
+         made -= 1;
+-        if (!is_cuda) h.sessions[made].prefix.deinit(gpa);
+         h.sessions[made].t.destroy();
+         if (!is_cuda) if (h.sessions[made].guide) |*guide| guide.destroy();
+         h.sessions[made].e.destroy();
+@@ -387,7 +404,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, _: []const u8,
+             .device = o.device,
+         }) else try h.sessions[0].e.fork();
+         errdefer e.destroy();
+-        const t = if (made == 0) try d3.tts.Tts.create(gpa, io, e, codec, 1) else try h.sessions[0].t.fork(e);
++        const t = if (made == 0) try d3.tts.Tts.create(gpa, io, e, codec, codec_chunk) else try h.sessions[0].t.fork(e);
+         h.sessions[made] = .{ .e = e, .t = t };
+         if (!is_cuda and o.cfg_enabled) h.sessions[made].guide = d3.guidance.Guide.create(e, o.cfg_batched) catch |err| {
+             t.destroy();
+diff --git a/zig/src/native/drama_open.zig b/zig/src/native/drama_open.zig
+index 8432a959..78b6ad5d 100644
+--- a/zig/src/native/drama_open.zig
++++ b/zig/src/native/drama_open.zig
+@@ -1,6 +1,7 @@
+ const std = @import("std");
+ const api = @import("engine_api");
+ const drama_host = @import("drama_host.zig");
++const prefix_cache = @import("drama_prefix_metal.zig");
+ const Allocator = std.mem.Allocator;
+ const setting = @import("cuda_device.zig").setting;
+ const getenv = @import("cuda_device.zig").getenv;
+@@ -26,6 +27,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
+     if (o.vision != null or o.precision != null or o.record != null or o.recall or o.learn != null or
+         o.learn_conversations or o.speed_up != null or o.slide or o.drafter != null or o.mtp_drafts != null or o.mtp_confidence != null or
+         (o.prompt_cache_gib != null and o.prompt_cache_gib.? != 0) or
++        o.prefix_cache != null or o.prefix_cache_gib != null or
+         (o.keep != null and o.keep.? != 0) or o.policy.len != 0)
+     {
+         problem.* = "Drama 3 does not support learned weights, speculative drafts, retained prompt caches, or text-engine policies";
+@@ -76,11 +78,25 @@ pub fn openMetal(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem:
+         problem.* = why;
+         return null;
+     }
++    const entries = o.prefix_cache orelse prefix_cache.default_entries;
++    if (entries > prefix_cache.max_entries) {
++        problem.* = "Drama 3 --prefix-cache must be 0 (off) through 16 entries";
++        return null;
++    }
++    const bytes = if (o.prefix_cache_gib) |g| blk: {
++        if (!std.math.isFinite(g) or g < 0 or g > 8) {
++            problem.* = "Drama 3 --prefix-cache-gib must be 0 through 8 GiB";
++            return null;
++        }
++        break :blk @as(u64, @intFromFloat(g * @as(f64, 1 << 30)));
++    } else prefix_cache.default_bytes;
+     return drama_host.open(gpa, io, o.dir, "", .{
+         .context = @intCast(window),
+         .lanes = if (o.lanes_fixed) o.lanes else 2,
+         .silence = o.silence,
+         .max_frames = o.max_frames,
++        .reference_entries = entries,
++        .reference_bytes = bytes,
+         .cfg_enabled = o.cfg_enabled,
+         .cfg_batched = o.cfg_batched,
+     }) catch |err| {
+diff --git a/zig/src/native/drama_prefix_metal.zig b/zig/src/native/drama_prefix_metal.zig
+new file mode 100644
+index 00000000..8050885c
+--- /dev/null
++++ b/zig/src/native/drama_prefix_metal.zig
+@@ -0,0 +1,205 @@
++//! Drama 3's Metal voice prefix cache: host copies of the KV rows and recurrent state after a prompt's reference rows.
++const std = @import("std");
++const d3 = @import("drama3");
++const cfg = d3.config;
++const Frame = d3.model.Frame;
++
++/// Entries kept without an explicit --prefix-cache: the six named voices.
++pub const default_entries: u32 = 6;
++/// The most entries --prefix-cache may ask for.
++pub const max_entries: u32 = 16;
++/// Host bytes the cached entries may hold without an explicit --prefix-cache-gib (768 MiB).
++pub const default_bytes: u64 = 768 << 20;
++
++/// The rows a prompt resumes after: the chunk boundary Metal's uncached pass uses, so cached and uncached cuts agree.
++pub fn savedRows(total: usize, reference_rows: usize, chunk: usize) usize {
++    return d3.reference_cache.prefillRows(total, reference_rows, chunk);
++}
++
++pub const Cache = struct {
++    const Entry = struct {
++        key: []Frame, // frames[0..rows + 1], including the tower's lookahead row
++        rows: usize,
++        kv: []u8, // every full-attention backbone and tower KV row [0, rows), in layer order
++        state: []u8, // the recurrent state buffers, conv then gstate
++        used: u64,
++    };
++
++    gpa: std.mem.Allocator = std.heap.page_allocator,
++    capacity: usize = 0,
++    max_bytes: usize = 0,
++    entries: std.ArrayList(Entry) = .empty,
++    bytes: usize = 0,
++    clock: u64 = 0,
++    warned: bool = false,
++
++    pub fn init(gpa: std.mem.Allocator, entries: u32, max_bytes: u64) Cache {
++        return .{
++            .gpa = gpa,
++            .capacity = @min(@as(usize, entries), max_entries),
++            .max_bytes = @intCast(@min(max_bytes, @as(u64, std.math.maxInt(usize)))),
++        };
++    }
++
++    pub fn deinit(c: *Cache) void {
++        for (c.entries.items) |e| {
++            c.gpa.free(e.key);
++            c.gpa.free(e.kv);
++            c.gpa.free(e.state);
++        }
++        c.entries.deinit(c.gpa);
++        c.* = .{};
++    }
++
++    /// The entry saved after `rows` rows whose identity is frames[0..rows + 1], marked used; null on a miss.
++    pub fn find(c: *Cache, frames: []const Frame, rows: usize) ?usize {
++        if (rows == 0 or c.capacity == 0) return null;
++        std.debug.assert(rows < frames.len);
++        const identity = std.mem.sliceAsBytes(frames[0 .. rows + 1]);
++        for (c.entries.items, 0..) |*e, i| {
++            if (e.rows == rows and std.mem.eql(u8, std.mem.sliceAsBytes(e.key), identity)) {
++                c.clock += 1;
++                e.used = c.clock;
++                return i;
++            }
++        }
++        return null;
++    }
++
++    fn kvBytes(e: *const d3.Engine, rows: usize) usize {
++        const row_bytes = cfg.kv_heads * cfg.head_dim * 2;
++        var full: usize = 0;
++        for (e.c.full_attention) |f| {
++            if (f) full += 1;
++        }
++        return (full + cfg.tower_layers) * 2 * rows * row_bytes;
++    }
++
++    fn stateBytes(e: *const d3.Engine) usize {
++        return e.state_bytes[0] + e.state_bytes[1];
++    }
++
++    /// The lane's state after frames[0..rows] as an entry, evicting the least recently used; never fails a request.
++    pub fn store(c: *Cache, e: *d3.Engine, frames: []const Frame, rows: usize) void {
++        if (c.capacity == 0 or rows == 0 or rows >= frames.len) return;
++        if (c.find(frames, rows) != null) return;
++        const kv_len = kvBytes(e, rows);
++        const st_len = stateBytes(e);
++        const total = kv_len + st_len;
++        if (total > c.max_bytes) {
++            if (!c.warned) std.log.warn("drama3: reference cache entry ({d} MiB) exceeds its {d} MiB budget; not cached", .{ total >> 20, c.max_bytes >> 20 });
++            c.warned = true;
++            return;
++        }
++        while (c.entries.items.len >= c.capacity or c.bytes + total > c.max_bytes) {
++            if (c.entries.items.len == 0) break;
++            c.drop(c.oldest());
++        }
++        c.fill(e, frames, rows, kv_len, st_len) catch |err| {
++            if (!c.warned) std.log.warn("drama3: reference cache keeps no entry ({s}); misses prefill whole", .{@errorName(err)});
++            c.warned = true;
++            return;
++        };
++        std.log.info("drama3: reference cache built ({d} rows, {d} MiB, {d} of {d} entries)", .{ rows, total >> 20, c.entries.items.len, c.capacity });
++    }
++
++    fn fill(c: *Cache, e: *d3.Engine, frames: []const Frame, rows: usize, kv_len: usize, st_len: usize) !void {
++        try c.entries.ensureUnusedCapacity(c.gpa, 1);
++        const key = try c.gpa.dupe(Frame, frames[0 .. rows + 1]);
++        errdefer c.gpa.free(key);
++        const kv = try c.gpa.alloc(u8, kv_len);
++        errdefer c.gpa.free(kv);
++        const state = try c.gpa.alloc(u8, st_len);
++        errdefer c.gpa.free(state);
++        try e.g.flush();
++        const row_bytes = cfg.kv_heads * cfg.head_dim * 2;
++        const n = rows * row_bytes;
++        var at: usize = 0;
++        for (e.c.full_attention, 0..) |full, li| if (full) {
++            for (0..2) |j| {
++                @memcpy(kv[at..][0..n], e.g.host(e.kv_bb[li][j], n));
++                at += n;
++            }
++        };
++        for (0..cfg.tower_layers) |ti| {
++            for (0..2) |j| {
++                @memcpy(kv[at..][0..n], e.g.host(e.kv_tw[ti][j], n));
++                at += n;
++            }
++        }
++        std.debug.assert(at == kv_len);
++        @memcpy(state[0..e.state_bytes[0]], e.g.host(e.state_bufs[0], e.state_bytes[0]));
++        @memcpy(state[e.state_bytes[0]..], e.g.host(e.state_bufs[1], e.state_bytes[1]));
++        c.clock += 1;
++        c.entries.appendAssumeCapacity(.{ .key = key, .rows = rows, .kv = kv, .state = state, .used = c.clock });
++        c.bytes += kv_len + st_len;
++    }
++
++    /// Restores an entry into the lane's live KV rows and recurrent state; the caller then resumes after its rows.
++    pub fn restore(c: *Cache, e: *d3.Engine, i: usize) !void {
++        const entry = &c.entries.items[i];
++        const row_bytes = cfg.kv_heads * cfg.head_dim * 2;
++        const n = entry.rows * row_bytes;
++        try e.g.flush();
++        var at: usize = 0;
++        for (e.c.full_attention, 0..) |full, li| if (full) {
++            for (0..2) |j| {
++                @memcpy(e.g.host(e.kv_bb[li][j], n), entry.kv[at..][0..n]);
++                at += n;
++            }
++        };
++        for (0..cfg.tower_layers) |ti| {
++            for (0..2) |j| {
++                @memcpy(e.g.host(e.kv_tw[ti][j], n), entry.kv[at..][0..n]);
++                at += n;
++            }
++        }
++        std.debug.assert(at == entry.kv.len);
++        @memcpy(e.g.host(e.state_bufs[0], e.state_bytes[0]), entry.state[0..e.state_bytes[0]]);
++        @memcpy(e.g.host(e.state_bufs[1], e.state_bytes[1]), entry.state[e.state_bytes[0]..]);
++    }
++
++    pub fn drop(c: *Cache, i: usize) void {
++        const e = c.entries.swapRemove(i);
++        c.bytes -= e.kv.len + e.state.len;
++        c.gpa.free(e.key);
++        c.gpa.free(e.kv);
++        c.gpa.free(e.state);
++    }
++
++    fn oldest(c: *const Cache) usize {
++        var at: usize = 0;
++        for (c.entries.items, 0..) |e, i| {
++            if (e.used < c.entries.items[at].used) at = i;
++        }
++        return at;
++    }
++};
++
++test "reference cache: saved rows stop on the chunk boundary with the tower lookahead inside the prompt" {
++    const t = std.testing;
++    try t.expectEqual(@as(usize, 9), savedRows(20, 10, 1));
++    try t.expectEqual(@as(usize, 8), savedRows(20, 10, 4));
++    try t.expectEqual(@as(usize, 0), savedRows(20, 4, 4));
++    try t.expectEqual(@as(usize, 0), savedRows(20, 0, 1));
++}
++
++test "reference cache: identity includes the lookahead row and LRU eviction frees bytes" {
++    const t = std.testing;
++    var c = Cache.init(t.allocator, 2, 1 << 20);
++    defer c.deinit();
++    const frames: [6]Frame = @splat(@splat(7));
++    const key = try t.allocator.dupe(Frame, frames[0..4]);
++    const kv = try t.allocator.alloc(u8, 8);
++    const state = try t.allocator.alloc(u8, 4);
++    try c.entries.append(t.allocator, .{ .key = key, .rows = 3, .kv = kv, .state = state, .used = 1 });
++    c.bytes = 12;
++    try t.expectEqual(@as(?usize, 0), c.find(&frames, 3));
++    var changed = frames;
++    changed[3][0] += 1;
++    try t.expectEqual(@as(?usize, null), c.find(&changed, 3));
++    try t.expectEqual(@as(?usize, null), c.find(&frames, 2));
++    try t.expectEqual(@as(usize, 0), c.oldest());
++    c.drop(0);
++    try t.expectEqual(@as(usize, 0), c.bytes);
++}
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+index 94b9ed37..d4aa852d 100644
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -64,6 +64,8 @@ pub const flags = [_]Flag{
+     .{ .name = "--vision-video-tokens", .native = true },
+     .{ .name = "--context", .native = true },
+     .{ .name = "--max-frames", .native = true },
++    .{ .name = "--prefix-cache", .native = builtin.os.tag == .macos },
++    .{ .name = "--prefix-cache-gib", .native = builtin.os.tag == .macos },
+     .{ .name = "--speed-up", .native = !cuda_build },
+     .{ .name = "--max-tokens", .native = true },
+     .{ .name = "--temperature", .native = true },
+@@ -173,6 +175,8 @@ pub const Args = struct {
+     dashboard: bool = false,
+     context: ?i64 = null,
+     max_frames: ?u32 = null,
++    prefix_cache: ?u32 = null,
++    prefix_cache_gib: ?f64 = null,
+     silence: api.speech_guard.Config = .{},
+     cfg: @import("drama_cfg.zig").Flags = .{},
+     redraw: @import("speech_redraw.zig").Policy = .{},
+@@ -372,6 +376,18 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
+         out.max_frames = @intCast(n);
+         return;
+     }
++    if (is(name, "--prefix-cache")) {
++        const n = try int(u, a, name, v);
++        if (n < 0 or n > 16) return fail(u, a, "argument --prefix-cache: expected 0 (off) through 16 entries: '{s}'", .{v});
++        out.prefix_cache = @intCast(n);
++        return;
++    }
++    if (is(name, "--prefix-cache-gib")) {
++        const g = try gib(u, a, name, v);
++        if (g > 8) return fail(u, a, "argument --prefix-cache-gib: expected 0 through 8 GiB: '{s}'", .{v});
++        out.prefix_cache_gib = g;
++        return;
++    }
+     if (is(name, "--silence-onset-s")) out.silence.onset_seconds = try float(u, a, name, v) else if (is(name, "--silence-onset-voiced-s")) out.silence.onset_voiced_seconds = try float(u, a, name, v) else if (is(name, "--host")) out.host = v else if (is(name, "--port")) {
+         const p = try int(u, a, name, v);
+         if (p < 0 or p > 65535) return fail(u, a, "argument --port: invalid port: '{s}'", .{v});
+@@ -512,6 +528,8 @@ pub fn request(a: Allocator, dir: []const u8, model_type: []const u8, args: Args
+         .model_type = model_type,
+         .context = args.context,
+         .max_frames = args.max_frames,
++        .prefix_cache = args.prefix_cache,
++        .prefix_cache_gib = args.prefix_cache_gib,
+         .silence = args.silence,
+         .lanes = parallel(args.parallel) orelse 8,
+         .lanes_fixed = parallelFixed(args.parallel),
+diff --git a/zig/src/server/speech.zig b/zig/src/server/speech.zig
+index 07b75904..886098db 100644
+--- a/zig/src/server/speech.zig
++++ b/zig/src/server/speech.zig
+@@ -146,6 +146,20 @@ fn promptOf(srv: *Server, cx: *Cx, sp: api.SpeechInfo, input: []const u8) errors
+     return prompt;
+ }
+ 
++/// The speech lane slot a request holds until its engine work is done, released before the reply is written so a
++/// client that sends the next request as soon as it reads the last chunk never races the release.
++const Slot = struct {
++    srv: *Server,
++    released: bool = false,
++
++    fn release(s: *Slot) void {
++        if (!s.released) {
++            s.released = true;
++            _ = s.srv.speech_inflight.fetchSub(1, .acq_rel);
++        }
++    }
++};
++
+ /// One synthesis: submit, then send the whole audio after the finished event, or stream it as the engine publishes it.
+ fn synthesize(srv: *Server, c: *Conn, cx: *Cx, id: []const u8, sp: api.SpeechInfo, plan: Plan, received: i96, metadata: *Metadata) void {
+     var held = srv.speech_inflight.load(.acquire);
+@@ -153,7 +167,8 @@ fn synthesize(srv: *Server, c: *Conn, cx: *Cx, id: []const u8, sp: api.SpeechInf
+         if (held >= @max(1, srv.info.lanes)) return fail(c, cx, id, metadata.*, .capacity, "speech output capacity is full");
+         if (srv.speech_inflight.cmpxchgWeak(held, held + 1, .acq_rel, .acquire)) |now| held = now else break;
+     }
+-    defer _ = srv.speech_inflight.fetchSub(1, .acq_rel);
++    var slot: Slot = .{ .srv = srv };
++    defer slot.release();
+     const pcm_len = std.math.mul(usize, sp.max_frames, sp.frame_length) catch 0;
+     if (pcm_len == 0 or sp.sample_rate == 0 or sp.sample_rate > std.math.maxInt(u32) / 2)
+         return fail(c, cx, id, metadata.*, .server, "the engine advertises no usable speech output");
+@@ -194,13 +209,23 @@ fn synthesize(srv: *Server, c: *Conn, cx: *Cx, id: []const u8, sp: api.SpeechInf
+         error.Unsupported => fail(c, cx, id, metadata.*, .request, "this model does not support speech synthesis"),
+     };
+     // The engine holds request, prompt, pcm and result until finished; no path below returns before that.
+-    if (plan.stream) return streamReply(srv, c, cx, id, sp, plan, received, &box, engine_id, pcm, &result, metadata.*);
+-    if (settle(srv, c, &box, engine_id, null) == null) return left(srv, c, id, plan.prompt.len, received);
+-    if (why(&box, result.samples, pcm.len)) |message| return fail(c, cx, id, metadata.*, .server, message);
++    if (plan.stream) return streamReply(srv, c, cx, id, sp, plan, received, &box, engine_id, pcm, &result, metadata.*, &slot);
++    if (settle(srv, c, &box, engine_id, null) == null) {
++        slot.release();
++        return left(srv, c, id, plan.prompt.len, received);
++    }
++    if (why(&box, result.samples, pcm.len)) |message| {
++        slot.release();
++        return fail(c, cx, id, metadata.*, .server, message);
++    }
+     const take: Take = .{ .pcm = pcm[0..result.samples], .reason = box.reason, .silence_mid = result.silence_mid };
+     var spare: []f32 = &.{};
+     defer srv.gpa.free(spare);
+-    const sent = redraw(srv, c, cx, id, sp, plan, received, request, started, take, &spare, metadata) orelse return;
++    const sent = redraw(srv, c, cx, id, sp, plan, received, request, started, take, &spare, metadata) orelse {
++        slot.release();
++        return;
++    };
++    slot.release();
+     reply(srv, c, cx, id, sp, plan, received, sent, metadata.*);
+ }
+ 
+@@ -329,8 +354,12 @@ fn why(box: *const Mailbox, samples: usize, capacity: usize) ?[]const u8 {
+ }
+ 
+ /// An error reply when synthesis ends before any audio; else the chunks, and the terminator only after a complete one.
+-fn streamReply(srv: *Server, c: *Conn, cx: *Cx, id: []const u8, sp: api.SpeechInfo, plan: Plan, received: i96, box: *Mailbox, engine_id: api.Id, pcm: []f32, result: *const api.SpeechResult, metadata: Metadata) void {
+-    const sent = streamAudio(srv, c, sp, box, engine_id, pcm, metadata) orelse return left(srv, c, id, plan.prompt.len, received);
++fn streamReply(srv: *Server, c: *Conn, cx: *Cx, id: []const u8, sp: api.SpeechInfo, plan: Plan, received: i96, box: *Mailbox, engine_id: api.Id, pcm: []f32, result: *const api.SpeechResult, metadata: Metadata, slot: *Slot) void {
++    const sent = streamAudio(srv, c, sp, box, engine_id, pcm, metadata) orelse {
++        slot.release();
++        return left(srv, c, id, plan.prompt.len, received);
++    };
++    slot.release();
+     const mismatch: ?[]const u8 = if (result.samples != sent.samples) "the finished synthesis does not match the audio it published" else null;
+     const problem = why(box, result.samples, pcm.len) orelse mismatch;
+     if (sent.samples == 0) {
+-- 
+2.56.0
+

@@ -1,0 +1,2154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:30:21 +0800
+Subject: [PATCH 07/23] qwen4: MTP drafts (--mtp-drafts) and per-round draft
+ choice
+
+The checkpoint's MTP head drafts on Metal, chained on the device in one
+command buffer a chain, with its LM head over the first 65,536 tokens
+(FR-Spec). With both --drafter and --mtp-drafts, each round picks its draft
+source (DFlash2, MTP, or a prompt copy) by measured cost; the prompt lookup
+copies from an n-gram suffix index adapted from rad's SuffixIndex (MIT,
+LICENSES/rad-MIT.txt, THIRD_PARTY_NOTICES.md). A slot's forward can tap no
+rows, taps are taken only when DFlash2 may draft, and a drafter's taps hold
+the engine's widest forward so drafted prompt chunks are plain serving's.
+---
+ LICENSES/rad-MIT.txt                          |  21 ++
+ THIRD_PARTY_NOTICES.md                        |   6 +
+ zig/kernels/metal/qwen4/mtp_head.metal        |  49 ++++
+ zig/src/families/qwen4/auto_drafter.zig       | 246 ++++++++++++++++
+ zig/src/families/qwen4/config.zig             |   2 +
+ zig/src/families/qwen4/device_weights.zig     |   2 +-
+ zig/src/families/qwen4/draft_head.zig         |  48 ++++
+ zig/src/families/qwen4/engine.zig             |  47 +++-
+ zig/src/families/qwen4/gpu_ops.zig            |   9 +-
+ .../families/qwen4/lane_snapshots_test.zig    |  13 +-
+ zig/src/families/qwen4/lanes_adapter.zig      |  61 +++-
+ zig/src/families/qwen4/lanes_taps_test.zig    |  31 ++
+ zig/src/families/qwen4/metal_gpu.zig          |  14 +
+ zig/src/families/qwen4/metal_units.zig        |  43 ++-
+ zig/src/families/qwen4/model.zig              |  29 +-
+ zig/src/families/qwen4/mtp.zig                | 117 ++++++++
+ zig/src/families/qwen4/mtp_probe.zig          |  77 +++++
+ zig/src/families/qwen4/mtp_serve.zig          | 157 +++++++++++
+ zig/src/families/qwen4/native_admission.zig   |   2 +-
+ zig/src/families/qwen4/native_host.zig        |  66 ++++-
+ zig/src/families/qwen4/qwen4.zig              |   2 +
+ zig/src/families/qwen4/spec_choice.zig        | 266 ++++++++++++++++++
+ zig/src/families/qwen4/state_layout.zig       |  11 +
+ zig/src/families/qwen4/suffix_index.zig       |  99 +++++++
+ zig/src/families/qwen4/taps.zig               |  26 +-
+ zig/src/families/qwen4/weights.zig            |  38 ++-
+ zig/src/platform/environment.zig              |   1 +
+ zig/src/platform/environment_valid_cases.zig  |   1 +
+ 28 files changed, 1426 insertions(+), 58 deletions(-)
+ create mode 100644 LICENSES/rad-MIT.txt
+ create mode 100644 zig/kernels/metal/qwen4/mtp_head.metal
+ create mode 100644 zig/src/families/qwen4/auto_drafter.zig
+ create mode 100644 zig/src/families/qwen4/draft_head.zig
+ create mode 100644 zig/src/families/qwen4/mtp.zig
+ create mode 100644 zig/src/families/qwen4/mtp_probe.zig
+ create mode 100644 zig/src/families/qwen4/mtp_serve.zig
+ create mode 100644 zig/src/families/qwen4/spec_choice.zig
+ create mode 100644 zig/src/families/qwen4/suffix_index.zig
+
+diff --git a/LICENSES/rad-MIT.txt b/LICENSES/rad-MIT.txt
+new file mode 100644
+index 000000000..4e8cdc6b4
+--- /dev/null
++++ b/LICENSES/rad-MIT.txt
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 Carsen Klock
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/THIRD_PARTY_NOTICES.md b/THIRD_PARTY_NOTICES.md
+index 7329d1597..ee0742908 100644
+--- a/THIRD_PARTY_NOTICES.md
++++ b/THIRD_PARTY_NOTICES.md
+@@ -41,6 +41,12 @@ The native engine installs and links neither. It reads checkpoints in their form
+ `zig/kernels/metal/` repeat the arithmetic of MLX's kernels and mlx-lm's model math, many of them bit for bit.
+ The Python engine, frozen at 0.6.6, installs MLX and mlx-lm as dependencies.
+ 
++## rad suffix index
++
++The Qwen4 prompt-copy index in `zig/src/families/qwen4/suffix_index.zig` adapts `SuffixIndex` from
++[rad](https://github.com/metaspartan/rad) at revision `7572d08`, `crates/rad-core/src/qwen_mtp.rs`, under the MIT
++License, Copyright (c) 2026 Carsen Klock. See [`LICENSES/rad-MIT.txt`](LICENSES/rad-MIT.txt).
++
+ ## Nemotron 3.5 Parse on HIP
+ 
+ The reference tool `tools/zig/nemotron_parse_reference.py` adapts `run_transformers_inference.py` from NVIDIA's
+diff --git a/zig/kernels/metal/qwen4/mtp_head.metal b/zig/kernels/metal/qwen4/mtp_head.metal
+new file mode 100644
+index 000000000..b0f7c99aa
+--- /dev/null
++++ b/zig/kernels/metal/qwen4/mtp_head.metal
+@@ -0,0 +1,49 @@
++// Qwen4 MTP head pieces (after exl3_units.metal): fc input norms, the four-stream sum, a drawn draft's embedding.
++struct Q4TArgs { uint rows, width, x_f32, y_f32, streams, pad0, pad1, pad2; float eps; };
++
++inline float q4t_load(const device void* X, uint f32, ulong i) {
++  return f32 ? reinterpret_cast<const device float*>(X)[i] : float(reinterpret_cast<const device bfloat*>(X)[i]);
++}
++// Group (row): y = x * rsqrt(mean(x^2) + eps) * w; simdgroup sums added in simdgroup order.
++[[kernel, max_total_threads_per_threadgroup(256)]] void q4t_rms(
++    const device void* X [[buffer(0)]], const device float* W [[buffer(1)]], device void* Y [[buffer(2)]],
++    constant Q4TArgs& a [[buffer(3)]], uint r [[threadgroup_position_in_grid]],
++    uint t [[thread_position_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float part[8];
++  const ulong base = ulong(r) * a.width;
++  float s = 0.0f;
++  for (uint i = t; i < a.width; i += 256u) {
++    const float v = q4t_load(X, a.x_f32, base + i);
++    s = fma(v, v, s);
++  }
++  s = simd_sum(s);
++  if (lane == 0) part[sg] = s;
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  float total = 0.0f;
++  for (uint i = 0; i < 8u; ++i) total += part[i];
++  const float inv = rsqrt(total / float(a.width) + a.eps);
++  for (uint i = t; i < a.width; i += 256u) {
++    const float o = (q4t_load(X, a.x_f32, base + i) * inv) * W[i];
++    if (a.y_f32) reinterpret_cast<device float*>(Y)[base + i] = o;
++    else reinterpret_cast<device bfloat*>(Y)[base + i] = bfloat(o);
++  }
++}
++// Thread i of rows * streams * width: Y[r, s, d] = E[r, d] + H[r, s, d], all fp32.
++[[kernel, max_total_threads_per_threadgroup(256)]] void q4t_add(
++    const device float* E [[buffer(0)]], const device float* H [[buffer(1)]], device float* Y [[buffer(2)]],
++    constant Q4TArgs& a [[buffer(3)]], uint i [[thread_position_in_grid]]) {
++  const uint n = a.rows * a.streams * a.width;
++  if (i >= n) return;
++  const uint r = i / (a.streams * a.width), d = i % a.width;
++  Y[i] = E[ulong(r) * a.width + d] + H[i];
++}
++// Thread i of rows * width: Y[r, d] = T[ids[r], d], T the draft vocabulary's bf16 embedding rows (streams: its rows).
++[[kernel, max_total_threads_per_threadgroup(256)]] void q4t_gather(
++    const device bfloat* T [[buffer(0)]], const device uint* ids [[buffer(1)]], device bfloat* Y [[buffer(2)]],
++    constant Q4TArgs& a [[buffer(3)]], uint i [[thread_position_in_grid]]) {
++  const uint n = a.rows * a.width;
++  if (i >= n) return;
++  const uint r = i / a.width, d = i % a.width;
++  Y[i] = T[ulong(min(ids[r], a.streams - 1u)) * a.width + d];
++}
+diff --git a/zig/src/families/qwen4/auto_drafter.zig b/zig/src/families/qwen4/auto_drafter.zig
+new file mode 100644
+index 000000000..b8b2aac49
+--- /dev/null
++++ b/zig/src/families/qwen4/auto_drafter.zig
+@@ -0,0 +1,246 @@
++//! --drafter with --mtp-drafts: each round and stream drafts from the MTP head, DFlash2 or prompt lookup, as priced.
++const std = @import("std");
++const choice = @import("spec_choice.zig");
++const serve = @import("mtp_serve.zig");
++const suffix = @import("suffix_index.zig");
++
++pub fn Auto(comptime A: type, comptime L: type) type {
++    const dr = L.drafter;
++    return struct {
++        const Self = @This();
++        const Lane = struct {
++            st: choice.Stream = .{},
++            source: choice.Source = .none,
++            source_was: choice.Source = .none, // the last hold's source (absorb clears `source`)
++            k: usize = 0,
++            held: [choice.max_drafts]u32 = undefined,
++            count: usize = 0,
++            offered: usize = 0, // drafts the last verify took (held())
++            copy: [choice.max_drafts]u32 = undefined, // the round's lookup proposal, scored against the kept tokens
++            copy_n: usize = 0,
++            order: usize = 0, // its match order
++            shadow: [choice.max_drafts]u32 = undefined, // a lost proposal, scored on the tokens that land after it
++            shadow_n: usize = 0,
++            shadow_hits: usize = 0,
++            shadow_order: usize = 0,
++            suffix: suffix.Index = .{}, // the context's n-grams, which lookup copies after
++            prompt_end: usize = 0, // the prompt's tokens (its absorbed rows)
++            pending: u32 = 0, // the token after the head's pending row
++            rows: usize = 0, // the last verify's kept rows, waiting for the hold that takes them into the head
++            follow: [16]u32 = undefined, // each kept row's next token
++            started: f64 = 0, // the last hold's time (s), which a round's wall ms runs from (0: that hold was shared)
++            counts: [4]u32 = @splat(0), // rounds each source drafted (none, mtp, dflash, lookup)
++            untapped: bool = false, // this round's forward taps none: DFlash2 takes none of its rows
++            cold: bool = false, // DFlash2's context missed rows: it restarts once taps resume
++            /// The landed tokens against the lost proposal, which is scored once they leave it or it runs out.
++            fn score(l: *Lane, landed: []const u32) void {
++                for (landed) |t| {
++                    if (l.shadow[l.shadow_hits] != t) break;
++                    l.shadow_hits += 1;
++                    if (l.shadow_hits == l.shadow_n) break;
++                } else return; // all matched, more to come
++                l.st.observeCopy(l.shadow_order, l.shadow_n, l.shadow_hits);
++                l.shadow_n = 0;
++            }
++        };
++        a: std.mem.Allocator,
++        adapter: *A,
++        dflash: dr.Drafter,
++        costs: choice.Costs,
++        clock: choice.Measured = .{}, // every stream's lone rounds
++        pool: choice.Pool = .{}, // ended streams' acceptance, which seeds new ones
++        mtp_depth: usize,
++        lanes: std.AutoHashMapUnmanaged(*L.Stream, Lane) = .empty,
++
++        pub fn drafter(x: *Self) dr.Drafter {
++            return .{ .kind = "auto (MTP, DFlash2, prompt lookup)", .ptr = x, .vtable = &.{ .taps = taps, .facts = facts, .open = open, .absorb = absorb, .hold = hold, .held = held, .release = release, .chances = chances } };
++        }
++        pub fn deinit(x: *Self) void {
++            var it = x.lanes.valueIterator();
++            while (it.next()) |l| l.suffix.deinit(x.a);
++            x.lanes.deinit(x.a);
++        }
++        fn self(p: *anyopaque) *Self {
++            return @ptrCast(@alignCast(p));
++        }
++        fn taps(p: *anyopaque) []const u32 {
++            return self(p).dflash.taps();
++        }
++        fn facts(p: *anyopaque) dr.Facts {
++            const x = self(p);
++            const d = x.dflash.facts();
++            // the chosen source's chances price the verify rows; a hold always offers the deepest chain
++            return .{ .depth = @max(7, @as(u32, @intCast(x.mtp_depth))), .step_ms = 0, .batched = true, .draft_kv = d.draft_kv, .stream_bytes = d.stream_bytes, .chances = true, .slack = 15, .plain_guard = false };
++        }
++        fn open(p: *anyopaque, s: *L.Stream) !void {
++            const x = self(p);
++            try x.dflash.open(s);
++            errdefer x.dflash.release(s);
++            try x.lanes.put(x.a, s, .{ .st = choice.Stream.seeded(&x.pool) });
++        }
++        fn release(p: *anyopaque, s: *L.Stream) void {
++            const x = self(p);
++            x.dflash.release(s);
++            var l = (x.lanes.fetchRemove(s) orelse return).value;
++            l.suffix.deinit(x.a);
++            x.pool.add(&l.st, 32);
++            const n = l.counts;
++            const r = l.st.rates;
++            const cp = l.st.copies;
++            std.log.info("qwen4 auto: rounds plain {d} mtp {d} dflash2 {d} lookup {d}; mtp {d:.2} {d:.2} {d:.2}, dflash2 {d:.2} {d:.2} {d:.2}, copies {d:.2}/{d:.2} {d:.2}/{d:.2} {d:.2}/{d:.2}", .{ n[0], n[1], n[2], n[3], r[0].p[0], r[0].p[1], r[0].p[2], r[1].p[0], r[1].p[1], r[1].p[2], cp[0].p[0], cp[0].p[1], cp[1].p[0], cp[1].p[1], cp[2].p[0], cp[2].p[1] });
++        }
++        fn slotOf(x: *Self, s: *L.Stream) !*A.Engine.Slot {
++            return (try x.adapter.find(s)).slot orelse error.Qwen4ForeignStream;
++        }
++        /// Kept rows: DFlash2's ring takes them all; the head takes them at the next hold (an MTP chain's first step).
++        fn absorb(p: *anyopaque, items: []const dr.Absorb) !void {
++            const x = self(p);
++            var tapped: [128]dr.Absorb = undefined;
++            var nt: usize = 0;
++            for (items) |item| {
++                const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
++                if (l.untapped) continue;
++                if (nt == tapped.len) return error.BadDraftStreams;
++                tapped[nt] = item;
++                nt += 1;
++            }
++            if (nt > 0) try x.dflash.absorb(tapped[0..nt]);
++            for (items) |item| {
++                const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
++                if (item.prompt) {
++                    l.prompt_end = @max(l.prompt_end, item.start + item.features.rows);
++                    // the prompt's chunks went into the head behind their forwards; its last row waits for this token
++                    if (item.follow.len > 0) l.pending = item.follow[item.follow.len - 1];
++                    continue;
++                }
++                const kept = item.features.rows;
++                if (kept == 0 or item.follow.len != kept) return error.BadQwen4Features;
++                l.st.observe(l.source, l.offered, kept - 1);
++                if (l.shadow_n > 0) l.score(item.follow);
++                l.source = .none;
++                l.offered = 0;
++                // rows no hold took are gone (this window overwrote them): the head drafts on from the rows it has
++                if (l.rows > 0) (try x.slotOf(item.stream)).head.?.has_pending = false;
++                l.rows = kept;
++                @memcpy(l.follow[0..kept], item.follow);
++            }
++        }
++        /// The waiting rows go into the head: with the MTP chain's first step, or on their own with the last parked.
++        fn feed(x: *Self, l: *Lane, slot: *A.Engine.Slot, pending: u32, mtp_out: ?[]u32) !void {
++            const e = x.adapter.e;
++            const head = &slot.head.?;
++            const fresh = l.rows;
++            l.rows = 0;
++            var tokens: [17]u32 = undefined;
++            var n: usize = 0;
++            if (head.has_pending) {
++                tokens[0] = l.pending;
++                n = 1;
++            }
++            @memcpy(tokens[n..][0..fresh], l.follow[0..fresh]);
++            n += fresh;
++            if (mtp_out) |out| {
++                try serve.step(e, x.adapter.draftDrawer(), slot, fresh, tokens[0..n], out);
++            } else if (fresh > 0) {
++                if (n > 1) try serve.step(e, x.adapter.draftDrawer(), slot, fresh - 1, tokens[0 .. n - 1], &.{});
++                try serve.park(e, slot, fresh - 1);
++            }
++            if (head.has_pending) l.pending = pending;
++        }
++        fn hold(p: *anyopaque, items: []const dr.Hold) !void {
++            const x = self(p);
++            var batch: [16]dr.Hold = undefined;
++            var with: [16]*Lane = undefined;
++            var nb: usize = 0;
++            for (items) |item| {
++                const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
++                const depth = @min(item.depth, choice.max_drafts);
++                if (depth == 0 or item.lanes != null) return error.BadDraftPosition;
++                const slot = try x.slotOf(item.stream);
++                const head = &slot.head.?;
++                const now = serve.seconds();
++                const alone = items.len == 1;
++                if (alone and l.started > 0) x.clock.observe(x.costs, l.source_was, l.k, (now - l.started) * 1000);
++                l.started = if (alone) now else 0;
++                l.st.alone = alone;
++                l.copy_n = try x.lookupOf(l, item, depth);
++                const offer: choice.Offer = .{ .mtp = if (head.has_pending or l.rows > 0) @min(depth, x.mtp_depth) else 0, .dflash = if (l.cold or l.untapped) 0 else @min(depth, 7), .lookup = l.copy_n, .order = l.order };
++                var costs = x.costs;
++                costs.measured = &x.clock;
++                const c = l.st.choose(costs, offer);
++                l.source = c.source;
++                l.source_was = c.source;
++                l.k = c.k;
++                l.counts[@backingInt(c.source)] += 1;
++                if (c.source != .lookup and l.copy_n > 0 and l.shadow_n == 0) {
++                    @memcpy(l.shadow[0..l.copy_n], l.copy[0..l.copy_n]);
++                    l.shadow_n = l.copy_n;
++                    l.shadow_hits = 0;
++                    l.shadow_order = l.order;
++                }
++                @memset(l.held[0..depth], item.pending);
++                l.count = depth;
++                try x.feed(l, slot, item.pending, if (c.source == .mtp) l.held[0..c.k] else null);
++                try x.tapFor(l, item.stream, slot);
++                switch (c.source) {
++                    .none, .mtp => {},
++                    .lookup => @memcpy(l.held[0..c.k], l.copy[0..c.k]),
++                    .dflash => {
++                        var b = item;
++                        b.depth = @intCast(c.k);
++                        batch[nb] = b;
++                        with[nb] = l;
++                        nb += 1;
++                    },
++                }
++            }
++            if (nb == 0) return;
++            try x.dflash.hold(batch[0..nb]);
++            var streams: [16]*L.Stream = undefined;
++            var outs: [16][]u32 = undefined;
++            for (batch[0..nb], with[0..nb], 0..) |b, l, i| {
++                streams[i] = b.stream;
++                outs[i] = l.held[0..b.depth];
++            }
++            try x.dflash.held(streams[0..nb], outs[0..nb]);
++        }
++        /// This round's forward taps rows only when DFlash2 may draft soon; its context restarts when taps resume.
++        fn tapFor(x: *Self, l: *Lane, s: *L.Stream, slot: *A.Engine.Slot) !void {
++            const want = l.st.wants(.dflash, tap_lead);
++            if (want and l.cold) {
++                x.dflash.release(s);
++                try x.dflash.open(s);
++                l.cold = false;
++            }
++            if (!want) l.cold = true;
++            l.untapped = !want;
++            slot.taps_off = !want;
++        }
++        /// Rounds of taps DFlash2's restarted context gets before a probe drafts from it.
++        const tap_lead = 8;
++        /// The copy after the stream's context's last n-gram (the context ends with its pending token).
++        fn lookupOf(x: *Self, l: *Lane, item: dr.Hold, depth: usize) !usize {
++            const ctx = item.tokens;
++            if (ctx.len == 0 or ctx[ctx.len - 1] != item.pending) return 0;
++            try l.suffix.update(x.a, ctx, l.prompt_end);
++            const c = l.suffix.propose(ctx, depth, &l.copy);
++            l.order = c.order;
++            return c.len;
++        }
++        fn held(p: *anyopaque, streams: []const *L.Stream, out: []const []u32) !void {
++            const x = self(p);
++            if (streams.len != out.len) return error.BadDraftStreams;
++            for (streams, out) |s, ids| {
++                const l = x.lanes.getPtr(s) orelse return error.DraftStreamUnknown;
++                if (ids.len > l.count) return error.ShortDraftChain;
++                @memcpy(ids, l.held[0..ids.len]);
++                l.offered = @min(ids.len, l.k);
++            }
++        }
++        fn chances(p: *anyopaque, s: *L.Stream, out: []f64) !bool {
++            const l = self(p).lanes.getPtr(s) orelse return error.DraftStreamUnknown;
++            l.st.chances(l.source, l.k, out);
++            return true;
++        }
++    };
++}
+diff --git a/zig/src/families/qwen4/config.zig b/zig/src/families/qwen4/config.zig
+index 43d7a78d8..6d0400508 100644
+--- a/zig/src/families/qwen4/config.zig
++++ b/zig/src/families/qwen4/config.zig
+@@ -60,6 +60,8 @@ pub const Config = struct {
+     vision: bool = false,
+     /// MTP draft layers the checkpoint carries (`mtp.*`); plain decoding leaves them unread.
+     mtp_layers: usize = 0,
++    /// Set before placement when MTP drafts: `mtp.*` is placed and layer `layers` is the head's.
++    mtp_active: bool = false,
+     eos: [16]u32 = @splat(0),
+     eos_count: usize = 0,
+     ple_eos: u32 = 0,
+diff --git a/zig/src/families/qwen4/device_weights.zig b/zig/src/families/qwen4/device_weights.zig
+index 8e9338892..1fe6fe0f7 100644
+--- a/zig/src/families/qwen4/device_weights.zig
++++ b/zig/src/families/qwen4/device_weights.zig
+@@ -10,7 +10,7 @@ const exl3 = @import("exl3_stored.zig");
+ const placed_exl3 = @import("exl3_placed.zig");
+ 
+ pub fn centeredNorm(name: []const u8) bool {
+-    for ([_][]const u8{ ".hc_norm.weight", ".q_norm.weight", ".k_norm.weight", ".q_layernorm.weight", ".k_layernorm.weight", ".norm_key.weight", ".norm_query.weight", ".norm_conv.weight" }) |tail|
++    for ([_][]const u8{ ".hc_norm.weight", ".q_norm.weight", ".k_norm.weight", ".q_layernorm.weight", ".k_layernorm.weight", ".norm_key.weight", ".norm_query.weight", ".norm_conv.weight", ".pre_fc_norm_embedding.weight", ".pre_fc_norm_hidden.weight" }) |tail|
+         if (std.mem.endsWith(u8, name, tail)) return true;
+     return false;
+ }
+diff --git a/zig/src/families/qwen4/draft_head.zig b/zig/src/families/qwen4/draft_head.zig
+new file mode 100644
+index 000000000..8efcfd893
+--- /dev/null
++++ b/zig/src/families/qwen4/draft_head.zig
+@@ -0,0 +1,48 @@
++//! The MTP draft LM head (FR-Spec): the output head's first `rows` tokens, sliced whole-tile from its EXL3 trellis.
++const std = @import("std");
++
++/// Tokens the draft head scores (low ids are a byte-level BPE vocabulary's frequent ones).
++pub const rows = 65536;
++
++/// The prefix head, or null when the head is not an EXL3 trellis wide enough to cut; frees nothing it borrows.
++pub fn make(b: anytype, head: anytype) !?@TypeOf(head) {
++    const t = head.exl3 orelse return null;
++    const n: usize = @intCast(head.params.n);
++    const k: usize = @intCast(head.params.k);
++    if (n <= rows or k % 16 != 0) return null;
++    const tile = @as(usize, t.halves) * 16; // a 16 x 16 tile's bytes: 256 weights at halves / 2 bits each
++    const trellis = try b.allocate(k / 16 * rows / 16 * tile);
++    errdefer b.release(trellis);
++    const svh = try b.allocate(rows * 2);
++    errdefer b.release(svh);
++    for (0..k / 16) |kt| try b.copy(trellis, kt * rows / 16 * tile, t.trellis, kt * n / 16 * tile, rows / 16 * tile);
++    try b.copy(svh, 0, t.svh, 0, rows * 2);
++    try b.drain();
++    var out = head;
++    out.params.n = rows;
++    out.weight = trellis;
++    out.exl3 = .{ .trellis = trellis, .suh = t.suh, .svh = svh, .halves = t.halves };
++    return out;
++}
++
++/// The embedding rows of the draft head's tokens on the device (bf16), so a chain's drafts embed without the host.
++pub fn embeddings(a: std.mem.Allocator, b: anytype, weights: anytype, name: []const u8, hidden: usize) !@TypeOf(b.*).Buffer {
++    const out = try b.allocate(rows * hidden * 2);
++    errdefer b.release(out);
++    const chunk = 1024;
++    const stage = try a.alloc(u16, chunk * hidden);
++    defer a.free(stage);
++    var problem: @import("config.zig").Problem = .{};
++    var first: usize = 0;
++    while (first < rows) : (first += chunk) {
++        for (0..chunk) |i| try weights.lookup(name, first + i, stage[i * hidden ..][0..hidden], &problem);
++        try b.write(out, first * hidden * 2, std.mem.sliceAsBytes(stage));
++    }
++    return out;
++}
++
++pub fn release(b: anytype, m: anytype) void {
++    const t = m.exl3.?;
++    b.release(t.trellis);
++    b.release(t.svh);
++}
+diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
+index a15d14745..0ad58893e 100644
+--- a/zig/src/families/qwen4/engine.zig
++++ b/zig/src/families/qwen4/engine.zig
+@@ -10,13 +10,15 @@ pub fn Engine(comptime G: type) type {
+     const Scratch = @import("arena.zig").Arena(B);
+     const State = @import("state.zig").State(B);
+     const Batch = @import("batch_state.zig").Batch(State);
++    const heads = @hasDecl(G, "mtpRms"); // the backend runs the MTP head's own kernels
+     return struct {
+         const Self = @This();
+         pub const Storage = B;
+         pub const Gpu = G;
+         pub const Segment = Batch.Segment;
+         pub const Tensor = Scratch.Tensor;
+-        pub const Slot = struct { state: State, last: B.Buffer, leased: bool = false, has_logits: bool = false };
++        pub const Head = @import("mtp.zig").Head(B);
++        pub const Slot = struct { state: State, last: B.Buffer, head: ?Head = null, leased: bool = false, has_logits: bool = false, taps_off: bool = false };
+         const Stage = enum { empty, text, config, reader, weights, model, gpu, scratch, slots };
+         a: std.mem.Allocator,
+         backend: *B,
+@@ -54,6 +56,7 @@ pub fn Engine(comptime G: type) type {
+                 if (!std.mem.eql(u8, &expected, &actual)) return p.reject("config.json changed during admission");
+             }
+             e.c = try cfg.parse(a, e.config_text, p);
++            e.c.mtp_active = o.mtp and e.c.mtp_layers > 0;
+             e.stage = .config;
+             _ = try admission.check(&e.c, G.kind, p);
+             e.reader = try @import("reader.zig").Reader.open(a, io, dir, &e.c, p);
+@@ -64,6 +67,10 @@ pub fn Engine(comptime G: type) type {
+             e.stage = .weights;
+             e.model = try Model.init(a, &e.weights, p);
+             e.stage = .model;
++            if (heads) if (e.model.mtp) |*m| {
++                m.draft_head = try @import("draft_head.zig").make(b, e.model.head);
++                if (m.draft_head != null and @hasDecl(G, "mtpGather")) m.draft_embed = try @import("draft_head.zig").embeddings(a, b, &e.weights, e.model.embedding, e.c.hidden);
++            };
+             if (G.kind == .cuda) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
+             if (G.kind != .cuda and e.c.quant.mode == .exl3) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
+             e.gpu = try loader.load(a, b, &e.c, p);
+@@ -81,6 +88,11 @@ pub fn Engine(comptime G: type) type {
+                     return err;
+                 };
+                 slot.* = .{ .state = state, .last = last };
++                if (heads and e.model.mtp != null) slot.head = Head.open(b, &e.c, o.capacity) catch |err| {
++                    b.release(last);
++                    state.deinitDrained();
++                    return err;
++                };
+                 e.created += 1;
+             }
+             return e;
+@@ -93,6 +105,7 @@ pub fn Engine(comptime G: type) type {
+             if (e.taps.active()) e.taps.deinit(e.a, e.backend);
+             if (e.stage == .slots) {
+                 for (e.slots[0..e.created]) |*slot| {
++                    if (slot.head) |*head| head.deinitDrained();
+                     e.backend.release(slot.last);
+                     slot.state.deinitDrained();
+                 }
+@@ -100,7 +113,11 @@ pub fn Engine(comptime G: type) type {
+             }
+             if (e.atLeast(.scratch)) e.backend.release(e.scratch.buffer);
+             if (e.atLeast(.gpu)) e.gpu.deinitDrained();
+-            if (e.atLeast(.model)) e.model.deinit();
++            if (e.atLeast(.model)) {
++                if (heads) if (e.model.mtp) |m| if (m.draft_head) |d| @import("draft_head.zig").release(e.backend, d);
++                if (heads) if (e.model.mtp) |m| if (m.draft_embed) |t| e.backend.release(t);
++                e.model.deinit();
++            }
+             if (e.atLeast(.weights)) e.weights.deinitDrained();
+             if (e.atLeast(.reader)) e.reader.close();
+             if (e.atLeast(.config)) e.c.deinit();
+@@ -126,6 +143,8 @@ pub fn Engine(comptime G: type) type {
+             for (e.slots) |*slot| if (!slot.leased) {
+                 slot.leased = true;
+                 slot.has_logits = false;
++                slot.taps_off = false;
++                if (slot.head) |*head| head.reset();
+                 slot.state.reset() catch |err| {
+                     e.fail();
+                     return err;
+@@ -137,7 +156,7 @@ pub fn Engine(comptime G: type) type {
+         pub const slotOf = own;
+         /// Each later forward writes, per layer L here, layer L+1's attention mix of its rows into the slot's tap rows.
+         pub fn prepareTaps(e: *Self, ids: []const u32) !void {
+-            try e.taps.prepare(e.a, e.backend, ids, e.c.layers, e.c.hidden, e.slots.len);
++            try e.taps.prepare(e.a, e.backend, ids, e.c.layers, e.c.hidden, e.slots.len, e.plan.rows);
+         }
+         pub fn slotIndex(e: *const Self, slot: *const Slot) usize {
+             return (@intFromPtr(slot) - @intFromPtr(e.slots.ptr)) / @sizeOf(Slot);
+@@ -183,7 +202,13 @@ pub fn Engine(comptime G: type) type {
+             off = 0;
+             for (items, 0..) |item, i| {
+                 if (item.images) |rows| try @import("image_rows.zig").splices(&splices, e.a, rows.*, item.state.pos, item.tokens.len, off, e.c.hidden);
+-                if (e.taps.active()) taps[i] = try e.taps.dest(e.slotIndex(try e.own(item.state)), off, item.tokens.len, item.state.pos);
++                if (e.taps.active()) {
++                    const slot = try e.own(item.state);
++                    const at = e.slotIndex(slot);
++                    // a slot whose drafter takes no rows this round taps none (its held rows are forgotten)
++                    taps[i] = if (slot.taps_off) .{ .row = off, .n = 0, .buffer = e.taps.buffers[at] } else try e.taps.dest(at, off, item.tokens.len, item.state.pos);
++                    if (slot.taps_off) e.taps.forget(at);
++                }
+                 off += item.tokens.len;
+             }
+             // A prompt chunk reads out only each segment's last row, unless a logit dump wants them all.
+@@ -205,8 +230,18 @@ pub fn Engine(comptime G: type) type {
+                 try e.backend.copy(slot.last, 0, logits.buffer, logits.offset + row * e.plan.last_logits, e.plan.last_logits);
+             }
+             try after.encode(&e.gpu, logits, items);
++            const After = @TypeOf(after);
++            const served = heads and e.model.mtp != null and After != NoDraw and @import("mtp.zig").probePath() == null;
++            if (comptime heads) if (served and !@hasDecl(After, "prompt")) try @import("mtp_serve.zig").afterForward(e, &ops, items, false);
+             try e.gpu.submit();
+             if (@import("logit_dump.zig").enabled()) |path| try @import("logit_dump.zig").write(path, e.backend, logits);
++            // a prompt chunk's head pass reuses the logits' scratch, so it follows them in its own command buffer
++            if (comptime heads) if (served and @hasDecl(After, "prompt")) {
++                try e.gpu.begin();
++                try @import("mtp_serve.zig").afterForward(e, &ops, items, true);
++                try e.gpu.submit();
++            };
++            if (comptime heads) if (e.model.mtp != null) if (@import("mtp.zig").probePath()) |path| try @import("mtp_probe.zig").probe(e, &ops, items, logits, path);
+             for (items) |item| (try e.own(item.state)).has_logits = true;
+         }
+         pub fn keep(e: *Self, slot: *Slot, count: usize) !void {
+@@ -230,9 +265,11 @@ pub fn Engine(comptime G: type) type {
+         pub const NoDraw = struct {
+             pub fn encode(_: @This(), _: *G, _: Tensor, _: []const Segment) !void {}
+         };
+-        /// NoDraw for a prompt chunk: only each segment's last row reaches the readout and head.
++        /// NoDraw for a prompt chunk: only each segment's last row reaches the readout, and a loaded MTP head takes its rows behind the forward.
+         pub const LastRows = struct {
++            pub const prompt = true;
+             pub fn encode(_: @This(), _: *G, _: Tensor, _: []const Segment) !void {}
+         };
++        pub const PromptDraw = LastRows;
+     };
+ }
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index 5be42fc2b..51a446778 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -70,7 +70,7 @@ pub fn Ops(comptime G: type) type {
+         }
+         fn hc(o: *Self, layer: usize, b: graph.Boundary) Model.Hc {
+             return switch (b) {
+-                .readout => o.model.readout,
++                .readout => if (layer == o.model.c.layers) o.model.mtp.?.readout else o.model.readout,
+                 .attention => o.model.layers[layer].attention,
+                 .mlp => o.model.layers[layer].mlp,
+             };
+@@ -130,7 +130,7 @@ pub fn Ops(comptime G: type) type {
+                 if (o.tap_layers.len > 0) return error.Qwen4TapsUnsupported;
+                 return;
+             }
+-            for (o.tap_layers, 0..) |l, col| if (l == id) for (o.taps) |d| {
++            for (o.tap_layers, 0..) |l, col| if (l == id) for (o.taps) |d| if (d.n > 0) {
+                 try o.gpu.tapMix(mixed, d.row, d.n, o.model.c.hidden, d.buffer, col * o.model.c.hidden, o.tap_width);
+             };
+         }
+@@ -363,6 +363,11 @@ pub fn Ops(comptime G: type) type {
+             try o.note(null, "", "head", y);
+             return y;
+         }
++        /// The MTP draft head's logits (fp32): `m` scores a prefix of the vocabulary.
++        pub fn draftHead(o: *Self, m: Model.Matrix, x: Tensor) !Tensor {
++            if (!o.units()) return error.Qwen4UnitsBackend;
++            return o.packUnits(x, &.{m}, &.{}, .f32);
++        }
+         /// The router's picks a row (its top k, then the shared expert), each slot through its expert, slots combined.
+         pub fn routed(o: *Self, layer: usize, x: Tensor) !Tensor {
+             return o.routedOn(layer, x, null);
+diff --git a/zig/src/families/qwen4/lane_snapshots_test.zig b/zig/src/families/qwen4/lane_snapshots_test.zig
+index 34a174bf2..fa9094839 100644
+--- a/zig/src/families/qwen4/lane_snapshots_test.zig
++++ b/zig/src/families/qwen4/lane_snapshots_test.zig
+@@ -75,11 +75,20 @@ test "Qwen4 native serve admission: unsupported switches name their refusal befo
+             v.lanes = 0;
+             break :blk v;
+         } },
+-        .{ .field = "--mtp", .value = blk: {
++        .{ .field = "--mtp-drafts", .value = blk: {
+             var v = base;
+-            v.mtp_drafts = 4;
++            v.mtp_drafts = 16;
++            break :blk v;
++        } },
++        .{ .field = "--mtp-confidence", .value = blk: {
++            var v = base;
++            v.mtp_confidence = 1.5;
+             break :blk v;
+         } },
+     };
+     for (cases) |item| try t.expect(std.mem.indexOf(u8, native.refusal(item.value, true).?, item.field) != null);
++    var head = base;
++    head.mtp_drafts = 4;
++    try t.expect(native.refusal(head, true) == null);
++    try t.expect(std.mem.indexOf(u8, native.refusal(head, false).?, "Metal only") != null);
+ }
+diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
+index 6c9f4872d..e7cba7d79 100644
+--- a/zig/src/families/qwen4/lanes_adapter.zig
++++ b/zig/src/families/qwen4/lanes_adapter.zig
+@@ -16,12 +16,14 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+     const taps = @hasDecl(E.Gpu, "tapMix");
+     return struct {
+         const Self = @This();
++        pub const Engine = E;
+         pub const Stream = L.Stream;
+         pub const Snap = @import("snapshot.zig").Snapshot(B);
+-        pub const Lane = struct { stream: ?*L.Stream = null, slot: ?*E.Slot = null, filled: usize = 0, handle: u64 = 0, value: ?u32 = null, images: ?image_rows.Rows = null };
++        pub const Lane = struct { stream: ?*L.Stream = null, slot: ?*E.Slot = null, filled: usize = 0, handle: u64 = 0, value: ?u32 = null, images: ?image_rows.Rows = null, held: [16]u32 = undefined, held_n: u32 = 0 };
+         a: std.mem.Allocator,
+         e: *E,
+         d: *D,
++        dd: ?*D = null, // the MTP draft head's argmax over its vocabulary prefix (draft_head.zig), when it has one
+         lanes: []Lane,
+         next_handle: u64 = 1,
+         key: [32]u8,
+@@ -36,6 +38,9 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+             h.update(e.config_text);
+             return .{ .a = a, .e = e, .d = d, .lanes = lanes, .key = h.finalResult() };
+         }
++        pub fn draftDrawer(l: *Self) *D {
++            return l.dd orelse l.d;
++        }
+         pub fn deinitDrained(l: *Self) void {
+             l.pens.deinit(l.a);
+             l.a.free(l.lanes);
+@@ -45,7 +50,7 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+             return .{ .exact_width = @intCast(l.e.o.window), .hidden_rows = true, .batch_rows = @intCast(l.e.plan.verify), .max_streams = @intCast(l.lanes.len), .streams_exact = true, .copy_drafts = true };
+         }
+         pub fn backend(l: *Self) be.Backend {
+-            return .{ .ptr = l, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true, .prepare_features = if (taps) prepareFeatures else null, .features = if (taps) features else null, .prefill_features = if (taps) prefillFeatures else null }, .penalties = penalizes };
++            return .{ .ptr = l, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = held, .release = release, .reports_fill = true, .prepare_features = if (taps) prepareFeatures else null, .features = if (taps) features else null, .prefill_features = if (taps) prefillFeatures else null }, .penalties = penalizes };
+         }
+         fn self(p: *anyopaque) *Self {
+             return @ptrCast(@alignCast(p));
+@@ -273,8 +278,8 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+                 if (n > state.layout.capacity - state.pos) return error.Qwen4StateCapacity;
+                 if (w.pending >= l.e.c.vocab) return error.TokenOutOfRange;
+                 for (w.tokens) |token| if (token >= l.e.c.vocab) return error.TokenOutOfRange;
+-                if (w.held != 0 or w.early) return error.Qwen4NoDraftHead;
+-                if (n > l.e.o.window or n > tokens.len - count or w.positions.len != n or result.sampled.len != n or result.drafts.len != w.tokens.len or result.rows.len != 0) return error.Qwen4VerifyShape;
++                if (w.early or w.held > lane.held_n or (w.held != 0 and w.tokens.len != 0)) return error.Qwen4NoDraftHead;
++                if (n > l.e.o.window or n > tokens.len - count or w.positions.len != n or result.sampled.len != n or result.drafts.len != n - 1 or result.rows.len != 0) return error.Qwen4VerifyShape;
+                 if (w.parents) |parents| {
+                     if (parents.len != n) return error.Qwen4VerifyShape;
+                     for (parents, 0..) |parent, r| if (parent != @as(i32, @intCast(r)) - 1) return error.Qwen4TreeUnsupported;
+@@ -282,20 +287,22 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+                 for (w.positions, 0..) |pos, r| if (pos != lane.slot.?.state.pos + r + 1) return error.Qwen4DrawPosition;
+                 try @import("draw_inputs.zig").check(l.e.c.vocab, w.positions, w.stream.sampling, w.masks);
+                 tokens[count] = w.pending;
+-                @memcpy(tokens[count + 1 ..][0..w.tokens.len], w.tokens);
++                @memcpy(tokens[count + 1 ..][0..w.held], lane.held[0..w.held]);
++                @memcpy(tokens[count + 1 + w.held ..][0..w.tokens.len], w.tokens);
+                 segments[i] = .{ .state = &lane.slot.?.state, .tokens = tokens[count..][0..n] };
+                 count += n;
+             }
+             const Draw = struct {
+                 l: *Self,
+                 windows: []const be.Window,
++                tokens: []const u32, // each window's pending row then its drafts, back to back
+                 pub fn encode(c: @This(), _: *E.Gpu, x: E.Tensor, _: []const E.Segment) !void {
+                     var off: usize = 0;
+                     for (c.windows) |w| {
+                         const rows = try x.subRows(off, w.rows());
+                         if (comptime penalizes) if (w.stream.penalties.active()) {
+                             c.l.pens.clear();
+-                            try c.l.pens.stageWindow(c.l.a, w, w.tokens, 0); // the window's drafts follow its pending row
++                            try c.l.pens.stageWindow(c.l.a, w, c.tokens[off + 1 ..][0 .. w.rows() - 1], 0); // the window's drafts follow its pending row
+                             try c.l.d.penalize(rows, &c.l.pens);
+                         };
+                         try c.l.d.draw(rows, off * 4, w.positions, w.stream.sampling, w.masks);
+@@ -306,7 +313,7 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+             // A lone fully accepted window needs no keep callback; settle it before reusing its saved row frames.
+             for (segments[0..windows.len]) |seg| if (seg.state.phase == .verified) try l.e.keep((try l.e.slotOf(seg.state)), seg.state.rows);
+             var problem: cfg.Problem = .{};
+-            try l.e.forward(segments[0..windows.len], Draw{ .l = l, .windows = windows }, &problem);
++            try l.e.forward(segments[0..windows.len], Draw{ .l = l, .windows = windows, .tokens = tokens[0..count] }, &problem);
+             var sampled: [128]u32 = undefined;
+             l.d.read(0, sampled[0..count]) catch |err| {
+                 l.e.fail();
+@@ -315,7 +322,7 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+             var off: usize = 0;
+             for (windows, out) |w, result| {
+                 @memcpy(result.sampled, sampled[off..][0..w.rows()]);
+-                @memcpy(result.drafts, w.tokens);
++                @memcpy(result.drafts, tokens[off + 1 ..][0 .. w.rows() - 1]);
+                 off += w.rows();
+             }
+         }
+@@ -329,8 +336,33 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+             }
+             for (windows, paths) |w, path| try l.e.keep((try l.find(w.stream)).slot.?, path.len);
+         }
+-        fn draft(_: *anyopaque, requests: []const be.DraftRequest) !void {
+-            for (requests) |r| if (r.depth != 0 or r.lanes != null or r.early) return error.Qwen4NoDraftHead;
++        /// The MTP head absorbs each stream's kept rows and holds its drafts; without a head a request may not draft.
++        fn draft(p: *anyopaque, requests: []const be.DraftRequest) !void {
++            const l = self(p);
++            for (requests) |r| if (r.lanes != null or r.early or r.depth > 15 or (r.depth != 0 and l.e.model.mtp == null)) return error.Qwen4NoDraftHead;
++            if (comptime !@hasDecl(E.Gpu, "mtpRms")) return;
++            if (l.e.model.mtp == null) return;
++            for (requests) |r| {
++                const lane = try l.find(r.stream);
++                var one: [1]u32 = undefined;
++                const follow = if (r.first) |f| blk: {
++                    one[0] = switch (f) {
++                        .value => |v| v,
++                        .handle => |h| try read(p, h),
++                    };
++                    break :blk one[0..];
++                } else r.follow;
++                lane.held_n = 0;
++                const slot = lane.slot.?;
++                if (r.rows != null) slot.head.?.has_pending = false; // a window's kept rows follow the head's own
++                try @import("mtp_serve.zig").step(l.e, l.draftDrawer(), slot, if (r.rows != null) follow.len else 0, follow, lane.held[0..r.depth]);
++                lane.held_n = r.depth;
++            }
++        }
++        fn held(p: *anyopaque, s: *L.Stream, out: []u32) !void {
++            const lane = try self(p).find(s);
++            if (out.len > lane.held_n) return error.Qwen4NoDraftHead;
++            @memcpy(out, lane.held[0..out.len]);
+         }
+         fn prepareFeatures(p: *anyopaque, ids: []const u32) !void {
+             try self(p).e.prepareTaps(ids);
+@@ -341,14 +373,17 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+             if (!std.mem.eql(u32, ids, l.e.taps.layers)) return error.Qwen4TapLayer;
+             const slot = (try l.find(s)).slot orelse return error.Qwen4ForeignStream;
+             const i = l.e.slotIndex(slot);
++            // an untapped forward's rows: their shape only (the drafter that turned them off takes none of them)
++            if (slot.taps_off and count <= l.e.taps.rows) return .{ .buffer = @intFromPtr(hostOf(l.e.taps.buffers[i])), .offset = 0, .rows = count, .row_bytes = @intCast(l.e.taps.rowBytes()), .space = .host, .dtype = .bf16 };
+             const at = try l.e.taps.span(i, start, count);
+             l.e.backend.drain() catch |err| {
+                 l.e.fail();
+                 return err;
+             };
+-            const buffer = l.e.taps.buffers[i];
+-            const host = if (comptime @typeInfo(B.Buffer) == .pointer) buffer.ptr else buffer.contents(); // a host fake's slice
+-            return .{ .buffer = @intFromPtr(host), .offset = at, .rows = count, .row_bytes = @intCast(l.e.taps.rowBytes()), .space = .host, .dtype = .bf16 };
++            return .{ .buffer = @intFromPtr(hostOf(l.e.taps.buffers[i])), .offset = at, .rows = count, .row_bytes = @intCast(l.e.taps.rowBytes()), .space = .host, .dtype = .bf16 };
++        }
++        fn hostOf(buffer: B.Buffer) [*]u8 {
++            return if (comptime @typeInfo(B.Buffer) == .pointer) buffer.ptr else buffer.contents(); // a host fake's slice
+         }
+         fn release(p: *anyopaque, s: *L.Stream) void {
+             const l = self(p);
+diff --git a/zig/src/families/qwen4/lanes_taps_test.zig b/zig/src/families/qwen4/lanes_taps_test.zig
+index d4e53025a..551ec51ee 100644
+--- a/zig/src/families/qwen4/lanes_taps_test.zig
++++ b/zig/src/families/qwen4/lanes_taps_test.zig
+@@ -73,3 +73,34 @@ test "Qwen4 lanes: a streamed prompt pass hands each chunk's tap rows to the sin
+     try t.expectEqual(@as(u64, prompt.len), sink.next);
+     b.release(&s);
+ }
++
++test "Qwen4 lanes: taps hold the engine's widest forward, so a drafter's prompt chunks are plain serving's" {
++    var f = try fixture.Fixture.openWith(true);
++    defer f.close();
++    var d: fixture.D = .{};
++    var v = try A.init(a, f.e, &d);
++    defer v.deinitDrained();
++    const b = v.backend();
++    const ids = [_]u32{0};
++    try b.vtable.prepare_features.?(b.ptr, &ids);
++    try t.expectEqual(f.e.plan.rows, f.e.taps.rows);
++    const prompt = [_]u32{ 3, 5, 7, 11, 13, 17, 19, 23, 29 };
++    var s = try L.Stream.init(a, .{ .id = "wide", .prompt = &prompt, .max_new = 4 });
++    defer s.deinit(a);
++    const Sink = struct {
++        e: *E,
++        widths: [8]u32 = undefined,
++        n: usize = 0,
++        fn take(p: *anyopaque, _: *L.Stream, rows: L.backend.Features, start: u64) anyerror!void {
++            const k: *@This() = @ptrCast(@alignCast(p));
++            for (0..rows.rows) |r| try expectRow(k.e, rows, r, prompt[start + r]);
++            k.widths[k.n] = rows.rows;
++            k.n += 1;
++        }
++    };
++    var sink: Sink = .{ .e = f.e };
++    try b.vtable.prefill_features.?(b.ptr, &s, &ids, .{ .ptr = &sink, .take = Sink.take });
++    const p = f.e.plan.prefill; // the fixture's chunk (its window), as without a drafter
++    try t.expectEqualSlices(u32, &.{ @intCast(p), @intCast(p), @intCast(prompt.len - 2 * p) }, sink.widths[0..sink.n]);
++    b.release(&s);
++}
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index 05fc6c39b..79585e7f0 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -234,6 +234,20 @@ pub fn Gpu(comptime M: type) type {
+             try g.units.?.plain(try g.encoder(), w.weight, @intCast(w.params.n), @intCast(w.params.k), x, out, col);
+             try g.lap("units_f16", x.rows, @intCast(w.params.n), @intCast(w.params.k));
+         }
++        /// The MTP head's row norm and its embedding-plus-streams sum (tensor-unit sessions only).
++        pub fn mtpRms(g: *Self, w: Model.Norm, x: Tensor, y: Tensor) !void {
++            try g.units.?.rms(try g.encoder(), x, w.buffer, y, g.c.eps);
++            try g.lap("mtp_rms", x.rows, 0, 0);
++        }
++        pub fn mtpAdd(g: *Self, embedded: Tensor, hidden: Tensor, y: Tensor) !void {
++            try g.units.?.addStreams(try g.encoder(), embedded, hidden, y, g.c.streams);
++            try g.lap("mtp_add", embedded.rows, 0, 0);
++        }
++        /// A drawn draft's embedding row from the draft vocabulary's table, its id read on the device.
++        pub fn mtpGather(g: *Self, table: M.Buffer, table_rows: usize, ids: M.Buffer, ids_offset: usize, y: Tensor) !void {
++            try g.units.?.gather(try g.encoder(), table, table_rows, ids, ids_offset, y);
++            try g.lap("mtp_gather", y.rows, 0, 0);
++        }
+         pub const UnitsMoe = Units.Kernels(M).Moe;
+         pub const moe_units = Units.moe_units;
+         pub const UnitsView = Units.Kernels(M).T;
+diff --git a/zig/src/families/qwen4/metal_units.zig b/zig/src/families/qwen4/metal_units.zig
+index b8f915e48..23712cbf6 100644
+--- a/zig/src/families/qwen4/metal_units.zig
++++ b/zig/src/families/qwen4/metal_units.zig
+@@ -3,12 +3,14 @@ const std = @import("std");
+ const core = @import("core");
+ const proj = core.exl3_projection;
+ pub const source = @embedFile("../../../kernels/metal/core/exl3_projection.metal") ++ @embedFile("../../../kernels/metal/nax.h") ++
+-    @embedFile("../../../kernels/metal/qwen4/exl3_units.metal") ++ "\n" ++ @embedFile("../../../kernels/metal/qwen4/exl3_units_moe.metal");
++    @embedFile("../../../kernels/metal/qwen4/exl3_units.metal") ++ "\n" ++ @embedFile("../../../kernels/metal/qwen4/exl3_units_moe.metal") ++ "\n" ++
++    @embedFile("../../../kernels/metal/qwen4/mtp_head.metal");
+ 
+ pub const Args = extern struct { k: u32, mode: u32, rows: u32, blocks: u32, x_f32: u32, out_f32: u32, out_stride: u32, units: u32 };
+ pub const Job = extern struct { desc: u32, n: u32, x_row: u32, sums_off: u32, out_col: u32, pad: [3]u32 = @splat(0) };
+ pub const Unit = extern struct { desc: u32, count: u32, src_row: u32, x_row: u32, sums_off: u32, n: u32, out_col: u32, pad: u32 };
+ pub const VArgs = extern struct { k: u32, n: u32, rows: u32, x_f32: u32, out_f32: u32, out_stride: u32, out_col: u32, pad: u32 = 0 };
++pub const TArgs = extern struct { rows: u32, width: u32, x_f32: u32, y_f32: u32, streams: u32 = 1, pad: [3]u32 = @splat(0), eps: f32 = 0 };
+ pub const MArgs = extern struct { experts: u32, topk: u32, pairs: u32, e1: u32, inter: u32, hidden: u32, out_f32: u32, pad: u32 = 0 };
+ pub const WbArgs = extern struct { streams: u32, h_f32: u32 };
+ /// Rows a unit takes at most, and the matrices one dense launch fuses.
+@@ -22,7 +24,7 @@ pub const moe_units = 5;
+ pub fn Kernels(comptime M: type) type {
+     return struct {
+         const Self = @This();
+-        const names = [_][:0]const u8{ "q4u_rot_in", "q4u_rot_out", "q4u_mm1", "q4u_mm4", "q4u_mm8", "q4u_mm16", "q4u_f16mv", "q4m_select", "q4m_swiglu_rot", "q4m_combine", "q4u_mm1r", "q4m_group", "q4m_combine_wb" };
++        const names = [_][:0]const u8{ "q4u_rot_in", "q4u_rot_out", "q4u_mm1", "q4u_mm4", "q4u_mm8", "q4u_mm16", "q4u_f16mv", "q4m_select", "q4m_swiglu_rot", "q4m_combine", "q4u_mm1r", "q4m_group", "q4m_combine_wb", "q4t_rms", "q4t_add", "q4t_gather" };
+         a: std.mem.Allocator,
+         pipes: [names.len]M.Pipeline = undefined,
+         count: usize = 0,
+@@ -89,6 +91,7 @@ pub fn Kernels(comptime M: type) type {
+                 }
+             };
+             if (!try Collect.add(&singles, &shapes, k.a, model.head)) return false;
++            if (model.mtp) |m| if (m.draft_head) |d| if (!try Collect.add(&singles, &shapes, k.a, d)) return false;
+             for (model.layers) |layer| switch (layer.mixer) {
+                 .linear => |w| for ([_]@TypeOf(w.qkv){ w.qkv, w.z, w.out }) |m| if (!try Collect.add(&singles, &shapes, k.a, m)) return false,
+                 .indexed => |w| for ([_]@TypeOf(w.q){ w.q, w.k, w.v, w.index, w.out }) |m| if (!try Collect.add(&singles, &shapes, k.a, m)) return false,
+@@ -208,6 +211,42 @@ pub fn Kernels(comptime M: type) type {
+             e.barrier();
+         }
+ 
++        /// y = x normed over its rows by the prepared multiplier w (the MTP head's pre-fc norms).
++        pub fn rms(k: *Self, e: M.ComputeEncoder, x: anytype, w: M.Buffer, y: anytype, eps: f32) !void {
++            if (x.rows != y.rows or x.width != y.width) return error.Qwen4UnitsShape;
++            e.setPipeline(k.pipes[13]);
++            bind1(e, x, 0);
++            e.setBuffer(w, 0, 1);
++            bind1(e, y, 2);
++            e.setValue(TArgs{ .rows = @intCast(x.rows), .width = @intCast(x.width), .x_f32 = f32of(x), .y_f32 = f32of(y), .eps = eps }, 3);
++            e.dispatchGroups(.{ .width = x.rows }, .{ .width = 256 });
++            e.barrier();
++        }
++        /// y[r, s] = embedded[r] + hidden[r, s] for each of `streams` fp32 streams.
++        pub fn addStreams(k: *Self, e: M.ComputeEncoder, embedded: anytype, hidden: anytype, y: anytype, streams: usize) !void {
++            const n = embedded.rows * streams * embedded.width;
++            if (hidden.rows * hidden.width != n or y.rows * y.width != n or embedded.kind != .f32 or hidden.kind != .f32 or y.kind != .f32) return error.Qwen4UnitsShape;
++            e.setPipeline(k.pipes[14]);
++            bind1(e, embedded, 0);
++            bind1(e, hidden, 1);
++            bind1(e, y, 2);
++            e.setValue(TArgs{ .rows = @intCast(embedded.rows), .width = @intCast(embedded.width), .x_f32 = 1, .y_f32 = 1, .streams = @intCast(streams) }, 3);
++            e.dispatchGroups(.{ .width = (n + 255) / 256 }, .{ .width = 256 });
++            e.barrier();
++        }
++
++        /// y[r] = table[ids[r]] (bf16 rows; `table_rows` rows), the ids a draw left on the device.
++        pub fn gather(k: *Self, e: M.ComputeEncoder, table: M.Buffer, table_rows: usize, ids: M.Buffer, ids_offset: usize, y: anytype) !void {
++            if (y.kind != .bf16 or table_rows == 0 or ids_offset % 4 != 0) return error.Qwen4UnitsShape;
++            e.setPipeline(k.pipes[15]);
++            e.setBuffer(table, 0, 0);
++            e.setBuffer(ids, ids_offset, 1);
++            bind1(e, y, 2);
++            e.setValue(TArgs{ .rows = @intCast(y.rows), .width = @intCast(y.width), .x_f32 = 0, .y_f32 = 0, .streams = @intCast(table_rows) }, 3);
++            e.dispatchGroups(.{ .width = (y.rows * y.width + 255) / 256 }, .{ .width = 256 });
++            e.barrier();
++        }
++
+         pub const Moe = struct { logits: T, picks: T, weights: T, units: T, order: T, plane_gu: T, sums_gu: T, plane_d: T, sums_d: T };
+         /// The residual the combine writes back into, its fp32 injection gates, and their layout.
+         pub const Wb = struct { h: T, injection: T, args: WbArgs };
+diff --git a/zig/src/families/qwen4/model.zig b/zig/src/families/qwen4/model.zig
+index ba4a3f5cc..58c06e5b3 100644
+--- a/zig/src/families/qwen4/model.zig
++++ b/zig/src/families/qwen4/model.zig
+@@ -14,6 +14,8 @@ pub fn Model(comptime B: type) type {
+         pub const Indexed = struct { q: Matrix, k: Matrix, v: Matrix, out: Matrix, index: Matrix, qn: Norm, kn: Norm, iqn: Norm, ikn: Norm };
+         pub const Ple = struct { key: Matrix, value: Matrix, key_norm: Norm, query_norm: Norm, conv_norm: Norm, conv: B.Buffer, table: []const u8, policy: ngram.View };
+         pub const Moe = Weights.Moe;
++        /// The MTP draft head beside the text model; its decoder layer is `layers[c.layers]`.
++        pub const Mtp = struct { fc_embedding: Matrix, fc_hidden: Matrix, norm_embedding: Norm, norm_hidden: Norm, readout: Hc, draft_head: ?Matrix = null, draft_embed: ?B.Buffer = null };
+         /// A routed layer (qwen4_moe) holds `moe` and no dense feed-forward.
+         pub const Layer = struct { attention: Hc, mlp: Hc, dense: ?Dense, moe: ?Moe = null, mixer: union(enum) { linear: Linear, indexed: Indexed }, ple: ?Ple };
+         storage: std.heap.ArenaAllocator,
+@@ -23,6 +25,7 @@ pub fn Model(comptime B: type) type {
+         readout: Hc,
+         head: Matrix,
+         embedding: []const u8,
++        mtp: ?Mtp = null,
+         /// Readers and placed allocations outlive this descriptor; closing it frees no borrowed device buffer.
+         pub fn init(a: std.mem.Allocator, w: *Weights, p: *cfg.Problem) !Self {
+             var arena: std.heap.ArenaAllocator = .init(a);
+@@ -30,9 +33,10 @@ pub fn Model(comptime B: type) type {
+             var loader: Loader = .{ .a = arena.allocator(), .w = w, .p = p };
+             const c = w.c;
+             const pre = w.reader.namespace.prefix();
+-            const layers = try loader.a.alloc(Layer, c.layers);
++            const head_layer = c.mtp_active and c.mtp_layers > 0 and c.experts > 0;
++            const layers = try loader.a.alloc(Layer, c.layers + @intFromBool(head_layer));
+             var ordinal: usize = 0;
+-            for (layers, 0..) |*layer, i| {
++            for (layers[0..c.layers], 0..) |*layer, i| {
+                 const stem = try loader.name("{s}layers.{d}", .{ pre, i });
+                 layer.* = .{
+                     .attention = try loader.hc(try loader.name("{s}.attn_hyper_connection", .{stem}), true),
+@@ -54,8 +58,27 @@ pub fn Model(comptime B: type) type {
+             const head = if (c.tie_embeddings) embedding else if (w.reader.namespace == .mlx) "language_model.lm_head" else "lm_head";
+             const readout = try loader.hc(try loader.name("{s}hyper_connection_mixer", .{pre}), false);
+             const output_head = try loader.matrix(head, "", c.vocab, c.hidden);
++            var mtp: ?Mtp = null;
++            if (head_layer) {
++                const stem = "mtp.layers.0";
++                layers[c.layers] = .{
++                    .attention = try loader.hc(stem ++ ".attn_hyper_connection", true),
++                    .mlp = try loader.hc(stem ++ ".mlp_hyper_connection", true),
++                    .dense = null,
++                    .moe = w.moes.get(stem ++ ".mlp") orelse return p.reject(stem),
++                    .mixer = .{ .indexed = try loader.indexed(stem) },
++                    .ple = null,
++                };
++                mtp = .{
++                    .fc_embedding = try loader.matrix("mtp.fc_embedding", "", c.hidden, c.hidden),
++                    .fc_hidden = try loader.matrix("mtp.fc_hidden", "", c.hidden, c.hidden),
++                    .norm_embedding = try loader.norm("mtp", "pre_fc_norm_embedding.weight", true),
++                    .norm_hidden = try loader.norm("mtp", "pre_fc_norm_hidden.weight", true),
++                    .readout = try loader.hc("mtp.hyper_connection_mixer", false),
++                };
++            }
+             // Finish every arena allocation before copying its final ownership state into the result.
+-            return .{ .storage = arena, .weights = w, .c = c, .layers = layers, .readout = readout, .head = output_head, .embedding = embedding };
++            return .{ .storage = arena, .weights = w, .c = c, .layers = layers, .readout = readout, .head = output_head, .embedding = embedding, .mtp = mtp };
+         }
+         pub fn deinit(s: *Self) void {
+             s.storage.deinit();
+diff --git a/zig/src/families/qwen4/mtp.zig b/zig/src/families/qwen4/mtp.zig
+new file mode 100644
+index 000000000..65e94d871
+--- /dev/null
++++ b/zig/src/families/qwen4/mtp.zig
+@@ -0,0 +1,117 @@
++//! The MTP head: one routed indexed layer whose row q reads target row q and token q + 1 and predicts token q + 2.
++const std = @import("std");
++const cfg = @import("config.zig");
++const layout_ = @import("state_layout.zig");
++
++pub fn Head(comptime B: type) type {
++    return struct {
++        const Self = @This();
++        pub const View = struct { buffer: B.Buffer, offset: usize, len: usize };
++        /// Target rows a drawn window leaves for the round's draft request (the engine's widest window).
++        pub const window = 16;
++        backend: *B,
++        c: *const cfg.Config,
++        layout: layout_.Layout,
++        /// The head's KV (positions 0 .. pos), one pending target row (wide, bf16), then a window's rows.
++        buffer: B.Buffer,
++        rope: @import("rope.zig").Rope = .{}, // the target stream's frame: head row q sits at the target's position q
++        pos: usize = 0,
++        base_pos: usize = 0,
++        has_pending: bool = false,
++        rows_at: usize = 0, // the target position of the window's first saved row
++        rows_n: usize = 0,
++        pub fn bytes(c: *const cfg.Config, capacity: usize) !usize {
++            return std.math.add(usize, (try layout_.Layout.head(c, capacity)).kv_bytes, c.wide() * 2 * (1 + window));
++        }
++        pub fn open(backend: *B, c: *const cfg.Config, capacity: usize) !Self {
++            const layout = try layout_.Layout.head(c, capacity);
++            return .{ .backend = backend, .c = c, .layout = layout, .buffer = try backend.allocate(try bytes(c, capacity)) };
++        }
++        pub fn deinitDrained(h: *Self) void {
++            h.backend.release(h.buffer);
++            h.* = undefined;
++        }
++        pub fn reset(h: *Self) void {
++            h.pos = 0;
++            h.base_pos = 0;
++            h.has_pending = false;
++            h.rows_n = 0;
++        }
++        pub fn kv(h: *const Self, range: layout_.Range) !View {
++            if (range.offset > h.layout.kv_bytes or range.bytes > h.layout.kv_bytes - range.offset) return error.Qwen4StateRange;
++            return .{ .buffer = h.buffer, .offset = range.offset, .len = range.bytes };
++        }
++        pub fn pendingOffset(h: *const Self) usize {
++            return h.layout.kv_bytes;
++        }
++        pub fn rowsOffset(h: *const Self) usize {
++            return h.layout.kv_bytes + h.c.wide() * 2;
++        }
++        pub fn captured(_: *Self, _: usize) !void {}
++    };
++}
++
++pub fn Result(comptime T: type) type {
++    return struct { logits: ?T, streams: T };
++}
++/// One token a draw left on the device (a u32 at `offset`), a draft id below the draft head's rows.
++pub fn Drawn(comptime Buffer: type) type {
++    return struct { buffer: Buffer, offset: usize };
++}
++/// Head rows at `head.pos` on `hidden`, each with its next token (host ids, or one `Drawn`); logits: the last row's.
++pub fn run(o: anytype, head: anytype, hidden: anytype, tokens: anytype, logits: bool) !Result(@TypeOf(hidden)) {
++    const c = o.model.c;
++    const m = o.model.mtp orelse return error.Qwen4MtpMissing;
++    const drawn = comptime @typeInfo(@TypeOf(tokens)) == .@"struct";
++    const host: []const u32 = if (drawn) &.{} else tokens;
++    const rows = if (drawn) 1 else host.len;
++    if (rows == 0 or hidden.rows != rows or hidden.width != c.wide()) return error.Qwen4MtpShape;
++    if (head.pos + rows > head.layout.capacity) return error.Qwen4StateCapacity;
++    const embedded = try o.scratch.take(rows, c.hidden, .bf16);
++    if (drawn) {
++        const table = m.draft_embed orelse return error.Qwen4MtpMissing;
++        try o.gpu.mtpGather(table, @import("draft_head.zig").rows, tokens.buffer, tokens.offset, embedded);
++    } else {
++        const row = try o.host.alloc(u16, c.hidden);
++        defer o.host.free(row);
++        for (host, 0..) |token, r| {
++            if (token >= c.vocab) return error.TokenOutOfRange;
++            try o.model.weights.lookup(o.model.embedding, token, row, o.problem);
++            try o.scratch.backend.write(embedded.buffer, embedded.offset + r * c.hidden * 2, std.mem.sliceAsBytes(row));
++        }
++    }
++    const en = try o.scratch.take(rows, c.hidden, .bf16);
++    try o.gpu.mtpRms(m.norm_embedding, embedded, en);
++    const xe = try o.scratch.take(rows, c.hidden, .f32);
++    try o.gpu.project(m.fc_embedding, en, xe);
++    const hn = try o.scratch.take(rows, c.wide(), .bf16);
++    try o.gpu.mtpRms(m.norm_hidden, hidden, hn);
++    var per_stream = hn;
++    per_stream.rows = rows * c.streams;
++    per_stream.width = c.hidden;
++    const hs = try o.scratch.take(rows * c.streams, c.hidden, .f32);
++    try o.gpu.project(m.fc_hidden, per_stream, hs);
++    const h = try o.scratch.take(rows, c.wide(), .f32);
++    try o.gpu.mtpAdd(xe, hs, h);
++    const layer = c.layers;
++    head.base_pos = head.pos;
++    const attention = try o.hyper(layer, .attention, h, c.eps, true);
++    _ = try o.writeback(h, try o.indexed(layer, head, attention.mixed), attention.injection.?);
++    const mlp = try o.hyper(layer, .mlp, h, c.eps, true);
++    _ = try o.writeback(h, try o.routed(layer, mlp.mixed), mlp.injection.?);
++    head.pos += rows;
++    if (!logits) return .{ .logits = null, .streams = h };
++    const out = try o.hyper(layer, .readout, try h.subRows(rows - 1, 1), c.eps, false);
++    return .{ .logits = if (m.draft_head) |d| try o.draftHead(d, out.mixed) else try o.head(out.mixed), .streams = h };
++}
++
++/// TF_QWEN4_MTP_PROBE=path: each forward also runs the head's chains on its rows (diagnostic, waits on each step).
++pub fn probePath() ?[:0]const u8 {
++    const environment = @import("sys").environment;
++    const p = (environment.path("TF_QWEN4_MTP_PROBE", environment.Process.get(.{}, "TF_QWEN4_MTP_PROBE")) catch return null) orelse return null;
++    if (p.len >= path_buffer.len) return null;
++    @memcpy(path_buffer[0..p.len], p);
++    path_buffer[p.len] = 0;
++    return path_buffer[0..p.len :0];
++}
++var path_buffer: [1024]u8 = undefined;
+diff --git a/zig/src/families/qwen4/mtp_probe.zig b/zig/src/families/qwen4/mtp_probe.zig
+new file mode 100644
+index 000000000..f6690b81e
+--- /dev/null
++++ b/zig/src/families/qwen4/mtp_probe.zig
+@@ -0,0 +1,77 @@
++//! Offline MTP acceptance: a line "q t d1 .. d4" a head row, t the token at q + 1 and d the chain's drafts from q + 2.
++const std = @import("std");
++const mtp = @import("mtp.zig");
++
++pub const depth = 4;
++
++fn argmax(row: []const f32) u32 {
++    var best: usize = 0;
++    for (row, 0..) |v, i| if (v > row[best]) {
++        best = i;
++    };
++    return @intCast(best);
++}
++fn picksOf(t: anytype, a: std.mem.Allocator) ![]u32 {
++    const raw = t.buffer.slice(u8, t.offset + try t.bytes())[t.offset..];
++    const values = std.mem.bytesAsSlice(f32, raw);
++    const out = try a.alloc(u32, t.rows);
++    for (out, 0..) |*o, r| o.* = argmax(@alignCast(values[r * t.width ..][0..t.width]));
++    return out;
++}
++
++/// After a submitted forward (its residual still in scratch below `o.layer_mark`); drains between steps.
++pub fn probe(e: anytype, o: anytype, items: anytype, logits: anytype, path: [:0]const u8) !void {
++    const c = &e.c;
++    if (logits.kind != .f32) return;
++    try e.backend.drain();
++    const file = std.c.fopen(path.ptr, "a") orelse return error.Qwen4MtpProbe;
++    defer _ = std.c.fclose(file);
++    const residual = o.hidden orelse return error.Qwen4ResidualMissing;
++    const width = c.wide() * 2;
++    var off: usize = 0;
++    for (items) |item| {
++        defer off += item.tokens.len;
++        const slot = try e.slotOf(item.state);
++        const head = &(slot.head orelse return error.Qwen4MtpMissing);
++        head.rope = item.state.rope;
++        const n = item.tokens.len;
++        const first = item.state.base_pos;
++        if (first == 0) {
++            head.reset();
++            _ = std.c.fwrite("# new\n", 1, 6, file);
++        }
++        if (head.pos + @intFromBool(head.has_pending) != first) return error.Qwen4MtpProbe;
++        const pending: usize = @intFromBool(head.has_pending);
++        try o.scratch.rewind(o.layer_mark);
++        const row = try o.scratch.take(1, c.wide(), .bf16);
++        const prev = try o.scratch.take(1, c.wide(), .f32);
++        const mark = o.scratch.used;
++        for (0..n - 1 + pending) |j| {
++            const q = head.pos;
++            var drafts: [depth]u32 = undefined;
++            for (0..depth) |s| {
++                try e.gpu.begin();
++                try o.scratch.rewind(mark);
++                const r = if (s == 0) blk: {
++                    if (j < pending) try e.backend.copy(row.buffer, row.offset, head.buffer, head.pendingOffset(), width) else try e.backend.copy(row.buffer, row.offset, residual.buffer, residual.offset + (off + j - pending) * width, width);
++                    break :blk try mtp.run(o, head, row, item.tokens[j + 1 - pending ..][0..1], true);
++                } else try mtp.run(o, head, prev, drafts[s - 1 ..][0..1], true);
++                try e.backend.copy(prev.buffer, prev.offset, r.streams.buffer, r.streams.offset, c.wide() * 4);
++                try e.gpu.submit();
++                try e.backend.drain();
++                const got = try picksOf(r.logits.?, e.a);
++                defer e.a.free(got);
++                drafts[s] = got[0];
++            }
++            head.pos = q + 1;
++            var line: [160]u8 = undefined;
++            const text = try std.fmt.bufPrint(&line, "{d} {d} {d} {d} {d} {d}\n", .{ q, item.tokens[j + 1 - pending], drafts[0], drafts[1], drafts[2], drafts[3] });
++            _ = std.c.fwrite(text.ptr, 1, text.len, file);
++        }
++        try e.gpu.begin();
++        try e.backend.copy(head.buffer, head.pendingOffset(), residual.buffer, residual.offset + (off + n - 1) * width, width);
++        try e.gpu.submit();
++        try e.backend.drain();
++        head.has_pending = true;
++    }
++}
+diff --git a/zig/src/families/qwen4/mtp_serve.zig b/zig/src/families/qwen4/mtp_serve.zig
+new file mode 100644
+index 000000000..fad56676c
+--- /dev/null
++++ b/zig/src/families/qwen4/mtp_serve.zig
+@@ -0,0 +1,157 @@
++//! The served MTP head: prompt chunks fill its KV, a window's rows wait for the draft request's kept count.
++const std = @import("std");
++const cfg = @import("config.zig");
++const mtp = @import("mtp.zig");
++
++fn opsOf(e: anytype, p: *cfg.Problem) @import("gpu_ops.zig").Ops(@TypeOf(e.*).Gpu) {
++    return .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p };
++}
++
++/// After a forward's graph, in its command buffer: `prompt` chunks go into the heads, a drawn window's rows wait.
++pub fn afterForward(e: anytype, o: anytype, items: anytype, prompt: bool) !void {
++    const c = &e.c;
++    const residual = o.hidden orelse return error.Qwen4ResidualMissing;
++    const width = c.wide() * 2;
++    var off: usize = 0;
++    for (items) |item| {
++        defer off += item.tokens.len;
++        const slot = try e.slotOf(item.state);
++        const head = &(slot.head orelse continue);
++        const n = item.tokens.len;
++        const first = item.state.base_pos;
++        if (!prompt) {
++            if (n > @TypeOf(head.*).window) return error.Qwen4MtpRows;
++            try e.backend.copy(head.buffer, head.rowsOffset(), residual.buffer, residual.offset + off * width, n * width);
++            head.rows_at = first;
++            head.rows_n = n;
++            continue;
++        }
++        head.rope = item.state.rope;
++        if (first == 0) head.reset();
++        // a restored prompt's head has no rows before the restore: it drafts from the rows it has
++        if (head.pos + @intFromBool(head.has_pending) != first) {
++            head.pos = first;
++            head.has_pending = false;
++        }
++        const pending: usize = @intFromBool(head.has_pending);
++        const rows = n - 1 + pending;
++        if (rows > 0) {
++            try o.scratch.rewind(o.layer_mark);
++            const hid = try o.scratch.take(rows, c.wide(), .bf16);
++            if (pending == 1) try e.backend.copy(hid.buffer, hid.offset, head.buffer, head.pendingOffset(), width);
++            if (n > 1) try e.backend.copy(hid.buffer, hid.offset + pending * width, residual.buffer, residual.offset + off * width, (n - 1) * width);
++            _ = try mtp.run(o, head, hid, if (pending == 1) item.tokens else item.tokens[1..], false);
++        }
++        try e.backend.copy(head.buffer, head.pendingOffset(), residual.buffer, residual.offset + (off + n - 1) * width, width);
++        head.has_pending = true;
++    }
++}
++
++/// The pending row (if held), then `window_rows` window rows, each with its next token; out: the chained drafts.
++pub fn step(e: anytype, d: anytype, slot: anytype, window_rows: usize, tokens: []const u32, out: []u32) !void {
++    const c = &e.c;
++    const head = &(slot.head orelse return error.Qwen4MtpMissing);
++    const width = c.wide() * 2;
++    const pending: usize = @intFromBool(head.has_pending);
++    const n = pending + window_rows;
++    if (n == 0 or tokens.len != n or window_rows > head.rows_n) return error.Qwen4MtpRows;
++    // a head that missed rows (a restored prompt) drafts from the rows it has
++    if (window_rows > 0) head.pos = head.rows_at - pending;
++    const kept = head.pos + n;
++    var problem: cfg.Problem = .{};
++    var o = opsOf(e, &problem);
++    try e.gpu.begin();
++    errdefer {
++        e.fail();
++        e.gpu.discard();
++    }
++    try e.scratch.rewind(0);
++    const hid = try e.scratch.take(n, c.wide(), .bf16);
++    const prev = try e.scratch.take(1, c.wide(), .f32);
++    const mark = e.scratch.used;
++    if (pending == 1) try e.backend.copy(hid.buffer, hid.offset, head.buffer, head.pendingOffset(), width);
++    if (window_rows > 0) try e.backend.copy(hid.buffer, hid.offset + pending * width, head.buffer, head.rowsOffset(), window_rows * width);
++    head.has_pending = false;
++    var r = try mtp.run(&o, head, hid, tokens, out.len > 0);
++    if (out.len == 0) return e.gpu.submit();
++    const D = @typeInfo(@TypeOf(d)).pointer.child;
++    if (comptime @hasDecl(@TypeOf(e.gpu), "mtpGather") and @hasField(D, "output")) {
++        if (e.model.mtp.?.draft_embed != null and out.len * 4 <= d.output.length()) {
++            // one command buffer: each draft's id stays on the device for the next step's embedding row
++            for (0..out.len) |s| {
++                if (s > 0) {
++                    try e.scratch.rewind(mark);
++                    r = try mtp.run(&o, head, prev, mtp.Drawn(@TypeOf(d.output)){ .buffer = d.output, .offset = 4 * (s - 1) }, true);
++                }
++                const last = try r.streams.subRows(r.streams.rows - 1, 1);
++                if (s + 1 < out.len) try e.backend.copy(prev.buffer, prev.offset, last.buffer, last.offset, c.wide() * 4);
++                try d.draw(r.logits.?, 4 * s, &.{kept + s + 1}, null, &.{});
++            }
++            try e.gpu.submit();
++            try d.read(0, out);
++            head.pos = kept;
++            return;
++        }
++    }
++    for (out, 0..) |*token, s| {
++        if (s > 0) {
++            try e.gpu.begin();
++            try e.scratch.rewind(mark);
++            r = try mtp.run(&o, head, prev, out[s - 1 ..][0..1], true);
++        }
++        const last = try r.streams.subRows(r.streams.rows - 1, 1);
++        if (s + 1 < out.len) try e.backend.copy(prev.buffer, prev.offset, last.buffer, last.offset, c.wide() * 4);
++        try d.draw(r.logits.?, 0, &.{kept + s + 1}, null, &.{});
++        try e.gpu.submit();
++        var one: [1]u32 = undefined;
++        try d.read(0, &one);
++        token.* = one[0];
++    }
++    head.pos = kept;
++}
++
++/// The window's row `row` waits as the head's pending row; its next token comes with the next step.
++pub fn park(e: anytype, slot: anytype, row: usize) !void {
++    const head = &(slot.head orelse return error.Qwen4MtpMissing);
++    if (row >= head.rows_n or head.has_pending) return error.Qwen4MtpRows;
++    const width = e.c.wide() * 2;
++    try e.gpu.begin();
++    errdefer {
++        e.fail();
++        e.gpu.discard();
++    }
++    try e.backend.copy(head.buffer, head.pendingOffset(), head.buffer, head.rowsOffset() + row * width, width);
++    try e.gpu.submit();
++    head.has_pending = true;
++    head.pos = head.rows_at + row;
++}
++
++/// One more chained draft's ms (timed at load on a free slot): depth 5 less depth 1 over four, fastest of `tries`.
++pub fn stepMs(e: anytype, d: anytype) !f64 {
++    const E = @TypeOf(e.*);
++    const slot = try e.lease();
++    defer e.release(slot) catch e.fail();
++    var problem: cfg.Problem = .{};
++    var ids: [65]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast((i * 7919 + 1000) % @min(e.c.vocab, 150000));
++    try e.forward(&.{.{ .state = &slot.state, .tokens = ids[0..64] }}, E.PromptDraw{}, &problem);
++    try e.keep(slot, 64);
++    try e.backend.drain();
++    const head = &slot.head.?;
++    const saved = head.*;
++    var times: [2]f64 = .{ std.math.inf(f64), std.math.inf(f64) };
++    var drafts: [5]u32 = undefined;
++    for (0..4) |_| for ([_]usize{ 1, 5 }, 0..) |depth, i| {
++        head.* = saved;
++        const t0 = seconds();
++        try step(e, d, slot, 0, ids[64..65], drafts[0..depth]);
++        times[i] = @min(times[i], (seconds() - t0) * 1000);
++    };
++    return @max(0.0, (times[1] - times[0]) / 4);
++}
++
++pub fn seconds() f64 {
++    var ts: std.c.timespec = undefined;
++    _ = std.c.clock_gettime(.MONOTONIC, &ts);
++    return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) * 1e-9;
++}
+diff --git a/zig/src/families/qwen4/native_admission.zig b/zig/src/families/qwen4/native_admission.zig
+index bb5fee45f..3d900328e 100644
+--- a/zig/src/families/qwen4/native_admission.zig
++++ b/zig/src/families/qwen4/native_admission.zig
+@@ -22,7 +22,7 @@ pub fn check(c: *const cfg.Config, backend: Backend, p: *cfg.Problem) !qsa.Geome
+     return g;
+ }
+ /// `prefill`: rows a Metal prompt forward may take (0 keeps the window); `all_logits`: logits for every row (dumps).
+-pub const Options = struct { capacity: usize, window: usize = 16, streams: usize = 1, budget: u64, config_digest: ?[32]u8 = null, prefill: usize = 0, all_logits: bool = false };
++pub const Options = struct { capacity: usize, window: usize = 16, streams: usize = 1, budget: u64, config_digest: ?[32]u8 = null, prefill: usize = 0, all_logits: bool = false, mtp: bool = false };
+ /// Rows one Metal prompt forward takes at most; a shared verification round stays within `verify_rows`.
+ pub const prefill_rows = 2048;
+ pub const verify_rows = 128;
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index 71884bbfe..e8eff821c 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -10,7 +10,9 @@ pub fn refusal(o: anytype, comptime metal: bool) ?[]const u8 {
+     if (o.kv8) return "Qwen4: --kv-cache fp8 is unsupported; the exact cache stores bf16";
+     if (o.prompt_int8) return "Qwen4: --prompt-precision int8 is unsupported; activations stay bf16";
+     if (o.precision) |p| if (p != .full) return "Qwen4: --precision checkpoint is unsupported; use full for bf16 activations";
+-    if (o.mtp_drafts != null or o.mtp_confidence != null) return "Qwen4: --mtp-* need a published dense draft-head schema; draft with --drafter";
++    if (!metal and (o.mtp_drafts != null or o.mtp_confidence != null)) return "Qwen4: --mtp-drafts (the MTP head) is served on Metal only";
++    if (o.mtp_drafts) |n| if (n < 1 or n > 15) return "Qwen4: --mtp-drafts must be 1 through 15";
++    if (o.mtp_confidence) |v| if (!(v >= 0 and v <= 1)) return "Qwen4: --mtp-confidence must be from 0 to 1";
+     if (o.slide) return "Qwen4: --slide is unsupported";
+     if (o.learn != null or o.learn_conversations) return "Qwen4: --learn and --learn-conversations are unsupported";
+     if (o.recall or o.record != null) return "Qwen4: --recall and --record are unsupported";
+@@ -54,17 +56,24 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+     const Dr = if (@hasDecl(P, "Drafter")) P.Drafter else void;
+     const A = @import("lanes_adapter.zig").WithVision(E, D, L, V);
+     const Hooks = @import("lane_snapshots.zig").Hooks(A, Api.prompt_cache);
++    const Auto = @import("auto_drafter.zig").Auto(A, L);
+     return struct {
+         const Self = @This();
++        /// The head's acceptance by depth until a stream has its own (offline probe: chat, code, prose).
++        const mtp_prior = [_]f64{ 0.78, 0.52, 0.29, 0.21, 0.15, 0.12, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1 };
+         a: std.mem.Allocator,
+         p: ?*P = null,
+         e: ?*E = null,
+         d: D = undefined,
++        dd: ?D = null, // the MTP draft head's drawer (its vocabulary prefix)
+         vision: if (V == void) void else ?*V = if (V == void) {} else null, // --vision's tower (loaded first: the budget counts it)
+         drafter: if (Dr == void) void else ?*Dr = if (Dr == void) {} else null, // --drafter's DFlash2 graph
+         drafted: if (Dr == void) void else ?L.drafted.Drafted = if (Dr == void) {} else null, // the adapter behind it
++        auto: if (Dr == void) void else ?Auto = if (Dr == void) {} else null, // with --mtp-drafts: a source each round
++        auto_window: [@import("window_costs.zig").widths]f64 = undefined,
+         adapter: A = undefined,
+-        window_costs: [@import("window_costs.zig").widths]L.config.Cost = undefined, // timed with a drafter loaded
++        window_costs: [@import("window_costs.zig").widths]L.config.Cost = undefined, // timed with a drafter or MTP head loaded
++        mtp_step_ms: f64 = 0, // one more chained MTP draft (timed at load)
+         hooks: Hooks = undefined,
+         store: Api.prompt_cache.Store = undefined,
+         config: L.Config = undefined,
+@@ -134,7 +143,8 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             const draft_dir: ?[]const u8 = if (o.drafts) o.drafter else null;
+             var reserve: u64 = 0; // the drafter's checkpoint, head scratch and its streams' caches and tap rows
+             if (comptime Dr != void) if (draft_dir) |dir| {
+-                reserve = Dr.reserve(a, io, dir, o.lanes, c.layers, 128) catch |err| {
++                const ad = @import("native_admission.zig");
++                reserve = Dr.reserve(a, io, dir, o.lanes, c.layers, @max(ad.prefill_rows, ad.verify_rows)) catch |err| {
+                     p.reject("--drafter") catch {};
+                     return err;
+                 };
+@@ -152,7 +162,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                     if (o.lanes_fixed) return error.Qwen4PathDoesNotFit;
+                     continue;
+                 }
+-                const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .streams = streams, .budget = room - cache - reserve - draw, .config_digest = digest, .prefill = @import("native_admission.zig").prefill_rows, .all_logits = @import("logit_dump.zig").enabled() != null };
++                const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .streams = streams, .budget = room - cache - reserve - draw, .config_digest = digest, .prefill = @import("native_admission.zig").prefill_rows, .all_logits = @import("logit_dump.zig").enabled() != null, .mtp = o.drafts and o.mtp_drafts != null or @import("mtp.zig").probePath() != null };
+                 h.e = E.open(a, io, o.dir, &platform.storage, options, p, platform.loader()) catch |err| {
+                     if (err == error.Qwen4PathDoesNotFit and !o.lanes_fixed) continue;
+                     return err;
+@@ -164,17 +174,36 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             h.drawer_ready = true;
+             h.adapter = try A.init(a, e, &h.d);
+             if (comptime V != void) h.adapter.vision = h.vision;
++            if (e.model.mtp) |m| if (m.draft_head) |dh| {
++                h.dd = try platform.drawer(a, @intCast(dh.params.n), 1, 16); // a chain's draws, one id each
++                h.adapter.dd = &h.dd.?;
++            };
+             h.adapter_ready = true;
+             if (comptime Dr != void) if (draft_dir) |dir| {
+                 h.drafter = Dr.init(a, io, platform.storage.device, platform.storage.queue, e, dir, o.drafter_bits) catch |err| {
+                     p.reject("--drafter") catch {};
+                     return err;
+                 };
+-                h.drafted = try L.drafted.Drafted.init(a, h.adapter.backend(), h.drafter.?.drafter());
+                 try @import("window_costs.zig").time(e, L.config.Cost, &h.window_costs);
+                 const w = &h.window_costs;
+                 std.log.info("qwen4: windows {d:.2} {d:.2} {d:.2} {d:.2} {d:.2} ms at 1, 2, 4, 8, 16 rows", .{ w[0].ms, w[1].ms, w[3].ms, w[7].ms, w[15].ms });
++                if (comptime @hasDecl(E.Gpu, "mtpRms")) if (e.model.mtp != null and o.mtp_drafts != null) {
++                    h.mtp_step_ms = try @import("mtp_serve.zig").stepMs(e, h.adapter.draftDrawer());
++                    for (&h.auto_window, w) |*v, cost| v.* = cost.ms;
++                    const pass = h.drafter.?.drafter().facts().step_ms * 7;
++                    h.auto = .{ .a = a, .adapter = &h.adapter, .dflash = h.drafter.?.drafter(), .costs = .{ .window = &h.auto_window, .mtp_step = h.mtp_step_ms, .dflash_pass = pass }, .mtp_depth = o.mtp_drafts.? };
++                    std.log.info("qwen4: auto drafts (MTP step {d:.2} ms, DFlash2 pass {d:.2} ms, prompt lookup)", .{ h.mtp_step_ms, pass });
++                };
++                const source = if (h.auto) |*x| x.drafter() else h.drafter.?.drafter();
++                h.drafted = try L.drafted.Drafted.init(a, h.adapter.backend(), source);
+             };
++            const mtp_head = @hasDecl(E.Gpu, "mtpRms") and e.model.mtp != null and o.mtp_drafts != null;
++            if (mtp_head and !h.drafting()) {
++                try @import("window_costs.zig").time(e, L.config.Cost, &h.window_costs);
++                if (comptime @hasDecl(E.Gpu, "mtpRms")) h.mtp_step_ms = try @import("mtp_serve.zig").stepMs(e, h.adapter.draftDrawer());
++                const w = &h.window_costs;
++                std.log.info("qwen4: MTP step {d:.2} ms; windows {d:.2} {d:.2} {d:.2} {d:.2} {d:.2} ms at 1, 2, 4, 8, 16 rows", .{ h.mtp_step_ms, w[0].ms, w[1].ms, w[3].ms, w[7].ms, w[15].ms });
++            }
+             h.hooks = .{ .adapter = &h.adapter };
+             h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), .{ .lookahead = 0, .chunk = 16, .warm = .on }, cache);
+             h.store_ready = true;
+@@ -184,7 +213,18 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 facts.window_costs = &h.window_costs;
+                 facts = d.facts(facts);
+             };
+-            facts.copy_drafts = o.drafts;
++            if (mtp_head and !h.drafting()) {
++                facts.mtp = true;
++                facts.speculate = true;
++                facts.speculate_early = false;
++                facts.plain_guard = true;
++                facts.drafts = o.mtp_drafts.?;
++                facts.mtp_step_ms = h.mtp_step_ms;
++                facts.window_costs = &h.window_costs;
++                facts.draft_prior = &mtp_prior;
++                facts.draft_confidence = o.mtp_confidence;
++            }
++            facts.copy_drafts = o.drafts and !h.automatic(); // auto prices prompt lookup itself
+             h.config = try L.Config.init(a, facts, @intCast(e.o.window), @intCast(e.o.window - 1));
+             h.config_ready = true;
+             h.clock = .{ .io = io };
+@@ -201,6 +241,12 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             return .{ .engine = h.host.engine(), .ctx = h, .close = close, .halt = halt };
+         }
+         /// The rounds' backend: the adapter, or the adapter behind --drafter's DFlash2 graph.
++        fn automatic(h: *const Self) bool {
++            return if (comptime Dr != void) h.auto != null else false;
++        }
++        fn drafting(h: *const Self) bool {
++            return if (comptime Dr != void) h.drafted != null else false;
++        }
+         fn lanesBackend(h: *Self) L.backend.Backend {
+             if (comptime Dr != void) if (h.drafted) |*d| return d.backend();
+             return h.adapter.backend();
+@@ -256,10 +302,18 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 h.adapter.deinitDrained();
+                 h.adapter_ready = false;
+             }
++            if (h.dd) |*dd| {
++                dd.deinitDrained();
++                h.dd = null;
++            }
+             if (h.drawer_ready) {
+                 h.d.deinitDrained();
+                 h.drawer_ready = false;
+             }
++            if (comptime Dr != void) if (h.auto) |*x| {
++                x.deinit();
++                h.auto = null;
++            };
+             if (comptime Dr != void) if (h.drafter) |d| {
+                 if (h.p) |p| try p.storage.drain();
+                 d.deinit();
+diff --git a/zig/src/families/qwen4/qwen4.zig b/zig/src/families/qwen4/qwen4.zig
+index 37f07411f..91eb29325 100644
+--- a/zig/src/families/qwen4/qwen4.zig
++++ b/zig/src/families/qwen4/qwen4.zig
+@@ -62,6 +62,8 @@ test {
+     _ = @import("node_capture_test.zig");
+     _ = @import("cuda_node_test.zig");
+     _ = @import("config_test.zig");
++    _ = @import("spec_choice.zig");
++    _ = @import("suffix_index.zig");
+     _ = @import("config_moe_test.zig");
+     _ = @import("exl3_stored.zig");
+     _ = @import("exl3_placed.zig");
+diff --git a/zig/src/families/qwen4/spec_choice.zig b/zig/src/families/qwen4/spec_choice.zig
+new file mode 100644
+index 000000000..575cdaef0
+--- /dev/null
++++ b/zig/src/families/qwen4/spec_choice.zig
+@@ -0,0 +1,266 @@
++//! A stream's draft source each round (MTP, DFlash2, prompt lookup): expected tokens / (window + drafting) ms.
++const std = @import("std");
++
++pub const Source = enum { none, mtp, dflash, lookup };
++pub const max_drafts = 15;
++
++/// Load-time costs: verify windows by rows (index rows - 1), a head step (every round feeds the head), a DFlash2 pass.
++pub const Costs = struct {
++    window: []const f64,
++    mtp_step: f64,
++    dflash_pass: f64,
++    measured: ?*const Measured = null, // lone rounds' wall ms, which price a lone stream's round where known
++    fn draft(c: Costs, source: Source, k: usize) f64 {
++        return switch (source) {
++            .none, .lookup => c.mtp_step,
++            .mtp => c.mtp_step * @as(f64, @floatFromInt(@max(k, 1))),
++            .dflash => c.mtp_step + if (k > 0) c.dflash_pass else 0,
++        };
++    }
++    fn verify(c: Costs, rows: usize) ?f64 {
++        return if (rows >= 1 and rows <= c.window.len) c.window[rows - 1] else null;
++    }
++};
++
++/// Lone rounds' wall ms (hold to hold) by source and depth, shared: a round's cost is the engine's, not the text's.
++pub const Measured = struct {
++    ms: [4][max_drafts + 1]f64 = @splat(@splat(0)), // 0: not yet
++    rate: f64 = 0.15,
++    /// A stall past twice the estimate (another stream's prompt, a lock) is left out.
++    pub fn observe(m: *Measured, c: Costs, source: Source, k: usize, ms: f64) void {
++        if (k > max_drafts or !(ms > 0)) return;
++        const at = &m.ms[@backingInt(source)][k];
++        const model = (c.verify(1 + k) orelse return) + c.draft(source, k);
++        if (ms >= 2 * if (at.* > 0) at.* else model) return;
++        at.* = if (at.* > 0) at.* + m.rate * (ms - at.*) else ms;
++    }
++};
++
++/// What each source can offer this round (0: none); `order`: the lookup's match (0: 6-gram, 1: 4-gram, 2: 3-gram).
++pub const Offer = struct { mtp: usize = 0, dflash: usize = 0, lookup: usize = 0, order: usize = 0 };
++pub const Choice = struct { source: Source, k: usize, value: f64, probe: bool = false };
++
++/// Conditional acceptance by position (a copy's: a first rate, then one for every later position, as a copy runs on).
++pub const Rates = struct {
++    p: [max_drafts]f64,
++    geometric: bool = false,
++    fn of(prior: []const f64) Rates {
++        var r: Rates = .{ .p = @splat(prior[prior.len - 1]) };
++        @memcpy(r.p[0..@min(prior.len, max_drafts)], prior[0..@min(prior.len, max_drafts)]);
++        return r;
++    }
++    fn copy(first: f64, rest: f64) Rates {
++        var r: Rates = .{ .p = @splat(rest), .geometric = true };
++        r.p[0] = first;
++        return r;
++    }
++    fn at(r: Rates, i: usize) f64 {
++        return r.p[if (r.geometric) @min(i, 1) else @min(i, max_drafts - 1)];
++    }
++    fn expected(r: Rates, k: usize) f64 {
++        var tokens: f64 = 1;
++        var run: f64 = 1;
++        for (0..k) |i| {
++            run *= r.at(i);
++            tokens += run;
++        }
++        return tokens;
++    }
++    /// Position i was tried when 1 .. i - 1 landed: a hit up to `accepted`, a miss at accepted + 1 if offered.
++    fn observe(r: *Rates, offered: usize, accepted: usize, rate: f64) void {
++        const n = @min(offered, max_drafts);
++        for (0..n) |i| {
++            if (i > accepted) break;
++            const hit: f64 = if (i < accepted) 1 else 0;
++            const j = if (r.geometric) @min(i, 1) else i;
++            r.p[j] += rate * (hit - r.p[j]);
++        }
++    }
++};
++
++pub const mtp_prior = [_]f64{ 0.78, 0.52, 0.29, 0.21, 0.15, 0.12, 0.1 };
++pub const dflash_prior = [_]f64{ 0.85, 0.8, 0.78, 0.75, 0.72, 0.7, 0.68 };
++/// A copy's priors by match (6-, 4-, 3-gram): a long match usually runs on, so it takes the round until scored down.
++pub const copy_prior = [3]Rates{ Rates.copy(0.75, 0.92), Rates.copy(0.6, 0.9), Rates.copy(0.45, 0.85) };
++
++pub const Stream = struct {
++    rates: [2]Rates = .{ Rates.of(&mtp_prior), Rates.of(&dflash_prior) },
++    copies: [3]Rates = copy_prior, // lookup, by match order
++    order: usize = 0, // the round's lookup match order
++    rate: f64 = 0.15,
++    rounds: u64 = 0,
++    last: [3]u64 = @splat(0), // the round each source last drafted
++    probe_every: u64 = 24,
++    gap: [3]u64 = @splat(0), // 0: probe_every; rounds before a left-out source probes: doubles (to 192) while its probes lose by a fifth
++    warmup: u64 = 6, // the first rounds alternate the model sources, so each has rounds of its own to learn from
++    alone: bool = true, // this round drafts no other stream: measured ms price it (a shared round's do not)
++    deepen_every: u64 = 16, // a model source's chain goes one draft past its best this often, so deeper positions are measured
++
++    fn gapOf(s: *const Stream, i: usize) u64 {
++        return if (s.gap[i] > 0) s.gap[i] else s.probe_every;
++    }
++    fn at(s: *Stream, source: Source) *Rates {
++        return if (source == .lookup) &s.copies[s.order] else &s.rates[@backingInt(source) - 1];
++    }
++    fn of(s: *const Stream, source: Source) Rates {
++        return if (source == .lookup) s.copies[s.order] else s.rates[@backingInt(source) - 1];
++    }
++    pub fn value(s: *const Stream, c: Costs, source: Source, k: usize) ?f64 {
++        const w = c.verify(1 + k) orelse return null;
++        const tokens = if (source == .none) 1 else s.of(source).expected(k);
++        const model = w + c.draft(source, k);
++        const measured = if (c.measured) |m| m.ms[@backingInt(source)][k] else 0;
++        return tokens / if (s.alone and measured > 0) measured else model;
++    }
++    /// The best source and depth; a source left out for `probe_every` rounds drafts its own best once.
++    pub fn choose(s: *Stream, c: Costs, offer: Offer) Choice {
++        s.rounds += 1;
++        s.order = @min(offer.order, 2);
++        var best: Choice = .{ .source = .none, .k = 0, .value = s.value(c, .none, 0) orelse 0 };
++        var own: [3]?Choice = @splat(null);
++        for ([_]Source{ .mtp, .dflash, .lookup }, [_]usize{ offer.mtp, offer.dflash, offer.lookup }, 0..) |source, n, i| {
++            const top: usize = @min(n, max_drafts); // a usize: @min alone narrows to max_drafts' width
++            for (1..top + 1) |k| {
++                const v = s.value(c, source, k) orelse break;
++                if (own[i] == null or v > own[i].?.value) own[i] = .{ .source = source, .k = k, .value = v };
++            }
++            if (own[i]) |o| if (o.value > best.value * (1 + 1e-9)) {
++                best = o;
++            };
++        }
++        if (s.rounds <= s.warmup and own[0] != null and own[1] != null and best.source != .lookup) {
++            best = own[s.rounds % 2].?;
++            best.probe = true;
++        } else for (own, 0..) |o, i| if (o) |choice| if (choice.source != best.source and choice.source != .lookup and s.rounds - s.last[i] >= s.gapOf(i)) {
++            s.gap[i] = if (choice.value < 0.8 * best.value) @min(s.gapOf(i) * 2, @max(192, s.probe_every)) else s.probe_every;
++            best = choice;
++            best.probe = true;
++            break;
++        };
++        const most = switch (best.source) {
++            .mtp => offer.mtp,
++            .dflash => offer.dflash,
++            .none, .lookup => 0,
++        };
++        if (!best.probe and best.k < most and s.rounds % s.deepen_every == 0) {
++            // each deeper chain in turn, so the measured ms reach the depths the load-time price undersells
++            best.k += 1 + (s.rounds / s.deepen_every) % (most - best.k);
++            best.probe = true;
++        }
++        if (best.source != .none) s.last[@backingInt(best.source) - 1] = s.rounds;
++        return best;
++    }
++    pub fn observe(s: *Stream, source: Source, offered: usize, accepted: usize) void {
++        if (source == .none or offered == 0) return;
++        s.at(source).observe(offered, accepted, s.rate);
++    }
++    /// Whether `source` may draft within `lead` rounds: in warmup, while probed often, or once its probe is near.
++    pub fn wants(s: *const Stream, source: Source, lead: u64) bool {
++        const i = @backingInt(source) - 1;
++        if (s.rounds < s.warmup) return true;
++        const g = s.gapOf(i);
++        return g < 48 or s.rounds - s.last[i] + lead >= g;
++    }
++    /// A lookup proposal that lost its round, scored on the tokens that landed after it, round by round.
++    pub fn observeCopy(s: *Stream, order: usize, offered: usize, accepted: usize) void {
++        if (offered > 0) s.copies[@min(order, 2)].observe(offered, accepted, s.rate);
++    }
++    /// A new stream's start: the server's pooled rates, and no warmup once streams have been pooled.
++    pub fn seeded(pool: *const Pool) Stream {
++        var s: Stream = .{};
++        if (pool.streams == 0) return s;
++        s.rates = pool.rates;
++        s.copies = pool.copies;
++        s.warmup = 0;
++        return s;
++    }
++    /// out[i] = the chance draft i + 1 of `source` lands with every draft before it (cumulative), 0 past `k`.
++    pub fn chances(s: *const Stream, source: Source, k: usize, out: []f64) void {
++        var run: f64 = 1;
++        for (out, 0..) |*v, i| {
++            if (source == .none or i >= k) {
++                v.* = 0;
++                continue;
++            }
++            run *= s.of(source).at(i);
++            v.* = run;
++        }
++    }
++};
++
++/// Rates pooled over the server's ended streams: each new stream starts from them, not the static priors.
++pub const Pool = struct {
++    rates: [2]Rates = .{ Rates.of(&mtp_prior), Rates.of(&dflash_prior) },
++    copies: [3]Rates = copy_prior,
++    streams: u64 = 0,
++    weight: f64 = 0.3, // an ended stream's share of the pool
++    /// A stream's rates once it has drafted `least` rounds.
++    pub fn add(pool: *Pool, s: *const Stream, least: u64) void {
++        if (s.rounds < least) return;
++        for (&pool.rates, s.rates) |*p, r| blend(p, r, pool.weight);
++        for (&pool.copies, s.copies) |*p, r| blend(p, r, pool.weight);
++        pool.streams += 1;
++    }
++    fn blend(p: *Rates, r: Rates, w: f64) void {
++        for (&p.p, r.p) |*a, b| a.* += w * (b - a.*);
++    }
++};
++
++test "spec choice: cheap good drafts win, plain wins when acceptance is low" {
++    const window = [_]f64{ 10, 11, 12, 13, 14, 15, 16, 17 };
++    const c: Costs = .{ .window = &window, .mtp_step = 1.5, .dflash_pass = 4 };
++    var s: Stream = .{ .warmup = 0 };
++    try std.testing.expectEqual(Source.dflash, s.choose(c, .{ .mtp = 4, .dflash = 7 }).source);
++    try std.testing.expectEqual(Source.mtp, s.choose(c, .{ .mtp = 4 }).source);
++    for (0..40) |_| s.observe(.mtp, 3, 0);
++    for (0..40) |_| s.observe(.dflash, 7, 0);
++    s.probe_every = 1000;
++    try std.testing.expectEqual(Source.none, s.choose(c, .{ .mtp = 4, .dflash = 7 }).source);
++    for (0..40) |_| s.observe(.lookup, 7, 7);
++    const copy = s.choose(c, .{ .mtp = 4, .dflash = 7, .lookup = 7 });
++    try std.testing.expectEqual(Source.lookup, copy.source);
++    try std.testing.expectEqual(@as(usize, 7), copy.k);
++    var out: [4]f64 = undefined;
++    s.chances(.lookup, 2, &out);
++    try std.testing.expect(out[0] > 0.9 and out[1] > 0.8 and out[2] == 0 and out[3] == 0);
++}
++
++test "spec choice: measured round ms replace the load-time price" {
++    const window = [_]f64{ 10, 11, 12, 13, 14, 15, 16, 17 };
++    var m: Measured = .{};
++    const c: Costs = .{ .window = &window, .mtp_step = 1.5, .dflash_pass = 4, .measured = &m };
++    var s: Stream = .{ .warmup = 0, .probe_every = 1000, .deepen_every = 1000 };
++    const before = s.choose(c, .{ .mtp = 4 });
++    m.observe(c, .mtp, before.k + 1, 1000); // a stall
++    m.observe(c, .mtp, before.k + 1, 0.5 * (window[before.k] + 1.5 * @as(f64, @floatFromInt(before.k + 1))));
++    m.observe(c, .mtp, before.k + 1, 1000);
++    try std.testing.expectEqual(before.k + 1, s.choose(c, .{ .mtp = 4 }).k);
++    s.alone = false;
++    try std.testing.expectEqual(before.k, s.choose(c, .{ .mtp = 4 }).k);
++}
++
++test "spec choice: a source left out is probed once its interval passes" {
++    const window = [_]f64{ 10, 11, 12, 13, 14, 15, 16, 17 };
++    const c: Costs = .{ .window = &window, .mtp_step = 1.5, .dflash_pass = 4 };
++    var s: Stream = .{ .probe_every = 4, .warmup = 0 };
++    var probes: usize = 0;
++    for (0..16) |_| probes += @intFromBool(s.choose(c, .{ .mtp = 4, .dflash = 7 }).probe);
++    try std.testing.expect(probes >= 3 and probes <= 5);
++}
++
++test "spec choice: a long match takes the round deep until its copies are scored down; pooled rates seed streams" {
++    const window = [_]f64{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25 };
++    const c: Costs = .{ .window = &window, .mtp_step = 1, .dflash_pass = 4 };
++    var s: Stream = .{ .warmup = 0, .probe_every = 1000, .deepen_every = 1000 };
++    const long = s.choose(c, .{ .mtp = 4, .lookup = 15 });
++    try std.testing.expectEqual(Source.lookup, long.source);
++    try std.testing.expect(long.k >= 8);
++    for (0..30) |_| s.observeCopy(0, 15, 0);
++    try std.testing.expectEqual(Source.mtp, s.choose(c, .{ .mtp = 4, .lookup = 15 }).source);
++    var pool: Pool = .{};
++    try std.testing.expectEqual(@as(u64, 6), Stream.seeded(&pool).warmup);
++    pool.add(&s, 1);
++    const next = Stream.seeded(&pool);
++    try std.testing.expectEqual(@as(u64, 0), next.warmup);
++    try std.testing.expect(next.copies[0].p[0] < copy_prior[0].p[0]);
++}
+diff --git a/zig/src/families/qwen4/state_layout.zig b/zig/src/families/qwen4/state_layout.zig
+index 23cbc29b4..1a2d9a8a2 100644
+--- a/zig/src/families/qwen4/state_layout.zig
++++ b/zig/src/families/qwen4/state_layout.zig
+@@ -54,6 +54,17 @@ pub const Layout = struct {
+         }
+         return out;
+     }
++    /// The MTP head's own KV: one indexed layer at index `c.layers`, no recurrent frames.
++    pub fn head(c: *const cfg.Config, capacity: usize) !Layout {
++        if (capacity == 0 or capacity > c.context or c.layers >= cfg.max_layers) return error.Qwen4StateCapacity;
++        var out: Layout = .{ .count = c.layers, .capacity = capacity, .ratio = c.index_ratio };
++        const layer = &out.layers[c.layers];
++        layer.key = try reserve(&out.kv_bytes, try product(&.{ capacity, c.kv_heads, c.head_dim }), 2);
++        layer.value = try reserve(&out.kv_bytes, try product(&.{ capacity, c.kv_heads, c.head_dim }), 2);
++        layer.index = try reserve(&out.kv_bytes, try product(&.{ capacity, c.index_dim }), 2);
++        layer.pooled = try reserve(&out.kv_bytes, try product(&.{ @max(@as(usize, 1), capacity / c.index_ratio), c.index_dim }), 2);
++        return out;
++    }
+     /// KV beyond the prefix and an incomplete pooled block never become part of a kept prompt state.
+     pub fn savedBytes(l: Layout, c: *const cfg.Config, at: usize) !usize {
+         if (at > l.capacity or c.layers != l.count) return error.Qwen4StateCapacity;
+diff --git a/zig/src/families/qwen4/suffix_index.zig b/zig/src/families/qwen4/suffix_index.zig
+new file mode 100644
+index 000000000..a8a1338ae
+--- /dev/null
++++ b/zig/src/families/qwen4/suffix_index.zig
+@@ -0,0 +1,99 @@
++//! Prompt-copy drafts: the tokens after the first earlier occurrence of the context's last 6, 4 or 3 tokens.
++const std = @import("std");
++
++pub const notice = "Adapted from rad's SuffixIndex (metaspartan/rad 7572d08, crates/rad-core/src/qwen_mtp.rs), " ++
++    "MIT License, Copyright (c) 2026 Carsen Klock; see LICENSES/rad-MIT.txt.";
++
++/// A stream's n-gram index. The prompt's are all indexed; a generated one is indexed once eight tokens follow it.
++pub const Index = struct {
++    map6: std.AutoHashMapUnmanaged([6]u32, u32) = .empty,
++    map4: std.AutoHashMapUnmanaged([4]u32, u32) = .empty,
++    map3: std.AutoHashMapUnmanaged([3]u32, u32) = .empty,
++    prompt_len: usize = 0,
++    indexed: usize = 0, // context tokens the maps cover
++
++    pub fn deinit(ix: *Index, a: std.mem.Allocator) void {
++        ix.map6.deinit(a);
++        ix.map4.deinit(a);
++        ix.map3.deinit(a);
++    }
++
++    /// Indexes `ctx` (the stream's whole context, the prompt's `prompt_len` tokens first) past what it covers.
++    pub fn update(ix: *Index, a: std.mem.Allocator, ctx: []const u32, prompt_len: usize) !void {
++        if (ctx.len < ix.indexed or prompt_len != ix.prompt_len) {
++            ix.map6.clearRetainingCapacity();
++            ix.map4.clearRetainingCapacity();
++            ix.map3.clearRetainingCapacity();
++            ix.indexed = 0;
++            ix.prompt_len = prompt_len;
++        }
++        const p = @min(prompt_len, ctx.len);
++        // the prompt: every 6-, 4- and 3-gram, each mapped to the token after its first occurrence
++        while (ix.indexed < p) : (ix.indexed += 1) {
++            const i = ix.indexed;
++            if (i >= 5) try put(6, &ix.map6, a, ctx, i);
++            if (i >= 3) try put(4, &ix.map4, a, ctx, i);
++            if (i >= 2) try put(3, &ix.map3, a, ctx, i);
++        }
++        // generated text: 6- and 4-grams eight tokens behind the end, from the fifth generated token on
++        if (ix.indexed < p + 4) ix.indexed = p + 4;
++        while (ix.indexed + 8 < ctx.len) : (ix.indexed += 1) {
++            const i = ix.indexed;
++            if (i >= 5) try put(6, &ix.map6, a, ctx, i);
++            try put(4, &ix.map4, a, ctx, i);
++        }
++    }
++
++    fn put(comptime n: usize, m: *std.AutoHashMapUnmanaged([n]u32, u32), a: std.mem.Allocator, ctx: []const u32, i: usize) !void {
++        const g = try m.getOrPut(a, ctx[i + 1 - n ..][0..n].*);
++        if (!g.found_existing) g.value_ptr.* = @intCast(i + 1);
++    }
++
++    /// A proposal's length and match order (0: 6-gram, 1: 4-gram, 2: 3-gram).
++    pub const Copy = struct { len: usize = 0, order: usize = 0 };
++    /// out: the copy after the context's last 6-, 4- or 3-gram (a prompt match stops at the prompt's end).
++    pub fn propose(ix: *const Index, ctx: []const u32, most: usize, out: []u32) Copy {
++        const want = @min(most, out.len);
++        const n = ctx.len;
++        if (n < 6 or want == 0) return .{};
++        if (ix.map6.get(ctx[n - 6 ..][0..6].*)) |at| if (copy(ix, ctx, at, 2, want, out)) |k| return .{ .len = k };
++        if (ix.map4.get(ctx[n - 4 ..][0..4].*)) |at| if (copy(ix, ctx, at, 2, want, out)) |k| return .{ .len = k, .order = 1 };
++        if (ix.map3.get(ctx[n - 3 ..][0..3].*)) |at| if (copy(ix, ctx, at, 3, want, out)) |k| return .{ .len = k, .order = 2 };
++        return .{};
++    }
++
++    fn copy(ix: *const Index, ctx: []const u32, at: u32, least: usize, want: usize, out: []u32) ?usize {
++        const end = if (at < ix.prompt_len) @min(ix.prompt_len, ctx.len) else ctx.len;
++        if (at >= end or end - at < least) return null;
++        const k = @min(end - at, want);
++        @memcpy(out[0..k], ctx[at..][0..k]);
++        return k;
++    }
++};
++
++test "suffix index: the first prompt match, bounded by the prompt; generated text eight tokens behind" {
++    const a = std.testing.allocator;
++    var ix: Index = .{};
++    defer ix.deinit(a);
++    // prompt: 1 2 3 4 5 6 7 8 9 | 1 2 3 4 5 6 (generated)
++    const ctx = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6 };
++    try ix.update(a, &ctx, 9);
++    var out: [8]u32 = undefined;
++    const k = ix.propose(&ctx, 8, &out);
++    try std.testing.expectEqualSlices(u32, &.{ 7, 8, 9 }, out[0..k.len]);
++    try std.testing.expectEqual(@as(usize, 0), k.order);
++    // a 3-gram match needs three tokens to copy; here the prompt ends two after it
++    const short = [_]u32{ 5, 1, 2, 9, 9, 9, 7, 8, 5, 1, 2 };
++    try ix.update(a, &short, 5);
++    try std.testing.expectEqual(@as(usize, 0), ix.propose(&short, 8, &out).len);
++    // generated (from the fifth on): 20 .. 35, then 23 24 25 26 again
++    var gen: [24]u32 = undefined;
++    for (&gen, 0..) |*t, i| t.* = @intCast(20 + i);
++    try ix.update(a, &gen, 2);
++    var tail = gen[0..20].*;
++    tail[16..20].* = .{ 23, 24, 25, 26 };
++    try ix.update(a, &tail, 2);
++    const g = ix.propose(&tail, 3, &out);
++    try std.testing.expectEqualSlices(u32, &.{ 27, 28, 29 }, out[0..g.len]);
++    try std.testing.expectEqual(@as(usize, 1), g.order);
++}
+diff --git a/zig/src/families/qwen4/taps.zig b/zig/src/families/qwen4/taps.zig
+index bd0225b5d..d61616f98 100644
+--- a/zig/src/families/qwen4/taps.zig
++++ b/zig/src/families/qwen4/taps.zig
+@@ -7,23 +7,23 @@ pub fn Taps(comptime B: type) type {
+         const Self = @This();
+         /// A forward's rows [row, row + n) land in `buffer` from its first row, each `width` BF16 wide.
+         pub const Dest = struct { row: usize, n: usize, buffer: B.Buffer };
+-        /// Rows a slot holds: its last forward's, which is never wider than a shared window.
+-        pub const rows = 128;
++        /// Rows a slot holds: its last forward's, as wide as the engine's widest forward (a prompt chunk).
++        rows: usize = 0,
+         layers: []u32 = &.{},
+         hidden: usize = 0,
+         buffers: []B.Buffer = &.{},
+         starts: []u64 = &.{}, // each slot's first held position
+         counts: []usize = &.{}, // and how many rows it holds
+ 
+-        /// Tap `ids` (distinct, each below `layer_count`) for `slots` slots of `hidden`-wide streams.
+-        pub fn prepare(t: *Self, a: std.mem.Allocator, b: *B, ids: []const u32, layer_count: usize, hidden: usize, slots: usize) !void {
++        /// Tap `ids` (distinct, each below `layer_count`) for `slots` slots of `rows` rows of `hidden`-wide streams.
++        pub fn prepare(t: *Self, a: std.mem.Allocator, b: *B, ids: []const u32, layer_count: usize, hidden: usize, slots: usize, rows: usize) !void {
+             if (t.layers.len != 0) return error.Qwen4TapsPrepared;
+-            if (ids.len == 0 or ids.len > 16 or hidden == 0 or slots == 0) return error.Qwen4TapShape;
++            if (ids.len == 0 or ids.len > 16 or hidden == 0 or slots == 0 or rows == 0) return error.Qwen4TapShape;
+             for (ids, 0..) |id, i| {
+                 if (id + 1 >= layer_count) return error.Qwen4TapLayer; // tap L is layer L+1's attention mix
+                 for (ids[0..i]) |prior| if (prior == id) return error.Qwen4TapLayer;
+             }
+-            var out: Self = .{ .hidden = hidden };
++            var out: Self = .{ .hidden = hidden, .rows = rows };
+             errdefer out.deinit(a, b);
+             out.layers = try a.dupe(u32, ids);
+             out.starts = try a.alloc(u64, slots);
+@@ -64,7 +64,7 @@ pub fn Taps(comptime B: type) type {
+         }
+         /// Slot `slot`'s next forward: `n` rows from position `start`, the forward's rows from `row`.
+         pub fn dest(t: *Self, slot: usize, row: usize, n: usize, start: u64) !Dest {
+-            if (slot >= t.buffers.len or n == 0 or n > rows) return error.Qwen4TapShape;
++            if (slot >= t.buffers.len or n == 0 or n > t.rows) return error.Qwen4TapShape;
+             t.starts[slot] = start;
+             t.counts[slot] = n;
+             return .{ .row = row, .n = n, .buffer = t.buffers[slot] };
+@@ -89,7 +89,7 @@ test "Qwen4 taps: a slot holds its last forward's rows; a span outside them, a r
+         made: usize = 0,
+         live: usize = 0,
+         pub fn allocate(f: *@This(), n: usize) !Buffer {
+-            try std.testing.expectEqual(@as(usize, 128 * 3 * 8 * 2), n);
++            try std.testing.expectEqual(@as(usize, 6 * 3 * 8 * 2), n);
+             f.made += 1;
+             f.live += 1;
+             return .{ .id = f.made };
+@@ -101,10 +101,10 @@ test "Qwen4 taps: a slot holds its last forward's rows; a span outside them, a r
+     const a = std.testing.allocator;
+     var b: Fake = .{};
+     var t: Taps(Fake) = .{};
+-    try std.testing.expectError(error.Qwen4TapLayer, t.prepare(a, &b, &.{ 1, 1 }, 4, 8, 2));
+-    try std.testing.expectError(error.Qwen4TapLayer, t.prepare(a, &b, &.{4}, 4, 8, 2));
+-    try std.testing.expectError(error.Qwen4TapLayer, t.prepare(a, &b, &.{3}, 4, 8, 2)); // no layer 4 to mix it
+-    try t.prepare(a, &b, &.{ 3, 0, 2 }, 5, 8, 2);
++    try std.testing.expectError(error.Qwen4TapLayer, t.prepare(a, &b, &.{ 1, 1 }, 4, 8, 2, 6));
++    try std.testing.expectError(error.Qwen4TapLayer, t.prepare(a, &b, &.{4}, 4, 8, 2, 6));
++    try std.testing.expectError(error.Qwen4TapLayer, t.prepare(a, &b, &.{3}, 4, 8, 2, 6)); // no layer 4 to mix it
++    try t.prepare(a, &b, &.{ 3, 0, 2 }, 5, 8, 2, 6);
+     defer t.deinit(a, &b);
+     try std.testing.expectEqual(@as(usize, 2), b.live);
+     try std.testing.expectEqual(@as(?usize, 1), t.column(0));
+@@ -115,6 +115,8 @@ test "Qwen4 taps: a slot holds its last forward's rows; a span outside them, a r
+     try std.testing.expectError(error.Qwen4TapsNotHeld, t.span(1, 99, 1));
+     try std.testing.expectError(error.Qwen4TapsNotHeld, t.span(1, 103, 2));
+     try std.testing.expectError(error.Qwen4TapsNotHeld, t.span(0, 100, 1));
++    try std.testing.expectError(error.Qwen4TapShape, t.dest(0, 0, 7, 0)); // wider than the slot's rows
++    _ = try t.dest(0, 0, 6, 0);
+     t.forget(1);
+     try std.testing.expectError(error.Qwen4TapsNotHeld, t.span(1, 100, 1));
+ }
+diff --git a/zig/src/families/qwen4/weights.zig b/zig/src/families/qwen4/weights.zig
+index a86bb3c88..d42296bbe 100644
+--- a/zig/src/families/qwen4/weights.zig
++++ b/zig/src/families/qwen4/weights.zig
+@@ -44,6 +44,7 @@ pub fn walk(c: *const cfg.Config, ns: Namespace, sink: anytype, p: *cfg.Problem)
+             try w.proj(layer, "mlp.down_proj", c.hidden, c.intermediate);
+         }
+         switch (c.kinds[i]) {
++            .indexed_attention => try w.indexed(layer),
+             .linear_attention => {
+                 try w.proj(layer, "linear_attn.in_proj_qkv", c.convWidth(), c.hidden);
+                 try w.proj(layer, "linear_attn.in_proj_z", c.valueWidth(), c.hidden);
+@@ -55,23 +56,26 @@ pub fn walk(c: *const cfg.Config, ns: Namespace, sink: anytype, p: *cfg.Problem)
+                 try w.raw(layer, "linear_attn.dt_bias", .scalar_vector, &.{c.value_heads});
+                 try w.raw(layer, "linear_attn.norm.weight", .norm, &.{c.value_dim});
+             },
+-            .indexed_attention => {
+-                try w.proj(layer, "self_attn.q_proj", 2 * c.heads * c.head_dim, c.hidden);
+-                try w.proj(layer, "self_attn.k_proj", c.kv_heads * c.head_dim, c.hidden);
+-                try w.proj(layer, "self_attn.v_proj", c.kv_heads * c.head_dim, c.hidden);
+-                try w.proj(layer, "self_attn.o_proj", c.hidden, c.heads * c.head_dim);
+-                try w.proj(layer, "self_attn.indexer.index_qk_proj", (c.index_heads + 1) * c.index_dim, c.hidden);
+-                for ([_][]const u8{ "self_attn.q_norm.weight", "self_attn.k_norm.weight" }) |name|
+-                    try w.raw(layer, name, .norm, &.{c.head_dim});
+-                for ([_][]const u8{ "self_attn.indexer.q_layernorm.weight", "self_attn.indexer.k_layernorm.weight" }) |name|
+-                    try w.raw(layer, name, .norm, &.{c.index_dim});
+-            },
+         }
+         if (c.ple[i]) {
+             try w.ple(layer);
+             w.ple_ordinal += 1;
+         }
+     }
++    if (c.mtp_active and c.mtp_layers > 0 and c.experts > 0) try mtp(c, &w, p);
++}
++/// The MTP draft head: the embedding and hidden fc branches, their norms, its mixer and one routed indexed layer.
++fn mtp(c: *const cfg.Config, w: anytype, p: *cfg.Problem) !void {
++    try w.matrix("mtp.fc_embedding", c.hidden, c.hidden, .matrix);
++    try w.matrix("mtp.fc_hidden", c.hidden, c.hidden, .matrix);
++    try w.raw("mtp", "pre_fc_norm_embedding.weight", .norm, &.{c.hidden});
++    try w.raw("mtp", "pre_fc_norm_hidden.weight", .norm, &.{c.wide()});
++    try w.hc("mtp.hyper_connection_mixer", false);
++    const layer = "mtp.layers.0";
++    try w.hc(layer ++ ".attn_hyper_connection", true);
++    try w.hc(layer ++ ".mlp_hyper_connection", true);
++    try w.sink.take(layer ++ ".mlp", Want{ .role = .moe, .shape = .{ .rank = 3, .dims = .{ c.experts, c.intermediate, c.hidden } }, .recipe = try c.quant.of(layer, p) });
++    try w.indexed(layer);
+ }
+ fn Walker(comptime Sink: type) type {
+     return struct {
+@@ -94,6 +98,18 @@ fn Walker(comptime Sink: type) type {
+             @memcpy(shape.dims[0..dims.len], dims);
+             try w.sink.take(try std.fmt.bufPrint(&b, "{s}.{s}", .{ stem, tail }), Want{ .role = role, .shape = shape });
+         }
++        fn indexed(w: *W, layer: []const u8) !void {
++            const c = w.c;
++            try w.proj(layer, "self_attn.q_proj", 2 * c.heads * c.head_dim, c.hidden);
++            try w.proj(layer, "self_attn.k_proj", c.kv_heads * c.head_dim, c.hidden);
++            try w.proj(layer, "self_attn.v_proj", c.kv_heads * c.head_dim, c.hidden);
++            try w.proj(layer, "self_attn.o_proj", c.hidden, c.heads * c.head_dim);
++            try w.proj(layer, "self_attn.indexer.index_qk_proj", (c.index_heads + 1) * c.index_dim, c.hidden);
++            for ([_][]const u8{ "self_attn.q_norm.weight", "self_attn.k_norm.weight" }) |name|
++                try w.raw(layer, name, .norm, &.{c.head_dim});
++            for ([_][]const u8{ "self_attn.indexer.q_layernorm.weight", "self_attn.indexer.k_layernorm.weight" }) |name|
++                try w.raw(layer, name, .norm, &.{c.index_dim});
++        }
+         fn hc(w: *W, stem: []const u8, inject: bool) !void {
+             const c = w.c;
+             try w.raw(stem, "hc_norm.weight", .norm, &.{c.wide()});
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 19198c47a..584c53385 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -300,6 +300,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_GATHER_EARLY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1: one pooled n-gram gather a shared pass; default 0)" },
+     .{ .name = "TF_FLASHNEXT_PROFILE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_QWEN4_LOGITS", .scope = .metal, .kind = .path, .forms = "a file path without control characters, or blank for none (each Qwen4 Metal forward appends every row's eight best log-probabilities to it, or every row whole as f32 after its log-sum-exp when the path ends in .bin; diagnostic, waits on each forward)" },
++    .{ .name = "TF_QWEN4_MTP_PROBE", .scope = .metal, .kind = .path, .forms = "a file path without control characters, or blank for none (each Qwen4 Metal forward also runs the loaded MTP head's four-draft chains on its rows and appends one line a row; diagnostic, waits on each step)" },
+     .{ .name = "TF_QWEN4_OP_TIME", .scope = .metal, .kind = .u32, .forms = "a whole number from 0 to 4294967295 (0, the default, times nothing; 1 waits on each Qwen4 Metal forward and logs its encode and GPU time; 2 waits on every op and logs GPU time by op; 3 or more gives each op its own encoder with GPU timestamps)" },
+     .{ .name = "TF_FLASHNEXT_VERIFY_HOST_LOGITS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_PREFILL_MTP_LEAN", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 keeps only MTP KV/indexer caches during prefill)" },
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index 85d3aa719..99fd84e4b 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -299,6 +299,7 @@ pub const valid = [_]Case{
+     .{ .name = "TENSORFOLD_CUDA_KERNELS", .raw = "/tmp/captured set", .n = 0 },
+     .{ .name = "TF_QWEN4_LOGITS", .raw = "/tmp/qwen4 logits", .n = 0 },
+     .{ .name = "TF_QWEN4_OP_TIME", .raw = "3", .n = 3 },
++    .{ .name = "TF_QWEN4_MTP_PROBE", .raw = "/tmp/qwen4 mtp rows", .n = 0 },
+     .{ .name = "TF_NCCL_LIB", .raw = "/fixture/nccl/libnccl.so.2", .n = 0 },
+     .{ .name = "TF_Q35_DFLASH_TRACE", .raw = "/fixture/dflash/trace.jsonl", .n = 0 },
+     .{ .name = "TF_LORA_CACHE_MIB", .raw = "4096", .n = 4096 },

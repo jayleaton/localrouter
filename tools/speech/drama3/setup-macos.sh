@@ -50,6 +50,12 @@ for path, digest in sorted(u["files"].items()):
 for name, digest in sorted(t["patches"]["files"].items()):
     print("patch", t["patches"]["dir"], name, digest)
 print("tf", t["repository"], t["commit"], t["patched_head"], p["build"]["dir"], p["build"]["record"])
+e = p.get("engine_patches")
+if e and e.get("files"):
+    print("epdir", e["dir"])
+    print("ephead", e["head"])
+    for name, digest in sorted(e["files"].items()):
+        print("epatch", name, digest)
 print("launcher", l["patch"], l["patch_sha256"], l["base"], l["path"], l["sha256"])
 for src, dst in sorted(l["support"].items()):
     print("support", src, dst)
@@ -199,6 +205,28 @@ ZIG=$zig "$up/scripts/build-engine.sh" --weights nvfp4 "$build_dir"
 got=$(git -C "$build_dir" rev-parse HEAD)
 [ "$got" = "$head" ] || die "$build_dir is at $got, pinned patched_head $head"
 [ -z "$(git -C "$build_dir" status --porcelain --untracked-files=no)" ] || die "$build_dir has local changes after the build"
+epdir=$(pinned epdir)
+if [ -n "$epdir" ]; then
+  ephead=$(pinned ephead)
+  patches=()
+  want=''
+  while read -r name digest; do
+    got=$(sha "$here/$epdir/$name" 2>/dev/null || echo missing)
+    [ "$got" = "$digest" ] || die "$epdir/$name sha256 $got, pinned $digest"
+    patches+=("$here/$epdir/$name")
+    want="$want$name "
+  done <<< "$(pinned epatch)"
+  have=$(cd "$here/$epdir" && for f in *.patch; do [ -e "$f" ] && printf '%s ' "$f"; done)
+  [ "$have" = "$want" ] || die "$epdir holds other *.patch files than the pinned"
+  GIT_COMMITTER_NAME=build-engine GIT_COMMITTER_EMAIL=build-engine@example.com \
+    git -C "$build_dir" am --quiet --committer-date-is-author-date "${patches[@]}" \
+    || { git -C "$build_dir" am --abort || true; die "$epdir does not apply to $head"; }
+  got=$(git -C "$build_dir" rev-parse HEAD)
+  [ "$got" = "$ephead" ] || die "$build_dir is at $got after $epdir, pinned $ephead"
+  [ -z "$(git -C "$build_dir" status --porcelain --untracked-files=no)" ] || die "$build_dir has local changes after $epdir"
+  (cd "$build_dir" && "$zig" build native drama3-generate drama3-voice -Dcpu=apple_m1 --summary none)
+  head=$ephead
+fi
 python3 -I - "$pins" "$root/$record" "$build_dir" "$head" "$tcommit" "$("$zig" version)" "$(date -u +%FT%TZ)" <<'EOF'
 import hashlib, json, os, sys
 pins, path, build, head, commit, zig, built_at = sys.argv[1:]

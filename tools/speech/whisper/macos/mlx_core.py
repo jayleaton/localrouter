@@ -35,6 +35,9 @@ SAMPLE_RATE = 16000
 N_SAMPLES = 30 * SAMPLE_RATE
 FRAMES_PER_WINDOW = 3000  # mel frames in one 30 s window (hop 160)
 WEIGHTS = ("config.json", "weights.safetensors")
+# MLX's buffer cache holds intermediates across a decode; 1 GiB keeps the 280 s word-timestamp peak near 3.5 GB
+# without slowing the decode (the default cache grew it to 4.36 GB).
+CACHE_LIMIT_BYTES = 1 << 30
 
 # The policy of the Spark worker's recipe in mlx-whisper's (OpenAI's) terms. compression_ratio_threshold is 2.4 here:
 # OpenAI's algorithm takes the gzip ratio of the text, and 2.4 is its default; the 1.35 of the transformers recipe is
@@ -106,6 +109,7 @@ def load(model_dir, dtype):
         raise RuntimeError(f"the weights in {model_dir!r} do not fit its config.json: {e}") from e
     del weights
     mx.eval(model.parameters())
+    mx.set_cache_limit(CACHE_LIMIT_BYTES)
     # mlx_whisper.transcribe looks its model up by path (ModelHolder); hand it this one so it never loads a second.
     mlx_transcribe.ModelHolder.model, mlx_transcribe.ModelHolder.model_path = model, model_dir
     return model

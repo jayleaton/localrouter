@@ -74,6 +74,14 @@ class MacOptions(base.Options):
             raise ValueError("the Metal engine has no long form: long_form must be false")
         if o.get("references"):
             raise ValueError("the Metal engine takes no references in a request: references must be false")
+        self.prefix_cache = o.pop("prefix_cache", None)
+        self.prefix_cache_gib = o.pop("prefix_cache_gib", None)
+        if self.prefix_cache is not None:
+            if isinstance(self.prefix_cache, bool) or not isinstance(self.prefix_cache, int) or not 0 <= self.prefix_cache <= 16:
+                raise ValueError("prefix_cache must be an integer from 0 (off) to 16 entries")
+        if self.prefix_cache_gib is not None:
+            if isinstance(self.prefix_cache_gib, bool) or not isinstance(self.prefix_cache_gib, (int, float)) or not 0 <= self.prefix_cache_gib <= 8:
+                raise ValueError("prefix_cache_gib must be a number from 0 to 8 GiB")
         given = {k for k in ("pilot", "native_bin", "checkpoint", "voices_dir") if o.get(k)}
         o["variant"] = "nvfp4"
         super().__init__({**tool, "options": o})
@@ -97,6 +105,14 @@ class MacOptions(base.Options):
         self.clones_dir = os.path.join(self.runtime_dir, "clones")
         if self.max_frames is not None and not 1 <= int(self.max_frames) <= 8190:
             raise ValueError("max_frames must be 1 to 8190 on the Metal engine")
+
+    def serve_args(self, default_voice=False):
+        args = super().serve_args(default_voice)
+        if self.prefix_cache is not None:
+            args += ["--prefix-cache", str(self.prefix_cache)]
+        if self.prefix_cache_gib is not None:
+            args += ["--prefix-cache-gib", str(self.prefix_cache_gib)]
+        return args
 
 
 class MacWorker(base.Worker):

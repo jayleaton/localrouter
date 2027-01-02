@@ -1,0 +1,30 @@
+{
+ "backend": "metal",
+ "batch_size": 1,
+ "elapsed_sec": 0.433672458,
+ "gpu_step_mean_us": 27104.625,
+ "graphs_replayed_per_step": 0.0,
+ "graphs_replayed_total": 0,
+ "host_overhead_p50_us": 27109.0,
+ "host_overhead_p99_us": 27168.0,
+ "launches_per_step": 0.0,
+ "mode": "plain_decode",
+ "model_id": "muse-glimmer-1.5-30b-nvfp4-metal",
+ "ms_per_token": 27.104528625,
+ "phase_mean_us": {},
+ "profile": true,
+ "prompt_tokens": 64,
+ "steps": 16,
+ "tokens_per_sec": 36.89420368955042,
+ "topology": {
+  "comm_transport": "none",
+  "ep_size": 1,
+  "pp_size": 1,
+  "tp_size": 1,
+  "world_size": 1
+ },
+ "total_tokens": 16,
+ "wall_step_p50_us": 27108.791,
+ "wall_step_p99_us": 27168.416,
+ "warmup": 2
+}

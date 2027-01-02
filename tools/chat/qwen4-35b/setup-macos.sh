@@ -1,34 +1,34 @@
 #!/usr/bin/env bash
-# Checks the checkpoint and the drafter fetch-macos.sh fetched and the locally built engine, then writes and prints the daemon config
+# Checks the checkpoint and the drafter fetch-macos.sh fetched and the locally built SubFrame Metal Zig core, then writes and prints the daemon config
 # for the qwen4-35b-a3b tool:
-#   tools/chat/qwen4-35b/setup-macos.sh ROOT --engine BIN [--models DIR]
-# ROOT and DIR as for fetch-macos.sh (DIR default ROOT/models). BIN: the tensorfold-native of a TensorFold build with
-# Qwen4 EXL3 Metal support (not public, so not fetched or pinned here; built locally, e.g. `zig build native` then
-# `zig build grammar -Dxgrammar=DIR` in its checkout). It must run here (--version), report the Metal backend with
-# the qwen4 family in EXL3 (capabilities --json), take every flag of the config's server argv (serve --help lists it,
-# or, for the native server's own flags such as --vision that the help leaves out, the binary names it), and
-# have lib/libtfgrammar.dylib beside its bin/ (tool_choice required/named and response_format json_schema need it).
-# Writes ROOT/engine.json (the binary's path, sha256, version and, when it sits in a git checkout, its commit) and
-# ROOT/config.json (config.macos.example.json with these paths: the engine, the checkpoint and the drafter). No GPU: the model loads only in bench_macos.py.
-# Needs jq, python3, shasum.
+#   tools/chat/qwen4-35b/setup-macos.sh ROOT --engine SUBFRAME_BIN --core CORE_DYLIB [--models DIR]
+# ROOT and DIR as for fetch-macos.sh (DIR default ROOT/models). SUBFRAME_BIN: the SubFrame CLI (subframe serve ...).
+# CORE_DYLIB: the standalone SubFrame Metal Zig core (libqwen4_35b_a3b_metal.dylib) built from the recipe
+# (TensorFold RC13 engine + patches/subframe-core.patch + zig build core; see the recipe README). It must export
+# sf_core_export_v1 and sf_core_query_extension_v1. Writes ROOT/engine.json (the SubFrame binary and core paths,
+# sha256s, version and, when they sit in git checkouts, commits) and ROOT/config.json (config.macos.example.json
+# with these paths: the SubFrame binary, core, checkpoint and drafter). No GPU: the model loads only in bench_macos.py.
+# Needs jq, python3, shasum, nm.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 pins=$here/pins-macos.json
-usage="usage: setup-macos.sh ROOT --engine BIN [--models DIR]"
+usage="usage: setup-macos.sh ROOT --engine SUBFRAME_BIN --core CORE_DYLIB [--models DIR]"
 root=${1:?$usage}
 shift
-bin='' models=''
+bin='' core='' models=''
 while [ $# -gt 0 ]; do
   case $1 in
     --engine) bin=${2:?$usage}; shift 2 ;;
+    --core) core=${2:?$usage}; shift 2 ;;
     --models) models=${2:?$usage}; shift 2 ;;
     *) echo "setup-macos.sh: unknown argument $1" >&2; echo "$usage" >&2; exit 2 ;;
   esac
 done
 die() { echo "setup-macos.sh: $*" >&2; exit 1; }
 [ "$(uname -s) $(uname -m)" = "Darwin arm64" ] || die "this is $(uname -s) $(uname -m), not an Apple Silicon Mac"
-for t in jq python3 shasum; do command -v $t > /dev/null || die "needs $t"; done
-[ -n "$bin" ] || die "--engine BIN is required: the tensorfold-native of a TensorFold build with Qwen4 EXL3 Metal support"
+for t in jq python3 shasum nm; do command -v $t > /dev/null || die "needs $t"; done
+[ -n "$bin" ] || die "--engine SUBFRAME_BIN is required: the SubFrame CLI (subframe serve ...)"
+[ -n "$core" ] || die "--core CORE_DYLIB is required: the built libqwen4_35b_a3b_metal.dylib"
 [ -d "$root" ] || die "no $root: run fetch-macos.sh $root first"
 root=$(cd "$root" && pwd -P)
 [ -n "$models" ] || models=$root/models
@@ -52,32 +52,40 @@ verify() { # PART DIR
 verify checkpoint "$ck"
 verify drafter "$drafter"
 
-# The engine.
+# The SubFrame CLI.
 [ -x "$bin" ] || die "$bin is missing or not executable"
 bin=$(cd "$(dirname "$bin")" && pwd -P)/$(basename "$bin")
-grammar=$(dirname "$(dirname "$bin")")/lib/libtfgrammar.dylib
-[ -f "$grammar" ] || die "$grammar is missing: build it in the engine's checkout (zig build grammar -Dxgrammar=DIR)"
 version=$(timeout 60 "$bin" --version 2>&1) || die "$bin --version failed on this host: $version"
-caps=$(timeout 60 "$bin" capabilities --json 2> /dev/null) || die "$bin capabilities --json failed"
-jq -e '.backends == ["metal"]' <<< "$caps" > /dev/null ||
-  die "capabilities lists backends $(jq -c .backends <<< "$caps"), expected [\"metal\"]"
-jq -e '.families.qwen4 // [] | index("exl3")' <<< "$caps" > /dev/null ||
-  die "$bin has no qwen4 EXL3 support (capabilities --json families.qwen4: $(jq -c '.families.qwen4' <<< "$caps"))"
 help=$(timeout 60 "$bin" serve --help 2>&1 || true)
+grep -qF -- "serve" <<< "$help" || die "$bin has no serve subcommand"
 missing=
 for flag in $(jq -r '.tools[0].options.server[] | select(startswith("--"))' "$here/config.macos.example.json"); do
-  grep -qF -- "[$flag" <<< "$help" || LC_ALL=C grep -aqF -- "$flag" "$bin" || missing="$missing $flag"
+  grep -qF -- "$flag" <<< "$help" || missing="$missing $flag"
 done
-[ -z "$missing" ] || die "$bin does not take:$missing"
+[ -z "$missing" ] || die "$bin serve does not take:$missing"
 commit=$(git -C "$(dirname "$bin")" rev-parse HEAD 2> /dev/null || true)
-jq -n --arg path "$bin" --arg sha "$(sha256 "$bin")" --arg version "$version" --arg commit "$commit" \
-  --arg chip "$(jq -r .chip <<< "$caps")" --arg desc "$(jq -r .engine.description "$pins")" \
-  '{description: $desc, path: $path, binary_sha256: $sha, version: $version, chip: $chip}
-   + (if $commit == "" then {} else {commit: $commit} end)' > "$root/engine.json"
-echo "setup-macos.sh: $bin: $version, Metal ($(jq -r .chip <<< "$caps")), qwen4 EXL3${commit:+, commit ${commit:0:10}}"
 
-jq --arg ck "$ck" --arg bin "$bin" --arg drafter "$drafter" '.tools[0].weights = $ck | .tools[0].options.server[0] = $bin
-  | .tools[0].options.server |= (index("--drafter") as $i | .[$i + 1] = $drafter)' \
+# The SubFrame Metal Zig core.
+[ -f "$core" ] || die "$core is missing: build it with the recipe (zig build core)"
+core=$(cd "$(dirname "$core")" && pwd -P)/$(basename "$core")
+nm -gU "$core" 2> /dev/null | grep -q '_sf_core_export_v1' || die "$core does not export sf_core_export_v1"
+nm -gU "$core" 2> /dev/null | grep -q '_sf_core_query_extension_v1' || die "$core does not export sf_core_query_extension_v1"
+[ -f "$here/subframe.toml" ] || die "$here/subframe.toml is missing"
+chip=$(sysctl -n machdep.cpu.brand_string 2> /dev/null || echo "Apple Silicon")
+jq -n --arg path "$bin" --arg sha "$(sha256 "$bin")" --arg version "$version" --arg commit "$commit" \
+  --arg core "$core" --arg core_sha "$(sha256 "$core")" --arg chip "$chip" \
+  --arg desc "$(jq -r .engine.description "$pins")" \
+  '{description: $desc, path: $path, binary_sha256: $sha, version: $version, chip: $chip,
+    core: $core, core_sha256: $core_sha}
+   + (if $commit == "" then {} else {commit: $commit} end)' > "$root/engine.json"
+echo "setup-macos.sh: $bin: $version, SubFrame Metal core $(basename "$core") ($(sha256 "$core" | cut -c1-12))"
+
+jq --arg ck "$ck" --arg bin "$bin" --arg core "$core" --arg drafter "$drafter" \
+  '.tools[0].weights = $ck
+   | .tools[0].options.server[0] = $bin
+   | .tools[0].options.server |= (index("--core") as $i | .[$i + 1] = $core)
+   | .tools[0].options.server |= (index("--model") as $i | .[$i + 1] = $ck)
+   | .tools[0].options.server |= (index("--drafter") as $i | .[$i + 1] = $drafter)' \
   "$here/config.macos.example.json" > "$root/config.json.tmp"
 mv "$root/config.json.tmp" "$root/config.json"
 cat <<EOF

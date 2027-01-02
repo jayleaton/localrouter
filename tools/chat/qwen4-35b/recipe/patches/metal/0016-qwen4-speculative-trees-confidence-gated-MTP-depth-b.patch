@@ -1,0 +1,2961 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:00:00 +0700
+Subject: [PATCH 16/23] qwen4: speculative trees, confidence-gated MTP depth,
+ bit-exact tree verify
+
+MTP steps compute the greedy pick's softmax probability in the same command
+buffer, and the chain stops early when confidence drops. Verify takes trees:
+GDN replay, dense and sparse QSA attention, the PLE n-gram and the dilated
+conv are bit-exact per branch. MTP drafts adaptive batched trees (one
+zero-sync command buffer, 1->2->2->1), DFlash2 drafts best-first trees, and
+auto prices both from one shared batch. DFlash2 taps stay active across
+probes. Command-buffer boundaries clear the cached units encoder, and tree
+bounds and compaction loops are guarded to the target layers.
+---
+ zig/kernels/metal/qwen4/attn_verify.metal     |  32 +-
+ zig/kernels/metal/qwen4/mtp_head.metal        | 109 ++++
+ zig/qwen4_metal_device.zig                    |   1 +
+ zig/src/families/qwen4/attention_plan.zig     |  33 ++
+ zig/src/families/qwen4/auto_drafter.zig       | 114 ++--
+ zig/src/families/qwen4/batch_state.zig        |   2 +-
+ zig/src/families/qwen4/engine.zig             |  71 +++
+ zig/src/families/qwen4/gpu_ops.zig            |  37 +-
+ zig/src/families/qwen4/lanes_adapter.zig      |  75 ++-
+ zig/src/families/qwen4/metal_attention.zig    | 134 ++++-
+ .../families/qwen4/metal_attention_verify.zig |  37 +-
+ zig/src/families/qwen4/metal_gdn.zig          |  91 ++++
+ zig/src/families/qwen4/metal_gpu.zig          |  80 ++-
+ zig/src/families/qwen4/metal_ple.zig          |  89 +++-
+ .../families/qwen4/metal_source_inventory.zig |  14 +
+ zig/src/families/qwen4/metal_tree_gate.zig    | 486 ++++++++++++++++++
+ zig/src/families/qwen4/metal_units.zig        |  27 +-
+ zig/src/families/qwen4/mtp.zig                |  15 +-
+ zig/src/families/qwen4/mtp_serve.zig          |  12 +-
+ zig/src/families/qwen4/mtp_tree.zig           | 184 +++++++
+ zig/src/families/qwen4/native_host.zig        |   6 +-
+ zig/src/families/qwen4/qwen4.zig              |   1 +
+ zig/src/families/qwen4/spec_choice.zig        |  36 +-
+ zig/src/families/qwen4/state.zig              |  96 +++-
+ zig/src/native/qwen4_dflash2.zig              | 109 +++-
+ zig/src/platform/environment.zig              |   1 +
+ 26 files changed, 1750 insertions(+), 142 deletions(-)
+ create mode 100644 zig/src/families/qwen4/metal_tree_gate.zig
+ create mode 100644 zig/src/families/qwen4/mtp_tree.zig
+
+diff --git a/zig/kernels/metal/qwen4/attn_verify.metal b/zig/kernels/metal/qwen4/attn_verify.metal
+index 124943337..a8888b7a9 100644
+--- a/zig/kernels/metal/qwen4/attn_verify.metal
++++ b/zig/kernels/metal/qwen4/attn_verify.metal
+@@ -3,7 +3,11 @@ template <typename PP>
+ inline void q4_attn_parts_heads_body(
+     const device bfloat* Q, const device bfloat* Kc, const device bfloat* Vc, const device int32_t* IDS,
+     const constant int* IDS_shape, const device int32_t* NK, const device int32_t* SPARSE,
+-    const constant float* SCALE, PP PO, PP PM, uint g, uint lane, uint t, uint3 tg,
++    const constant float* SCALE, PP PO, PP PM,
++#ifdef Q4_VERIFY_TREE
++    const constant int32_t* TREE_ANC, int TREE_BASE,
++#endif
++    uint g, uint lane, uint t, uint3 tg,
+     threadgroup float (*ms)[8], threadgroup float (*ls)[8], threadgroup float (*tile)[256]) {
+   constexpr int D = 256;
+   constexpr int P = 16;
+@@ -30,7 +34,11 @@ inline void q4_attn_parts_heads_body(
+     l[hh] = 0.0f;
+   }
+   for (int j = lo + int(g); j < hi; j += 8) {
+-    const size_t key = size_t(sparse ? ids[j] : j) * KVH * D;
++    int kidx = sparse ? ids[j] : j;
++#ifdef Q4_VERIFY_TREE
++    if (kidx >= TREE_BASE) kidx = TREE_BASE + TREE_ANC[r * 16 + (kidx - TREE_BASE)];
++#endif
++    const size_t key = size_t(kidx) * KVH * D;
+     float k[PER], v[PER];
+     for (int i = 0; i < PER; i++) {
+       k[i] = float(kb[key + i]);
+@@ -78,10 +86,18 @@ inline void q4_attn_parts_heads_body(
+     const device bfloat* Q [[buffer(0)]], const device bfloat* Kc [[buffer(1)]], const device bfloat* Vc [[buffer(3)]],
+     const device int32_t* IDS [[buffer(4)]], const constant int* IDS_shape [[buffer(5)]], const device int32_t* NK [[buffer(6)]],
+     const device int32_t* SPARSE [[buffer(7)]], const constant float* SCALE [[buffer(8)]], device float* PO [[buffer(9)]],
+-    device float* PM [[buffer(10)]], uint g [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
++    device float* PM [[buffer(10)]],
++#ifdef Q4_VERIFY_TREE
++    const constant int32_t* TREE_ANC [[buffer(15)]], constant int32_t& TREE_BASE [[buffer(16)]],
++#endif
++    uint g [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+     uint t [[thread_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+   threadgroup float ms[HG][8], ls[HG][8], tile[8][256];
++#ifdef Q4_VERIFY_TREE
++  q4_attn_parts_heads_body(Q, Kc, Vc, IDS, IDS_shape, NK, SPARSE, SCALE, PO, PM, TREE_ANC, TREE_BASE, g, lane, t, tg, ms, ls, tile);
++#else
+   q4_attn_parts_heads_body(Q, Kc, Vc, IDS, IDS_shape, NK, SPARSE, SCALE, PO, PM, g, lane, t, tg, ms, ls, tile);
++#endif
+ }
+ 
+ #ifdef Q4_VERIFY_MERGE
+@@ -91,10 +107,18 @@ inline void q4_attn_parts_heads_body(
+     const device int32_t* SPARSE [[buffer(7)]], const constant float* SCALE [[buffer(8)]],
+     coherent(device) device float* PO [[buffer(9)]], coherent(device) device float* PM [[buffer(10)]],
+     device atomic_uint* CNT [[buffer(11)]], device bfloat* OUT [[buffer(12)]], const device ushort* GP [[buffer(13)]],
+-    constant int4& GATE [[buffer(14)]], uint g [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
++    constant int4& GATE [[buffer(14)]],
++#ifdef Q4_VERIFY_TREE
++    const constant int32_t* TREE_ANC [[buffer(15)]], constant int32_t& TREE_BASE [[buffer(16)]],
++#endif
++    uint g [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+     uint t [[thread_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+   threadgroup float ms[HG][8], ls[HG][8], tile[8][256];
++#ifdef Q4_VERIFY_TREE
++  q4_attn_parts_heads_body(Q, Kc, Vc, IDS, IDS_shape, NK, SPARSE, SCALE, PO, PM, TREE_ANC, TREE_BASE, g, lane, t, tg, ms, ls, tile);
++#else
+   q4_attn_parts_heads_body(Q, Kc, Vc, IDS, IDS_shape, NK, SPARSE, SCALE, PO, PM, g, lane, t, tg, ms, ls, tile);
++#endif
+   constexpr int D = 256, P = 16, GROUPS = H / KVH / HG;
+   const int kvh = int(tg.x) / GROUPS, h0 = kvh * (H / KVH) + (int(tg.x) % GROUPS) * HG, r = int(tg.y);
+   threadgroup uint q4_last;
+diff --git a/zig/kernels/metal/qwen4/mtp_head.metal b/zig/kernels/metal/qwen4/mtp_head.metal
+index 5ed607c52..85b3bc91c 100644
+--- a/zig/kernels/metal/qwen4/mtp_head.metal
++++ b/zig/kernels/metal/qwen4/mtp_head.metal
+@@ -48,3 +48,112 @@ inline float q4t_load(const device void* X, uint f32, ulong i) {
+   const uint r = i / (rep * a.width), d = i % a.width;
+   Y[i] = T[ulong(min(ids[r], a.streams - 1u)) * a.width + d];
+ }
++// Group (row): top-K (pad0 <= 1: K=1 argmax; pad0 == 4: K=4) token ids (ties to lower id) and exact fp32 softmax probs.
++[[kernel, max_total_threads_per_threadgroup(1024)]] void q4t_argmax_prob(
++    const device void* X [[buffer(0)]], device uint* OUT_ID [[buffer(1)]], device float* OUT_P [[buffer(2)]],
++    constant Q4TArgs& a [[buffer(3)]], uint r [[threadgroup_position_in_grid]],
++    uint t [[thread_position_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float smax[32];
++  threadgroup uint sidx[32];
++  const ulong base = ulong(r) * a.width;
++  if (a.pad0 >= 2u && a.pad0 <= 4u) {
++    const uint K = a.pad0;
++    float lv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
++    uint li[4] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
++    for (uint i = t; i < a.width; i += 1024u) {
++      const float v = q4t_load(X, a.x_f32, base + i);
++      if (v > lv[K - 1u] || (v == lv[K - 1u] && i < li[K - 1u])) {
++        int pos = int(K) - 1;
++        while (pos > 0 && (v > lv[pos - 1] || (v == lv[pos - 1] && i < li[pos - 1]))) {
++          lv[pos] = lv[pos - 1];
++          li[pos] = li[pos - 1];
++          pos--;
++        }
++        lv[pos] = v;
++        li[pos] = i;
++      }
++    }
++    uint cur = 0u;
++    threadgroup float topv[4];
++    threadgroup uint topi[4];
++    for (uint k = 0u; k < K; ++k) {
++      float best = cur < K ? lv[cur] : -INFINITY;
++      uint idx = cur < K ? li[cur] : 0xffffffffu;
++      for (ushort m = 16; m > 0; m >>= 1) {
++        const float o = simd_shuffle_xor(best, m);
++        const uint oi = simd_shuffle_xor(idx, m);
++        if (o > best || (o == best && oi < idx)) { best = o; idx = oi; }
++      }
++      if (lane == 0) { smax[sg] = best; sidx[sg] = idx; }
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++      if (sg == 0) {
++        float b = smax[lane];
++        uint bi = sidx[lane];
++        for (ushort m = 16; m > 0; m >>= 1) {
++          const float o = simd_shuffle_xor(b, m);
++          const uint oi = simd_shuffle_xor(bi, m);
++          if (o > b || (o == b && oi < bi)) { b = o; bi = oi; }
++        }
++        if (lane == 0) { topv[k] = b; topi[k] = bi; }
++      }
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++      if (cur < K && li[cur] == topi[k]) cur++;
++    }
++    const float top = topv[0];
++    float sum = 0.0f;
++    for (uint i = t; i < a.width; i += 1024u) sum += metal::exp(q4t_load(X, a.x_f32, base + i) - top);
++    sum = simd_sum(sum);
++    if (lane == 0) smax[sg] = sum;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (sg == 0) {
++      const float tot = simd_sum(smax[lane]);
++      if (lane < K) {
++        OUT_ID[ulong(r) * K + lane] = topi[lane] == 0xffffffffu ? 0u : topi[lane];
++        OUT_P[ulong(r) * K + lane] = (tot > 0.0f && isfinite(tot) && topi[lane] != 0xffffffffu)
++            ? clamp(metal::exp(topv[lane] - top) / tot, 0.0f, 1.0f) : 0.0f;
++      }
++    }
++    return;
++  }
++  float best = -INFINITY;
++  uint idx = 0xffffffffu;
++  for (uint i = t; i < a.width; i += 1024u) {
++    const float v = q4t_load(X, a.x_f32, base + i);
++    if (v > best || (v == best && i < idx)) { best = v; idx = i; }
++  }
++  for (ushort m = 16; m > 0; m >>= 1) {
++    const float o = simd_shuffle_xor(best, m);
++    const uint oi = simd_shuffle_xor(idx, m);
++    if (o > best || (o == best && oi < idx)) { best = o; idx = oi; }
++  }
++  if (lane == 0) { smax[sg] = best; sidx[sg] = idx; }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (sg == 0) {
++    float b = smax[lane];
++    uint bi = sidx[lane];
++    for (ushort m = 16; m > 0; m >>= 1) {
++      const float o = simd_shuffle_xor(b, m);
++      const uint oi = simd_shuffle_xor(bi, m);
++      if (o > b || (o == b && oi < bi)) { b = o; bi = oi; }
++    }
++    if (lane == 0) { smax[0] = b; sidx[0] = bi; }
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  const float top = smax[0];
++  float sum = 0.0f;
++  for (uint i = t; i < a.width; i += 1024u) {
++    const float v = q4t_load(X, a.x_f32, base + i);
++    sum += metal::exp(v - top);
++  }
++  sum = simd_sum(sum);
++  if (lane == 0) smax[sg] = sum;
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (sg == 0) {
++    const float tot = simd_sum(smax[lane]);
++    if (lane == 0) {
++      OUT_ID[r] = sidx[0] == 0xffffffffu ? 0u : sidx[0];
++      OUT_P[r] = (tot > 0.0f && isfinite(tot)) ? clamp(1.0f / tot, 0.0f, 1.0f) : 1.0f;
++    }
++  }
++}
+diff --git a/zig/qwen4_metal_device.zig b/zig/qwen4_metal_device.zig
+index 751373128..1e547c32c 100644
+--- a/zig/qwen4_metal_device.zig
++++ b/zig/qwen4_metal_device.zig
+@@ -30,6 +30,7 @@ pub fn main(init: std.process.Init) !void {
+     defer if (!drawer_closed) d.close() catch {};
+     try F.metal_taps.gate(M, device, queue);
+     try F.metal_hc32.gate(M, device, queue);
++    try F.metal_tree_gate.gate(M, init.gpa, device, queue);
+     const nodes = try F.node_gate.run(G, read, init.gpa, init.io, &b, Loader{}, .nodes);
+     if (nodes.different != 0) return error.Qwen4NodeMismatch;
+     try F.device_gate.Gate(G, D, @import("lanes"), read).runAll(init.gpa, init.io, &b, Loader{}, &d);
+diff --git a/zig/src/families/qwen4/attention_plan.zig b/zig/src/families/qwen4/attention_plan.zig
+index 3874ce485..f52d43c63 100644
+--- a/zig/src/families/qwen4/attention_plan.zig
++++ b/zig/src/families/qwen4/attention_plan.zig
+@@ -25,8 +25,41 @@ pub const Plan = struct {
+         }
+         return out;
+     }
++    /// Tree verify plan: row r sits at logical position base + depth[r], with no shared pool writes.
++    pub fn initTree(g: qsa.Geometry, p: qsa.Call, base: usize, depth: []const u8) !Plan {
++        _ = try qsa.sizes(g, p);
++        if (depth.len != p.rows or p.rows > 16 or base > p.start) return error.Qwen4AttentionShape;
++        var out: Plan = .{ .rows = p.rows, .start = p.start, .first_pool = base / g.ratio, .pool_count = 0 };
++        for (0..p.rows) |r| {
++            const end = base + depth[r] + 1;
++            const blocks = end / g.ratio;
++            out.positions[r] = @intCast(end - 1);
++            out.complete[r] = @intCast(blocks);
++            out.ends[r] = @intCast(end);
++            out.sparse[r] = @intFromBool(blocks > g.top);
++            out.keys[r] = @intCast(if (blocks > g.top) g.top * g.ratio + end % g.ratio else end);
++        }
++        return out;
++    }
+ };
+ 
++test "QSA plan: tree nodes match one-row plans at their own depth" {
++    const t = std.testing;
++    const g: qsa.Geometry = .{ .heads = 24, .kv = 4, .index_heads = 4, .index_dim = 128, .rotary = 64, .ratio = 4, .top = 2 };
++    const depths = [_]u8{ 0, 1, 1, 2, 2 };
++    for (0..16) |start| {
++        const plan = try Plan.initTree(g, .{ .rows = depths.len, .start = start, .capacity = 64, .eps = 1e-6 }, start, &depths);
++        try t.expectEqual(@as(usize, 0), plan.pool_count);
++        for (depths, 0..) |d, r| {
++            const one = try Plan.init(g, .{ .rows = 1, .start = start + d, .capacity = 64, .eps = 1e-6 });
++            try t.expectEqual(one.positions[0], plan.positions[r]);
++            try t.expectEqual(one.complete[0], plan.complete[r]);
++            try t.expectEqual(one.keys[0], plan.keys[r]);
++            try t.expectEqual(one.sparse[0], plan.sparse[r]);
++        }
++    }
++}
++
+ test "QSA plan: every prompt cut retains only complete pooled blocks and its own causal tail" {
+     const t = std.testing;
+     const g: qsa.Geometry = .{ .heads = 24, .kv = 4, .index_heads = 4, .index_dim = 128, .rotary = 64, .ratio = 4, .top = 2 };
+diff --git a/zig/src/families/qwen4/auto_drafter.zig b/zig/src/families/qwen4/auto_drafter.zig
+index 7b53362f6..311daa936 100644
+--- a/zig/src/families/qwen4/auto_drafter.zig
++++ b/zig/src/families/qwen4/auto_drafter.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const choice = @import("spec_choice.zig");
+ const serve = @import("mtp_serve.zig");
++const mtp_tree = @import("mtp_tree.zig");
+ const suffix = @import("suffix_index.zig");
+ 
+ pub fn Auto(comptime A: type, comptime L: type) type {
+@@ -31,8 +32,7 @@ pub fn Auto(comptime A: type, comptime L: type) type {
+             follow: [16]u32 = undefined, // each kept row's next token
+             started: f64 = 0, // the last hold's time (s), which a round's wall ms runs from (0: that hold was shared)
+             counts: [4]u32 = @splat(0), // rounds each source drafted (none, mtp, dflash, lookup)
+-            untapped: bool = false, // this round's forward taps none: DFlash2 takes none of its rows
+-            cold: bool = false, // DFlash2's context missed rows: it restarts once taps resume
++            mtp_out: mtp_tree.TreeOut = .{},
+             /// The landed tokens against the lost proposal, which is scored once they leave it or it runs out.
+             fn score(l: *Lane, landed: []const u32) void {
+                 for (landed) |t| {
+@@ -54,7 +54,7 @@ pub fn Auto(comptime A: type, comptime L: type) type {
+         lanes: std.AutoHashMapUnmanaged(*L.Stream, Lane) = .empty,
+ 
+         pub fn drafter(x: *Self) dr.Drafter {
+-            return .{ .kind = "auto (MTP, DFlash2, prompt lookup)", .ptr = x, .vtable = &.{ .taps = taps, .facts = facts, .open = open, .absorb = absorb, .hold = hold, .held = held, .release = release, .chances = chances } };
++            return .{ .kind = "auto (MTP, DFlash2, prompt lookup)", .ptr = x, .vtable = &.{ .taps = taps, .facts = facts, .open = open, .absorb = absorb, .hold = hold, .held = held, .release = release, .tree = treeFn, .chances = chances } };
+         }
+         pub fn deinit(x: *Self) void {
+             var it = x.lanes.valueIterator();
+@@ -71,7 +71,7 @@ pub fn Auto(comptime A: type, comptime L: type) type {
+             const x = self(p);
+             const d = x.dflash.facts();
+             // the chosen source's chances price the verify rows; depth admits full-window prompt lookup copies
+-            return .{ .depth = choice.max_drafts, .step_ms = 0, .batched = true, .draft_kv = d.draft_kv, .stream_bytes = d.stream_bytes, .chances = true, .slack = 15, .plain_guard = false };
++            return .{ .depth = choice.max_drafts, .step_ms = 0, .batched = true, .draft_kv = d.draft_kv, .stream_bytes = d.stream_bytes, .tree_nodes = d.tree_nodes, .shared_cap = if (d.tree_nodes > 0) 7 else 0, .chances = true, .slack = 15, .plain_guard = false };
+         }
+         fn open(p: *anyopaque, s: *L.Stream) !void {
+             const x = self(p);
+@@ -96,16 +96,7 @@ pub fn Auto(comptime A: type, comptime L: type) type {
+         /// Kept rows: DFlash2's ring takes them all; the head takes them at the next hold (an MTP chain's first step).
+         fn absorb(p: *anyopaque, items: []const dr.Absorb) !void {
+             const x = self(p);
+-            var tapped: [128]dr.Absorb = undefined;
+-            var nt: usize = 0;
+-            for (items) |item| {
+-                const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+-                if (l.untapped) continue;
+-                if (nt == tapped.len) return error.BadDraftStreams;
+-                tapped[nt] = item;
+-                nt += 1;
+-            }
+-            if (nt > 0) try x.dflash.absorb(tapped[0..nt]);
++            try x.dflash.absorb(items);
+             for (items) |item| {
+                 const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+                 if (item.prompt) {
+@@ -114,9 +105,17 @@ pub fn Auto(comptime A: type, comptime L: type) type {
+                     if (item.follow.len > 0) l.pending = item.follow[item.follow.len - 1];
+                     continue;
+                 }
+-                const kept = item.features.rows;
++                const kept = if (item.rows) |rs| rs.len else item.features.rows;
+                 if (kept == 0 or item.follow.len != kept) return error.BadQwen4Features;
+-                l.st.observe(l.source, l.offered, kept - 1);
++                const dtree = x.dflash.facts().tree_nodes > 0;
++                const offered = if (item.offered > 0) item.offered else l.offered;
++                if (l.source == .dflash and dtree) {
++                    l.offered_was = @min(l.k, 7);
++                } else if (item.offered > 0) {
++                    l.offered_was = @min(item.offered, l.k);
++                }
++                const obs_off = if (l.source == .dflash and dtree) @min(l.k, 7) else if (l.source == .dflash) @min(offered, 7) else if (l.source == .mtp) @min(offered, l.k) else offered;
++                l.st.observe(l.source, obs_off, kept - 1);
+                 if (l.shadow_n > 0) l.score(item.follow);
+                 l.source = .none;
+                 l.offered = 0;
+@@ -126,12 +125,13 @@ pub fn Auto(comptime A: type, comptime L: type) type {
+                 @memcpy(l.follow[0..kept], item.follow);
+             }
+         }
+-        /// The waiting rows go into the head: with the MTP chain's first step, or on their own with the last parked.
+-        fn feed(x: *Self, l: *Lane, slot: *A.Engine.Slot, pending: u32, mtp_out: ?[]u32) !void {
++        /// The waiting rows go into the head: with the MTP chain/tree's first step, or parked on their own.
++        fn feed(x: *Self, l: *Lane, slot: *A.Engine.Slot, pending: u32, mtp_out: ?[]u32, allow_tree: bool) !void {
+             const e = x.adapter.e;
+             const head = &slot.head.?;
+             const fresh = l.rows;
+             l.rows = 0;
++            l.mtp_out = .{};
+             var tokens: [17]u32 = undefined;
+             var n: usize = 0;
+             if (head.has_pending) {
+@@ -141,9 +141,14 @@ pub fn Auto(comptime A: type, comptime L: type) type {
+             @memcpy(tokens[n..][0..fresh], l.follow[0..fresh]);
+             n += fresh;
+             if (mtp_out) |out| {
+-                try serve.step(e, x.adapter.draftDrawer(), slot, fresh, tokens[0..n], out);
++                const want_tree = comptime @hasDecl(A.Engine.Gpu, "mtpTopkProb") and @hasDecl(A.Engine.Gpu, "canTreeVerify");
++                if (want_tree and allow_tree and out.len >= 2 and e.gpu.hasUnits() and e.gpu.canTreeVerify() and mtp_tree.enabled()) {
++                    l.mtp_out = try mtp_tree.stepTree(e, x.adapter.draftDrawer(), slot, fresh, tokens[0..n], out.len, out.len);
++                    const copy_n = @min(out.len, l.mtp_out.len);
++                    @memcpy(out[0..copy_n], l.mtp_out.tokens[0..copy_n]);
++                } else try serve.step(e, x.adapter.draftDrawer(), slot, fresh, tokens[0..n], out);
+             } else if (fresh > 0) {
+-                if (!l.st.wants(.mtp, 1)) {
++                if (!l.st.wants(.mtp, 6)) {
+                     head.has_pending = false;
+                 } else {
+                     if (n > 1) try serve.step(e, x.adapter.draftDrawer(), slot, fresh - 1, tokens[0 .. n - 1], &.{});
+@@ -169,9 +174,14 @@ pub fn Auto(comptime A: type, comptime L: type) type {
+                 l.started = if (alone) now else 0;
+                 l.st.alone = alone;
+                 l.copy_n = try x.lookupOf(l, item, depth);
+-                const offer: choice.Offer = .{ .mtp = if (head.has_pending or l.rows > 0) @min(depth, x.mtp_depth) else 0, .dflash = if (l.cold or l.untapped) 0 else @min(depth, 7), .lookup = l.copy_n, .order = l.order };
++                const dtree = x.dflash.facts().tree_nodes > 0;
++                const offer: choice.Offer = .{ .mtp = if (head.has_pending or l.rows > 0) @min(depth, x.mtp_depth) else 0, .dflash = @min(depth, 7), .lookup = l.copy_n, .order = l.order, .dflash_tree = dtree };
+                 var costs = x.costs;
+                 costs.measured = &x.clock;
++                if (!alone) {
++                    const nf: f64 = @floatFromInt(items.len);
++                    costs.dflash_pass = costs.dflash_pass * (1.0 + 0.12 * (nf - 1.0)) / nf;
++                }
+                 const c = l.st.choose(costs, offer);
+                 l.source = c.source;
+                 l.source_was = c.source;
+@@ -185,14 +195,14 @@ pub fn Auto(comptime A: type, comptime L: type) type {
+                 }
+                 @memset(l.held[0..depth], item.pending);
+                 l.count = depth;
+-                try x.feed(l, slot, item.pending, if (c.source == .mtp) l.held[0..c.k] else null);
+-                try x.tapFor(l, item.stream, slot);
++                try x.feed(l, slot, item.pending, if (c.source == .mtp) l.held[0..c.k] else null, alone);
+                 switch (c.source) {
+                     .none, .mtp => {},
+                     .lookup => @memcpy(l.held[0..c.k], l.copy[0..c.k]),
+                     .dflash => {
++                        const tn = x.dflash.facts().tree_nodes;
+                         var b = item;
+-                        b.depth = @intCast(c.k);
++                        b.depth = @intCast(if (tn > 0) @min(depth, if (alone) @min(tn, @as(usize, 7)) else tn) else c.k);
+                         batch[nb] = b;
+                         with[nb] = l;
+                         nb += 1;
+@@ -201,28 +211,16 @@ pub fn Auto(comptime A: type, comptime L: type) type {
+             }
+             if (nb == 0) return;
+             try x.dflash.hold(batch[0..nb]);
+-            var streams: [16]*L.Stream = undefined;
+-            var outs: [16][]u32 = undefined;
+-            for (batch[0..nb], with[0..nb], 0..) |b, l, i| {
+-                streams[i] = b.stream;
+-                outs[i] = l.held[0..b.depth];
+-            }
+-            try x.dflash.held(streams[0..nb], outs[0..nb]);
+-        }
+-        /// This round's forward taps rows only when DFlash2 may draft soon; its context restarts when taps resume.
+-        fn tapFor(x: *Self, l: *Lane, s: *L.Stream, slot: *A.Engine.Slot) !void {
+-            const want = l.st.wants(.dflash, tap_lead);
+-            if (want and l.cold) {
+-                x.dflash.release(s);
+-                try x.dflash.open(s);
+-                l.cold = false;
++            if (x.dflash.facts().tree_nodes == 0) {
++                var streams: [16]*L.Stream = undefined;
++                var outs: [16][]u32 = undefined;
++                for (batch[0..nb], with[0..nb], 0..) |b, l, i| {
++                    streams[i] = b.stream;
++                    outs[i] = l.held[0..b.depth];
++                }
++                try x.dflash.held(streams[0..nb], outs[0..nb]);
+             }
+-            if (!want) l.cold = true;
+-            l.untapped = !want;
+-            slot.taps_off = !want;
+         }
+-        /// Rounds of taps DFlash2's restarted context gets before a probe drafts from it.
+-        const tap_lead = 6;
+         /// The copy after the stream's context's last n-gram (the context ends with its pending token).
+         fn lookupOf(x: *Self, l: *Lane, item: dr.Hold, depth: usize) !usize {
+             const ctx = item.tokens;
+@@ -243,8 +241,34 @@ pub fn Auto(comptime A: type, comptime L: type) type {
+                 l.offered_was = l.offered;
+             }
+         }
++        fn treeFn(p: *anyopaque, s: *L.Stream, gpa: std.mem.Allocator) !?L.stream.Held {
++            const x = self(p);
++            const l = x.lanes.getPtr(s) orelse return null;
++            if (l.source == .mtp and l.mtp_out.len > 0) {
++                const n = l.mtp_out.len;
++                const toks = try gpa.dupe(u32, l.mtp_out.tokens[0..n]);
++                errdefer gpa.free(toks);
++                const pars = try gpa.dupe(i32, l.mtp_out.parents[0..n]);
++                l.offered = n;
++                l.offered_was = @min(n, l.k);
++                return .{ .count = @intCast(n), .tokens = toks, .parents = pars };
++            }
++            if (l.source != .dflash) return null;
++            const t = try x.dflash.tree(s, gpa) orelse return null;
++            l.offered = t.count;
++            l.offered_was = @min(l.k, 7);
++            return t;
++        }
+         fn chances(p: *anyopaque, s: *L.Stream, out: []f64) !bool {
+-            const l = self(p).lanes.getPtr(s) orelse return error.DraftStreamUnknown;
++            const x = self(p);
++            const l = x.lanes.getPtr(s) orelse return false;
++            if (l.source == .mtp and l.mtp_out.len > 0) {
++                for (out, 0..) |*v, i| v.* = if (i < l.mtp_out.len) (if (l.st.alone) 1.0 else l.mtp_out.probs[i]) else 0;
++                return true;
++            }
++            if (l.source == .dflash and x.dflash.facts().tree_nodes > 0) {
++                if (try x.dflash.chances(s, out)) return true;
++            }
+             if (l.st.alone) {
+                 for (out, 0..) |*v, i| v.* = if (l.source != .none and i < l.k) 1 else 0;
+                 return true;
+diff --git a/zig/src/families/qwen4/batch_state.zig b/zig/src/families/qwen4/batch_state.zig
+index 4fce560a5..7a710143b 100644
+--- a/zig/src/families/qwen4/batch_state.zig
++++ b/zig/src/families/qwen4/batch_state.zig
+@@ -3,7 +3,7 @@ const std = @import("std");
+ pub fn Batch(comptime S: type) type {
+     return struct {
+         const Self = @This();
+-        pub const Segment = struct { state: *S, tokens: []const u32, images: ?*const @import("image_rows.zig").Rows = null };
++        pub const Segment = struct { state: *S, tokens: []const u32, images: ?*const @import("image_rows.zig").Rows = null, parents: ?[]const i32 = null };
+         items: []const Segment,
+         pub fn segments(b: *const Self) []const Segment {
+             return b.items;
+diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
+index a6777d0f9..dabee7ab0 100644
+--- a/zig/src/families/qwen4/engine.zig
++++ b/zig/src/families/qwen4/engine.zig
+@@ -233,6 +233,13 @@ pub fn Engine(comptime G: type) type {
+             };
+             try batch.begin();
+             if (comptime replay_ok) for (items, 0..) |item, i| if (want_replay[i]) try item.state.beginReplay();
++            for (items, 0..) |item, i| if (item.parents) |parents| {
++                const non_chain = try item.state.setTree(parents);
++                if (non_chain) {
++                    const ok = (comptime replay_ok and @hasDecl(G, "canTreeVerify")) and want_replay[i] and e.gpu.canTreeVerify();
++                    if (!ok) return error.Qwen4TreeUnsupported;
++                }
++            };
+             var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .splices = splices.items, .taps = if (e.taps.active()) taps[0..items.len] else &.{}, .tap_layers = e.taps.layers, .tap_width = e.taps.rowBytes() / 2, .readout = if (last_only) lasts else &.{} };
+             // A prompt pass's rows take the prompt path at every width; windows and decode rows never do.
+             if (comptime @hasField(G, "prompt")) {
+@@ -263,6 +270,11 @@ pub fn Engine(comptime G: type) type {
+         pub fn keep(e: *Self, slot: *Slot, count: usize) !void {
+             if (!e.healthy()) return error.Qwen4EngineFailed;
+             _ = try e.own(&slot.state);
++            if (slot.state.is_tree and count <= 16) {
++                var prefix: [16]u32 = undefined;
++                for (0..count) |i| prefix[i] = @intCast(i);
++                return e.keepPath(slot, prefix[0..count]);
++            }
+             const all = count == slot.state.rows;
+             slot.state.keep(count) catch |err| {
+                 e.fail();
+@@ -270,6 +282,65 @@ pub fn Engine(comptime G: type) type {
+             };
+             if (!all) slot.has_logits = false;
+         }
++        pub fn keepPath(e: *Self, slot: *Slot, path: []const u32) !void {
++            var slots = [_]*Slot{slot};
++            var paths = [_][]const u32{path};
++            return e.keepPaths(&slots, &paths);
++        }
++        /// Batches compactKv across all tree slots in one GPU command buffer, then updates every slot's state.
++        pub fn keepPaths(e: *Self, slots: []const *Slot, paths: []const []const u32) !void {
++            if (!e.healthy()) return error.Qwen4EngineFailed;
++            if (slots.len != paths.len) return error.Qwen4VerifyShape;
++            for (slots) |slot| _ = try e.own(&slot.state);
++            var opened = false;
++            errdefer if (opened) {
++                e.fail();
++                e.gpu.discard();
++            };
++            if (comptime @hasDecl(G, "compactKv")) for (slots, paths) |slot, path| {
++                if (!slot.state.is_tree or path.len == 0) continue;
++                const base_pos = slot.state.base_pos;
++                var nonprefix = false;
++                for (path, 0..) |r, i| if (r != i) {
++                    nonprefix = true;
++                    break;
++                };
++                const need_pool = (base_pos + path.len) / e.c.index_ratio > base_pos / e.c.index_ratio;
++                const need_head = nonprefix and slot.head != null and slot.head.?.rows_n >= path.len;
++                if (!nonprefix and !need_pool and !need_head) continue;
++                if (!opened) {
++                    e.gpu.begin() catch |err| {
++                        e.fail();
++                        return err;
++                    };
++                    opened = true;
++                }
++                try e.gpu.compactKv(&e.model, &slot.state, base_pos, path, nonprefix);
++                if (need_head) {
++                    const head = &slot.head.?;
++                    const w = e.c.wide() * 2;
++                    for (path, 0..) |r, i| if (r != i) try e.backend.copy(head.buffer, head.rowsOffset() + i * w, head.buffer, head.rowsOffset() + r * w, w);
++                    head.rows_n = path.len;
++                }
++            };
++            if (opened) {
++                try e.gpu.submit();
++                opened = false;
++            }
++            for (slots, paths) |slot, path| {
++                var nonprefix = false;
++                for (path, 0..) |r, i| if (r != i) {
++                    nonprefix = true;
++                    break;
++                };
++                const all = path.len == slot.state.rows and !nonprefix;
++                slot.state.keepPath(path) catch |err| {
++                    e.fail();
++                    return err;
++                };
++                if (!all) slot.has_logits = false;
++            }
++        }
+         /// Releasing a stream retains its stable allocation for another request; teardown alone frees device storage.
+         pub fn release(e: *Self, slot: *Slot) !void {
+             _ = try e.own(&slot.state);
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index 444e4ff11..ae37576c9 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -359,10 +359,10 @@ pub fn Ops(comptime G: type) type {
+             if (@hasDecl(@TypeOf(state.*), "segments")) {
+                 var off: usize = 0;
+                 for (state.segments()) |seg| {
+-                    try o.lexicalRows(w, seg.state.history(), seg.tokens, embedding, off);
++                    try o.lexicalRows(w, seg.state, seg.tokens, embedding, off);
+                     off += seg.tokens.len;
+                 }
+-            } else try o.lexicalRows(w, state.history(), tokens, embedding, 0);
++            } else try o.lexicalRows(w, state, tokens, embedding, 0);
+             try o.note(layer, "ple", "embedding", embedding);
+             const projections = if (o.units()) try o.packUnits(embedding, &.{}, &.{ w.key, w.value }, .bf16) else try o.pack(embedding, &.{ w.key, w.value });
+             try o.note(layer, "ple", "projections", projections);
+@@ -386,7 +386,8 @@ pub fn Ops(comptime G: type) type {
+             try o.note(layer, "ple", "residual", h);
+             return h;
+         }
+-        fn lexicalRows(o: *Self, w: Model.Ple, history: []const u32, tokens: []const u32, embedding: Tensor, offset: usize) !void {
++        fn lexicalRows(o: *Self, w: Model.Ple, state: anytype, tokens: []const u32, embedding: Tensor, offset: usize) !void {
++            const history = state.history();
+             const c = o.model.c;
+             const heads = (c.ngram - 1) * c.ngram_heads;
+             const width = c.ple_dim / heads;
+@@ -394,15 +395,33 @@ pub fn Ops(comptime G: type) type {
+             defer o.host.free(ids);
+             const tail = try o.host.alloc(u32, c.ngram - 1);
+             defer o.host.free(tail);
+-            @memset(tail, @intCast(c.ple_eos));
+-            const kept = @min(tail.len, history.len);
+-            @memcpy(tail[tail.len - kept ..], history[history.len - kept ..]);
+             // Every row's lookups staged on the host, then one write (one staging buffer and copy) for the segment.
+             const rows = try o.host.alloc(u16, tokens.len * c.ple_dim);
+             defer o.host.free(rows);
+-            for (tokens, 0..) |token, r| {
+-                try w.policy.step(tail, token, ids);
+-                for (ids, 0..) |id, j| try o.model.weights.lookup(w.table, id, rows[r * c.ple_dim + j * width ..][0..width], o.problem);
++            if (@hasField(@TypeOf(state.*), "is_tree") and state.is_tree) {
++                for (tokens, 0..) |token, r| {
++                    const depth: usize = state.tree_depth[r];
++                    const anc = state.tree_anc[r * 16 ..][0..16];
++                    for (0..tail.len) |k| {
++                        const back = tail.len - k;
++                        tail[k] = if (depth >= back)
++                            tokens[@intCast(anc[depth - back])]
++                        else if (back - depth <= history.len)
++                            history[history.len - (back - depth)]
++                        else
++                            @intCast(c.ple_eos);
++                    }
++                    try w.policy.step(tail, token, ids);
++                    for (ids, 0..) |id, j| try o.model.weights.lookup(w.table, id, rows[r * c.ple_dim + j * width ..][0..width], o.problem);
++                }
++            } else {
++                @memset(tail, @intCast(c.ple_eos));
++                const kept = @min(tail.len, history.len);
++                @memcpy(tail[tail.len - kept ..], history[history.len - kept ..]);
++                for (tokens, 0..) |token, r| {
++                    try w.policy.step(tail, token, ids);
++                    for (ids, 0..) |id, j| try o.model.weights.lookup(w.table, id, rows[r * c.ple_dim + j * width ..][0..width], o.problem);
++                }
+             }
+             try o.scratch.backend.write(embedding.buffer, embedding.offset + offset * c.ple_dim * 2, std.mem.sliceAsBytes(rows));
+         }
+diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
+index 697827312..1a8c21a36 100644
+--- a/zig/src/families/qwen4/lanes_adapter.zig
++++ b/zig/src/families/qwen4/lanes_adapter.zig
+@@ -19,7 +19,7 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+         pub const Engine = E;
+         pub const Stream = L.Stream;
+         pub const Snap = @import("snapshot.zig").Snapshot(B);
+-        pub const Lane = struct { stream: ?*L.Stream = null, slot: ?*E.Slot = null, filled: usize = 0, handle: u64 = 0, value: ?u32 = null, images: ?image_rows.Rows = null, held: [16]u32 = undefined, held_n: u32 = 0 };
++        pub const Lane = struct { stream: ?*L.Stream = null, slot: ?*E.Slot = null, filled: usize = 0, handle: u64 = 0, value: ?u32 = null, images: ?image_rows.Rows = null, held: [16]u32 = undefined, held_parents: [16]i32 = @splat(-1), held_probs: [16]f64 = @splat(1), held_n: u32 = 0, has_probs: bool = false, is_tree: bool = false };
+         a: std.mem.Allocator,
+         e: *E,
+         d: *D,
+@@ -50,7 +50,7 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+             return .{ .exact_width = @intCast(l.e.o.window), .hidden_rows = true, .batch_rows = @intCast(l.e.plan.verify), .max_streams = @intCast(l.lanes.len), .streams_exact = true, .copy_drafts = true };
+         }
+         pub fn backend(l: *Self) be.Backend {
+-            return .{ .ptr = l, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = held, .release = release, .reports_fill = true, .prepare_features = if (taps) prepareFeatures else null, .features = if (taps) features else null, .prefill_features = if (taps) prefillFeatures else null }, .penalties = penalizes };
++            return .{ .ptr = l, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = if (@hasDecl(E.Gpu, "mtpArgmaxProb")) probabilities else null, .tree = if (@hasDecl(E.Gpu, "mtpTopkProb")) treeFn else null, .held = held, .release = release, .reports_fill = true, .prepare_features = if (taps) prepareFeatures else null, .features = if (taps) features else null, .prefill_features = if (taps) prefillFeatures else null }, .penalties = penalizes };
+         }
+         fn self(p: *anyopaque) *Self {
+             return @ptrCast(@alignCast(p));
+@@ -281,16 +281,29 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+                 for (w.tokens) |token| if (token >= l.e.c.vocab) return error.TokenOutOfRange;
+                 if (w.early or w.held > lane.held_n or (w.held != 0 and w.tokens.len != 0)) return error.Qwen4NoDraftHead;
+                 if (n > l.e.o.window or n > tokens.len - count or w.positions.len != n or result.sampled.len != n or result.drafts.len != n - 1 or result.rows.len != 0) return error.Qwen4VerifyShape;
++                var depths: [16]u8 = undefined;
+                 if (w.parents) |parents| {
+-                    if (parents.len != n) return error.Qwen4VerifyShape;
+-                    for (parents, 0..) |parent, r| if (parent != @as(i32, @intCast(r)) - 1) return error.Qwen4TreeUnsupported;
++                    if (parents.len != n or n > depths.len) return error.Qwen4VerifyShape;
++                    if (parents[0] != -1) return error.Qwen4TreeUnsupported;
++                    var non_chain = false;
++                    for (parents, 0..) |parent, r| {
++                        if (r > 0 and (parent < 0 or parent >= @as(i32, @intCast(r)))) return error.Qwen4TreeUnsupported;
++                        if (parent != @as(i32, @intCast(r)) - 1) non_chain = true;
++                        depths[r] = if (r == 0) 0 else depths[@intCast(parent)] + 1;
++                    }
++                    if (non_chain) {
++                        const ok = (comptime @hasDecl(E.Gpu, "canTreeVerify")) and l.e.gpu.canTreeVerify() and n >= 2 and n <= 16;
++                        if (!ok) return error.Qwen4TreeUnsupported;
++                    }
++                    for (w.positions, 0..) |pos, r| if (pos != state.pos + depths[r] + 1) return error.Qwen4DrawPosition;
++                } else {
++                    for (w.positions, 0..) |pos, r| if (pos != state.pos + r + 1) return error.Qwen4DrawPosition;
+                 }
+-                for (w.positions, 0..) |pos, r| if (pos != lane.slot.?.state.pos + r + 1) return error.Qwen4DrawPosition;
+                 try @import("draw_inputs.zig").check(l.e.c.vocab, w.positions, w.stream.sampling, w.masks);
+                 tokens[count] = w.pending;
+                 @memcpy(tokens[count + 1 ..][0..w.held], lane.held[0..w.held]);
+                 @memcpy(tokens[count + 1 + w.held ..][0..w.tokens.len], w.tokens);
+-                segments[i] = .{ .state = &lane.slot.?.state, .tokens = tokens[count..][0..n] };
++                segments[i] = .{ .state = state, .tokens = tokens[count..][0..n], .parents = w.parents };
+                 count += n;
+             }
+             const Draw = struct {
+@@ -333,10 +346,21 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+             if (windows.len != paths.len) return error.Qwen4VerifyShape;
+             for (windows, paths) |w, path| {
+                 if (path.len > w.rows()) return error.Qwen4KeepPath;
+-                for (path, 0..) |row, i| if (row != i) return error.Qwen4KeepPath;
++                for (path, 0..) |row, i| {
++                    if (row >= w.rows()) return error.Qwen4KeepPath;
++                    if (i == 0) {
++                        if (row != 0) return error.Qwen4KeepPath;
++                    } else {
++                        const par: i32 = if (w.parents) |ps| ps[row] else @as(i32, @intCast(row)) - 1;
++                        if (par != @as(i32, @intCast(path[i - 1]))) return error.Qwen4KeepPath;
++                    }
++                }
+                 _ = try l.find(w.stream);
+             }
+-            for (windows, paths) |w, path| try l.e.keep((try l.find(w.stream)).slot.?, path.len);
++            var slots: [128]*E.Slot = undefined;
++            if (windows.len > slots.len) return error.Qwen4VerifyShape;
++            for (windows, 0..) |w, i| slots[i] = (try l.find(w.stream)).slot.?;
++            try l.e.keepPaths(slots[0..windows.len], paths);
+         }
+         /// The MTP head absorbs each stream's kept rows and holds its drafts; without a head a request may not draft.
+         fn draft(p: *anyopaque, requests: []const be.DraftRequest) !void {
+@@ -355,12 +379,45 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+                     break :blk one[0..];
+                 } else r.follow;
+                 lane.held_n = 0;
++                lane.has_probs = false;
++                lane.is_tree = false;
+                 const slot = lane.slot.?;
+                 if (r.rows != null) slot.head.?.has_pending = false; // a window's kept rows follow the head's own
+-                try @import("mtp_serve.zig").step(l.e, l.draftDrawer(), slot, if (r.rows != null) follow.len else 0, follow, lane.held[0..r.depth]);
++                const want_tree = comptime @hasDecl(E.Gpu, "mtpTopkProb") and @hasDecl(E.Gpu, "canTreeVerify");
++                if (want_tree and r.depth >= 2 and requests.len == 1 and l.e.gpu.hasUnits() and l.e.gpu.canTreeVerify() and @import("mtp_tree.zig").enabled()) {
++                    const tr = try @import("mtp_tree.zig").stepTree(l.e, l.draftDrawer(), slot, if (r.rows != null) follow.len else 0, follow, r.depth, r.depth);
++                    @memcpy(lane.held[0..tr.len], tr.tokens[0..tr.len]);
++                    @memcpy(lane.held_parents[0..tr.len], tr.parents[0..tr.len]);
++                    @memcpy(lane.held_probs[0..tr.len], tr.probs[0..tr.len]);
++                    lane.held_n = @intCast(tr.len);
++                    lane.has_probs = tr.len > 0;
++                    lane.is_tree = tr.len > 0;
++                    continue;
++                }
++                const want_p = comptime @hasDecl(E.Gpu, "mtpArgmaxProb");
++                var f32_probs: [16]f32 = @splat(1);
++                const ps: ?[]f32 = if (want_p and r.depth > 0 and l.e.gpu.hasUnits()) f32_probs[0..r.depth] else null;
++                try @import("mtp_serve.zig").stepProbs(l.e, l.draftDrawer(), slot, if (r.rows != null) follow.len else 0, follow, lane.held[0..r.depth], ps);
++                if (ps) |s| try L.mtp_policy.cumulative(s, lane.held_probs[0..r.depth]);
+                 lane.held_n = r.depth;
++                lane.has_probs = ps != null;
+             }
+         }
++        fn probabilities(p: *anyopaque, s: *L.Stream, out: []f64) !bool {
++            const lane = try self(p).find(s);
++            if (!lane.has_probs or out.len > lane.held_n) return false;
++            @memcpy(out, lane.held_probs[0..out.len]);
++            return true;
++        }
++        fn treeFn(p: *anyopaque, s: *L.Stream, gpa: std.mem.Allocator) !?L.stream.Held {
++            const lane = try self(p).find(s);
++            if (!lane.is_tree or lane.held_n == 0) return null;
++            const n: usize = lane.held_n;
++            const toks = try gpa.dupe(u32, lane.held[0..n]);
++            errdefer gpa.free(toks);
++            const pars = try gpa.dupe(i32, lane.held_parents[0..n]);
++            return .{ .count = lane.held_n, .tokens = toks, .parents = pars };
++        }
+         fn held(p: *anyopaque, s: *L.Stream, out: []u32) !void {
+             const lane = try self(p).find(s);
+             if (out.len > lane.held_n) return error.Qwen4NoDraftHead;
+diff --git a/zig/src/families/qwen4/metal_attention.zig b/zig/src/families/qwen4/metal_attention.zig
+index 26b6ff813..50fa857d3 100644
+--- a/zig/src/families/qwen4/metal_attention.zig
++++ b/zig/src/families/qwen4/metal_attention.zig
+@@ -28,10 +28,67 @@ const copy_rows =
+ const copy_min_rows = 16;
+ const Verify = @import("metal_attention_verify.zig");
+ const Prefill = @import("metal_attention_prefill.zig");
++/// Branch-specific block pooling + scoring for tree verify at sparse lengths (>= top * ratio).
++const tree_pool_score_body =
++    \\[[kernel, max_total_threads_per_threadgroup(128)]]
++    \\void q4_tree_pool_score(
++    \\    const device bfloat* RAW [[buffer(0)]], const device bfloat* Q [[buffer(1)]],
++    \\    const device float* W [[buffer(2)]], const constant float* eps [[buffer(3)]],
++    \\    const constant float* LOG2BASE [[buffer(4)]], const constant int32_t* POOL_POS [[buffer(5)]],
++    \\    const constant int32_t* COMPLETE [[buffer(6)]], const constant int32_t* TREE_ANC [[buffer(7)]],
++    \\    constant int4& INFO [[buffer(8)]], device float* SC [[buffer(9)]],
++    \\    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
++    \\    uint d [[thread_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
++    \\  constexpr int DI = 128;
++    \\  const int j = int(tg.y), r = int(tg.z), base_pos = INFO.x, b = INFO.y + j;
++    \\  const int complete = COMPLETE[r];
++    \\  if (complete <= TREE_TOP || b >= complete) return;
++    \\  threadgroup float part[DI / 32], normed[DI];
++    \\  threadgroup bfloat pooled[DI];
++    \\  float m = 0.0f;
++    \\  for (int k = 0; k < RATIO; k++) {
++    \\    const int pos = RATIO * b + k;
++    \\    const int phys = pos < base_pos ? pos : base_pos + TREE_ANC[r * 16 + (pos - base_pos)];
++    \\    const float v = float(RAW[size_t(phys) * DI + d]);
++    \\    m = k == 0 ? v : m + v;
++    \\  }
++    \\  const float x = float(bfloat(m / float(RATIO)));
++    \\  const float ss = simd_sum(x * x);
++    \\  if (lane == 0) part[sg] = ss;
++    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
++    \\  float total = 0.0f;
++    \\  for (int k = 0; k < DI / 32; k++) total += part[k];
++    \\  const float inv = metal::rsqrt(total / float(DI) + eps[0]);
++    \\  normed[d] = float(bfloat((x * inv) * W[d]));
++    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
++    \\  float out = normed[d];
++    \\  if (int(d) < TREE_RD) {
++    \\    const int hr = TREE_RD / 2, i = int(d) % hr;
++    \\    const TF_RotaryScalar cs = tf_rotary_scalar(i, POOL_POS[j * 3 + q4_axis(i)], LOG2BASE);
++    \\    out = int(d) < hr ? normed[d] * cs.co - normed[d + hr] * cs.si : normed[d - hr] * cs.si + normed[d] * cs.co;
++    \\  }
++    \\  pooled[d] = bfloat(out);
++    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
++    \\  if (sg == 0) {
++    \\    constexpr int PER = DI / 32;
++    \\    float p[PER];
++    \\    for (int i = 0; i < PER; i++) p[i] = float(pooled[lane * PER + i]);
++    \\    float s = 0.0f;
++    \\    for (int h = 0; h < TREE_HI; h++) {
++    \\      const device bfloat* qh = Q + (r * TREE_HI + h) * DI + lane * PER;
++    \\      float dot = 0.0f;
++    \\      for (int i = 0; i < PER; i++) dot = fma(float(qh[i]), p[i], dot);
++    \\      s += metal::max(simd_sum(dot), 0.0f);
++    \\    }
++    \\    if (lane == 0) SC[size_t(r) * INFO.z + b] = s / metal::precise::sqrt(float(DI));
++    \\  }
++    \\}
++;
+ pub fn Kernels(comptime metal: type) type {
+     return struct {
+         const Self = @This();
+         pub const View = struct { buffer: metal.Buffer, offset: usize = 0, len: usize };
++        pub const Tree = struct { base: usize, depth: []const u8, anc: *const [16 * 16]i32 };
+         pub const names = generation.names;
+         device: metal.Device,
+         geometry: qsa.Geometry,
+@@ -40,6 +97,9 @@ pub fn Kernels(comptime metal: type) type {
+         copy: ?metal.Pipeline = null,
+         verify: ?metal.Pipeline = null,
+         verify_merge: ?metal.Pipeline = null,
++        verify_tree: ?metal.Pipeline = null,
++        verify_tree_merge: ?metal.Pipeline = null,
++        tree_pool_score: ?metal.Pipeline = null,
+         /// One-row parts that merge each head in its last part (TF_QWEN4_FUSE bit 64), and their zeroed counters.
+         parts_merge: ?metal.Pipeline = null,
+         /// One-row scores whose last group selects (TF_QWEN4_FUSE bit 128); its counter is merge_counts' last word.
+@@ -59,7 +119,9 @@ pub fn Kernels(comptime metal: type) type {
+             const pw = try Pw.source(a, @embedFile("../../../kernels/metal/core/weight_only.h"), @embedFile("../../../kernels/metal/core/hc_activation.h"), @embedFile("../../../kernels/metal/core/hc_pointwise.metal"), false);
+             defer a.free(pw);
+             const prelude = pw[0 .. std.mem.indexOf(u8, pw, "struct TfHcPointwise") orelse return error.Qwen4AttentionFusedSource];
+-            const text = try std.mem.concat(a, u8, &.{ generated, "\n", copy_rows, "\n", prelude, "\n", fused, "\n", select });
++            const tree_defs = try std.fmt.allocPrint(a, "constant constexpr int TREE_HI = {d}, TREE_RD = {d}, TREE_TOP = {d};\n", .{ g.index_heads, g.rotary, g.top });
++            defer a.free(tree_defs);
++            const text = try std.mem.concat(a, u8, &.{ generated, "\n", copy_rows, "\n", tree_defs, tree_pool_score_body, "\n", prelude, "\n", fused, "\n", select });
+             defer a.free(text);
+             const lib = try metal.Library.fromSource(device, text, metal.CompileOptions.mlx());
+             defer lib.deinit();
+@@ -72,7 +134,9 @@ pub fn Kernels(comptime metal: type) type {
+                 if (out.pipes[i].maxThreads() < n or out.pipes[i].simdWidth() != 32) return error.Qwen4AttentionThreads;
+             }
+             out.copy = metal.Pipeline.init(device, lib, "q4_copy_rows", false) catch null; // blits a row without it
++            out.tree_pool_score = metal.Pipeline.init(device, lib, "q4_tree_pool_score", false) catch null;
+             out.verify = Verify.load(metal, a, device, g) catch null; // likewise
++            out.verify_tree = Verify.loadTree(metal, a, device, g) catch null;
+             const fuse = @import("sys").environment.read(u32, "TF_QWEN4_FUSE", ~@as(u32, 0)) catch ~@as(u32, 0);
+             if (comptime @hasDecl(metal.Device, "buffer")) if (fuse & (64 | 128) != 0 and g.heads < Fused.counter_words) {
+                 if (fuse & 64 != 0) {
+@@ -80,6 +144,7 @@ pub fn Kernels(comptime metal: type) type {
+                     out.parts_merge = pipe;
+                     if (pipe.maxThreads() < 256 or pipe.simdWidth() != 32) return error.Qwen4AttentionThreads;
+                     out.verify_merge = Verify.loadMerged(metal, a, device, g, prelude) catch null;
++                    out.verify_tree_merge = Verify.loadMergedTree(metal, a, device, g, prelude) catch null;
+                 }
+                 if (fuse & 128 != 0) {
+                     const pipe = try metal.Pipeline.init(device, lib, Fused.select_name, false);
+@@ -99,6 +164,9 @@ pub fn Kernels(comptime metal: type) type {
+             if (k.copy) |pipe| pipe.deinit();
+             if (k.verify) |pipe| pipe.deinit();
+             if (k.verify_merge) |pipe| pipe.deinit();
++            if (k.verify_tree) |pipe| pipe.deinit();
++            if (k.verify_tree_merge) |pipe| pipe.deinit();
++            if (k.tree_pool_score) |pipe| pipe.deinit();
+             if (k.parts_merge) |pipe| pipe.deinit();
+             if (k.scores_select) |pipe| pipe.deinit();
+             if (comptime @hasDecl(metal.Buffer, "deinit")) if (k.merge_counts) |b| b.deinit();
+@@ -117,11 +185,32 @@ pub fn Kernels(comptime metal: type) type {
+         }
+         /// The gated output y (bf16, rows x heads x 256) and hc_pointwise's rounding, for the one-row fused merge.
+         pub const Gate = struct { y: View, round: i32 };
++        /// Pools `pool_count` completed index blocks starting at `first_pool` (after tree KV compaction).
++        pub fn encodePool(k: *const Self, session: anytype, raw_idx: View, ikn: View, rope_buf: View, pooled: View, first_pool: usize, pool_count: usize, eps: f32, rope: anytype) !void {
++            if (pool_count == 0) return;
++            var pool: [1 + 3 * 130]i32 = undefined;
++            if (pool_count > 130) return error.Qwen4AttentionShape;
++            pool[0] = @intCast(first_pool);
++            for (0..pool_count) |j| @memcpy(pool[1 + 3 * j ..][0..3], &rope.position((first_pool + j) * k.geometry.ratio));
++            const e = try session.encoder();
++            e.setPipeline(k.pipes[1]);
++            bind(e, &.{ raw_idx, ikn, rope_buf }, &.{ 0, 2, 4 });
++            ints(e, pool[0 .. 1 + 3 * pool_count], 1);
++            e.setBytes(std.mem.asBytes(&eps), 3);
++            e.setBuffer(pooled.buffer, pooled.offset + first_pool * k.geometry.index_dim * 2, 5);
++            e.dispatchGroups(metal.Size.of(1, pool_count, 1), metal.Size.of(128, 1, 1));
++            e.barrier();
++        }
+         /// encode (`prompt`: a prompt pass's rows); true when the one-row merge gated into `gate.y` (v[17] unwritten).
+         pub fn encodeGated(k: *const Self, session: anytype, p: qsa.Call, v: [18]View, rope: anytype, gate: ?Gate, prompt: bool) !bool {
++            return k.encodeGatedTree(session, p, v, rope, gate, prompt, null);
++        }
++        pub fn encodeGatedTree(k: *const Self, session: anytype, p: qsa.Call, v: [18]View, rope: anytype, gate: ?Gate, prompt: bool, tree: ?Tree) !bool {
+             const g = k.geometry;
+             const z = try sizes(g, p);
+-            const plan = try Plan.init(g, p);
++            const plan = if (tree) |tr| try Plan.initTree(g, p, tr.base, tr.depth) else try Plan.init(g, p);
++            const tree_ok = p.rows >= 1 and p.rows <= Verify.max_rows and g.kv > 0 and g.heads % g.kv == 0 and (g.heads / g.kv) % Verify.heads == 0;
++            if (tree != null and (!tree_ok or k.verify_tree == null or k.tree_pool_score == null)) return error.Qwen4TreeUnsupported;
+             // All range, context and alias admission precedes the first encoder or cache write.
+             if (session.queue.deviceId() != k.device.id) return error.Qwen4AttentionContext;
+             var ranges: [18]wo.Range = undefined;
+@@ -140,7 +229,7 @@ pub fn Kernels(comptime metal: type) type {
+                 if (if (x.address <= y.address) y.address - x.address < x.len else x.address - y.address < y.len) return error.Qwen4AttentionAlias;
+             };
+             var pos3: [3 * 128]i32 = undefined;
+-            for (0..p.rows) |r| @memcpy(pos3[3 * r ..][0..3], &rope.position(p.start + r));
++            for (0..p.rows) |r| @memcpy(pos3[3 * r ..][0..3], &rope.position(if (tree) |tr| tr.base + tr.depth[r] else p.start + r));
+             var pool: [1 + 3 * 130]i32 = undefined;
+             if (plan.pool_count > pool.len / 3) return error.Qwen4AttentionShape;
+             pool[0] = @intCast(plan.first_pool);
+@@ -198,9 +287,15 @@ pub fn Kernels(comptime metal: type) type {
+             // Groups past the rows' complete blocks score nothing: the grid stops there, not at the allocated context.
+             const filled: usize = @intCast(@max(1, std.mem.max(i32, plan.complete[0..p.rows])));
+             const blocks = @min(filled, z.score_stride);
+-            if (plan.sparse[p.rows - 1] == 0) {
++            var any_sparse = false;
++            var max_complete: usize = 0;
++            for (0..p.rows) |r| {
++                if (plan.sparse[r] != 0) any_sparse = true;
++                max_complete = @max(max_complete, @as(usize, @intCast(plan.complete[r])));
++            }
++            if (!any_sparse) {
+                 // Every row has complete <= top: scores and select are no-ops and attn_parts ignores IDS.
+-            } else if (p.rows == 1 and k.scores_select != null) {
++            } else if (p.rows == 1 and k.scores_select != null and tree == null) {
+                 e.setPipeline(k.scores_select.?);
+                 bind(e, &.{ v[13], v[14], v[10], v[12] }, &.{ 0, 4, 5, 7 });
+                 ints(e, &shape, 1);
+@@ -219,6 +314,21 @@ pub fn Kernels(comptime metal: type) type {
+                 ints(e, plan.complete[0..p.rows], 4);
+                 e.dispatchGroups(metal.Size.of((blocks + 7) / 8, (p.rows + 7) / 8, 1), metal.Size.of(256, 1, 1));
+                 e.barrier();
++                if (tree) |tr| if (max_complete > plan.first_pool) {
++                    const extra = max_complete - plan.first_pool;
++                    var tpos: [3 * 16]i32 = undefined;
++                    if (extra > 16) return error.Qwen4AttentionShape;
++                    for (0..extra) |j| @memcpy(tpos[3 * j ..][0..3], &rope.position((plan.first_pool + j) * g.ratio));
++                    e.setPipeline(k.tree_pool_score.?);
++                    bind(e, &.{ v[11], v[10], v[4], v[5], v[13] }, &.{ 0, 1, 2, 4, 9 });
++                    e.setBytes(std.mem.asBytes(&p.eps), 3);
++                    ints(e, tpos[0 .. 3 * extra], 5);
++                    ints(e, plan.complete[0..p.rows], 6);
++                    ints(e, tr.anc, 7);
++                    ints(e, &.{ @intCast(tr.base), @intCast(plan.first_pool), @intCast(z.score_stride), 0 }, 8);
++                    e.dispatchGroups(metal.Size.of(1, extra, p.rows), metal.Size.of(128, 1, 1));
++                    e.barrier();
++                };
+                 e.setPipeline(k.pipes[3]);
+                 bind(e, &.{ v[13], v[14] }, &.{ 0, 4 });
+                 ints(e, &shape, 1);
+@@ -227,17 +337,23 @@ pub fn Kernels(comptime metal: type) type {
+                 e.dispatchGroups(metal.Size.of(p.rows, 1, 1), metal.Size.of(1024, 1, 1));
+                 e.barrier();
+             }
+-            const wide = if (prompt) k.nax else null;
+-            const grouped = if (wide == null and Verify.takes(g, p.rows)) k.verify else null;
+-            const merged_verify = grouped != null and k.verify_merge != null and k.merge_counts != null and p.rows * Verify.groups(g) <= Fused.select_at;
++            const wide = if (prompt and tree == null) k.nax else null;
++            const grouped = if (wide != null) null else if (tree != null) k.verify_tree else if (Verify.takes(g, p.rows)) k.verify else null;
++            const vmerge = if (tree != null) k.verify_tree_merge else k.verify_merge;
++            const merged_verify = grouped != null and vmerge != null and k.merge_counts != null and p.rows * Verify.groups(g) <= Fused.select_at;
+             const merged = merged_verify or (wide == null and grouped == null and p.rows == 1 and k.parts_merge != null);
+-            e.setPipeline(wide orelse if (merged_verify) k.verify_merge.? else if (merged) k.parts_merge.? else grouped orelse k.pipes[4]);
++            e.setPipeline(wide orelse if (merged_verify) vmerge.? else if (merged) k.parts_merge.? else grouped orelse k.pipes[4]);
+             bind(e, &.{ v[6], v[8], v[9], v[14], v[15], v[16] }, &.{ 0, 1, 3, 4, 9, 10 });
+             if (merged) {
+                 e.setBuffer(k.merge_counts.?, 0, 11);
+                 bind(e, &.{ if (gate) |o| o.y else v[17], v[0] }, &.{ 12, 13 });
+                 ints(e, &.{ @intCast(g.projectionWidth()), @intFromBool(gate != null), if (gate) |o| o.round else 0, 0 }, 14);
+             }
++            if (tree) |tr| {
++                ints(e, tr.anc, 15);
++                const tree_base: i32 = @intCast(tr.base);
++                e.setBytes(std.mem.asBytes(&tree_base), 16);
++            }
+             ints(e, &.{ 1, @intCast(g.kv), @intCast(p.capacity), 256 }, 2);
+             ints(e, &.{ @intCast(p.rows), @intCast(try g.ids()) }, 5);
+             ints(e, plan.keys[0..p.rows], 6);
+diff --git a/zig/src/families/qwen4/metal_attention_verify.zig b/zig/src/families/qwen4/metal_attention_verify.zig
+index b602165c3..d60385205 100644
+--- a/zig/src/families/qwen4/metal_attention_verify.zig
++++ b/zig/src/families/qwen4/metal_attention_verify.zig
+@@ -13,10 +13,18 @@ pub fn source(a: std.mem.Allocator, g: qsa.Geometry) ![]u8 {
+     return std.fmt.allocPrint(a, "#include <metal_stdlib>\nusing namespace metal;\nconstant constexpr int H = {d}, KVH = {d}, HG = {d};\n{s}", .{ g.heads, g.kv, heads, body });
+ }
+ 
++pub fn sourceTree(a: std.mem.Allocator, g: qsa.Geometry) ![]u8 {
++    return std.fmt.allocPrint(a, "#define Q4_VERIFY_TREE\n#include <metal_stdlib>\nusing namespace metal;\nconstant constexpr int H = {d}, KVH = {d}, HG = {d};\n{s}", .{ g.heads, g.kv, heads, body });
++}
++
+ pub fn sourceMerged(a: std.mem.Allocator, g: qsa.Geometry, prelude: []const u8) ![]u8 {
+     return std.fmt.allocPrint(a, "#define Q4_VERIFY_MERGE\n{s}\nconstant constexpr int H = {d}, KVH = {d}, HG = {d};\n{s}", .{ prelude, g.heads, g.kv, heads, body });
+ }
+ 
++pub fn sourceMergedTree(a: std.mem.Allocator, g: qsa.Geometry, prelude: []const u8) ![]u8 {
++    return std.fmt.allocPrint(a, "#define Q4_VERIFY_MERGE\n#define Q4_VERIFY_TREE\n{s}\nconstant constexpr int H = {d}, KVH = {d}, HG = {d};\n{s}", .{ prelude, g.heads, g.kv, heads, body });
++}
++
+ pub fn takes(g: qsa.Geometry, rows: usize) bool {
+     return rows >= min_rows and rows <= max_rows and g.kv > 0 and g.heads % g.kv == 0 and (g.heads / g.kv) % heads == 0;
+ }
+@@ -26,23 +34,32 @@ pub fn groups(g: qsa.Geometry) usize {
+     return g.heads / heads;
+ }
+ 
+-/// Null when the library fails to build (the vector parts serve every row then).
+-pub fn load(comptime M: type, a: std.mem.Allocator, device: M.Device, g: qsa.Geometry) !?M.Pipeline {
+-    if (g.kv == 0 or g.heads % g.kv != 0 or (g.heads / g.kv) % heads != 0) return null;
+-    const text = try source(a, g);
++fn compile(comptime M: type, a: std.mem.Allocator, device: M.Device, text: []u8, name: [:0]const u8) ?M.Pipeline {
+     defer a.free(text);
+     const lib = M.Library.fromSource(device, text, M.CompileOptions.mlx()) catch return null;
+     defer lib.deinit();
+-    return M.Pipeline.init(device, lib, "qwen4_attn_parts_heads", false) catch null;
++    return M.Pipeline.init(device, lib, name, false) catch null;
++}
++
++/// Null when the library fails to build (the vector parts serve every row then).
++pub fn load(comptime M: type, a: std.mem.Allocator, device: M.Device, g: qsa.Geometry) !?M.Pipeline {
++    if (g.kv == 0 or g.heads % g.kv != 0 or (g.heads / g.kv) % heads != 0) return null;
++    return compile(M, a, device, try source(a, g), "qwen4_attn_parts_heads");
++}
++
++pub fn loadTree(comptime M: type, a: std.mem.Allocator, device: M.Device, g: qsa.Geometry) !?M.Pipeline {
++    if (g.kv == 0 or g.heads % g.kv != 0 or (g.heads / g.kv) % heads != 0) return null;
++    return compile(M, a, device, try sourceTree(a, g), "qwen4_attn_parts_heads");
+ }
+ 
+ pub fn loadMerged(comptime M: type, a: std.mem.Allocator, device: M.Device, g: qsa.Geometry, prelude: []const u8) !?M.Pipeline {
+     if (g.kv == 0 or g.heads % g.kv != 0 or (g.heads / g.kv) % heads != 0) return null;
+-    const text = try sourceMerged(a, g, prelude);
+-    defer a.free(text);
+-    const lib = M.Library.fromSource(device, text, M.CompileOptions.mlx()) catch return null;
+-    defer lib.deinit();
+-    return M.Pipeline.init(device, lib, "qwen4_attn_parts_heads_merge", false) catch null;
++    return compile(M, a, device, try sourceMerged(a, g, prelude), "qwen4_attn_parts_heads_merge");
++}
++
++pub fn loadMergedTree(comptime M: type, a: std.mem.Allocator, device: M.Device, g: qsa.Geometry, prelude: []const u8) !?M.Pipeline {
++    if (g.kv == 0 or g.heads % g.kv != 0 or (g.heads / g.kv) % heads != 0) return null;
++    return compile(M, a, device, try sourceMergedTree(a, g, prelude), "qwen4_attn_parts_heads_merge");
+ }
+ 
+ test "verify attention parts carry the geometry and group the heads" {
+diff --git a/zig/src/families/qwen4/metal_gdn.zig b/zig/src/families/qwen4/metal_gdn.zig
+index eaac1a8bf..914dd2fe6 100644
+--- a/zig/src/families/qwen4/metal_gdn.zig
++++ b/zig/src/families/qwen4/metal_gdn.zig
+@@ -6,6 +6,16 @@ pub const Control = @import("gdn_control_source.zig").Control;
+ pub fn source(a: std.mem.Allocator, keys: usize, values: usize, gate: gdn.Gate) ![]u8 {
+     return @import("../flashnext/hybrid_sources.zig").Gdn.metal(a, @embedFile("../../../kernels/metal/decode/fn_gdn.metal"), @embedFile("../../../kernels/metal/flashnext/q4_gdn_step_af87f500308a9afb.metal"), keys, values, gate == .sigmoid);
+ }
++pub const chain_tree: [16 * 18]i32 = blk: {
++    var out: [16 * 18]i32 = @splat(0);
++    for (0..16) |r| {
++        out[r * 18] = @as(i32, @intCast(r)) - 1;
++        out[r * 18 + 1] = @intCast(r);
++        for (0..r + 1) |d| out[r * 18 + 2 + d] = @intCast(d);
++    }
++    break :blk out;
++};
++pub const zero_slot: [16]i32 = @splat(0);
+ pub fn Kernels(comptime metal: type) type {
+     return struct {
+         const Self = @This();
+@@ -18,6 +28,8 @@ pub fn Kernels(comptime metal: type) type {
+         replay: ?metal.Pipeline = null,
+         /// A whole prompt forward in one launch a layer (state in registers across rows), then its gated norm.
+         prompt: ?[2]metal.Pipeline = null,
++        /// Deferred replay + tree recurrence with branch checkpoints.
++        replay_tree: ?metal.Pipeline = null,
+         keys: usize,
+         values: usize,
+         gate: gdn.Gate,
+@@ -39,6 +51,7 @@ pub fn Kernels(comptime metal: type) type {
+             if (control == .production) {
+                 out.last = lastOnly(a, device, controlled) catch null; // every row writes without it
+                 out.replay = replayPipe(a, device, controlled) catch null;
++                out.replay_tree = replayTreePipe(a, device, controlled) catch null;
+             }
+             if (control == .production) out.prompt = promptPipes(a, device, controlled, gate) catch null; // pieces serve without it
+             return out;
+@@ -131,12 +144,57 @@ pub fn Kernels(comptime metal: type) type {
+             encoder.dispatchGroups(metal.Size.of((p.rows * p.values + 7) / 8, 1, 1), metal.Size.of(256, 1, 1));
+             encoder.barrier();
+         }
++        pub fn replayTreeSource(a: std.mem.Allocator, text: []const u8) ![]u8 {
++            var arena: std.heap.ArenaAllocator = .init(a);
++            defer arena.deinit();
++            const m = arena.allocator();
++            var s = try swapOnce(m, text, "#define FZ_GDN_REPLAY 0\n#define FZ_GDN_TREE 0", "#define FZ_GDN_REPLAY 1\n#define FZ_GDN_TREE 1");
++            s = try swapOnce(m, s, "\n    device float* S [[buffer(2)]],", "\n    const device float* S [[buffer(2)]],");
++            s = try swapOnce(
++                m,
++                s,
++                "const device int* AR [[buffer(14)]],",
++                "constant int& AR_KEEP [[buffer(14)]], constant ulong& STATE_STRIDE [[buffer(15)]], constant uint& NORM_ROUND [[buffer(16)]], constant uint& CONV_ROUND [[buffer(17)]], device float* SOUT [[buffer(18)]], constant int* KEEP_IDX [[buffer(19)]], constant int* TREE [[buffer(20)]], device float* SO [[buffer(21)]], constant int* TREE_SLOT [[buffer(22)]], constant uint& SAVE_MASK [[buffer(23)]],",
++            );
++            s = try swapOnce(m, s, "const int KEEP = AR[0];", "const int KEEP = AR_KEEP;");
++            s = try swapOnce(m, s, "pk[r][d] = PREV[(r * NV + hv) * DK + d];", "pk[r][d] = PREV[(KEEP_IDX[r] * NV + hv) * DK + d];");
++            s = try swapOnce(m, s, "pv[r][d] = PREV[GDN_RV + (r * NV + hv) * DV + d];", "pv[r][d] = PREV[GDN_RV + (KEEP_IDX[r] * NV + hv) * DV + d];");
++            s = try swapOnce(m, s, "pg[int(t) / 3][int(t) % 3] = ps[((int(t) / 3) * NV + hv) * 4 + int(t) % 3];", "pg[int(t) / 3][int(t) % 3] = ps[(KEEP_IDX[int(t) / 3] * NV + hv) * 4 + int(t) % 3];");
++            s = try swapOnce(m, s, "device float4* SW4 = (device float4*)S;", "device float4* SW4 = (device float4*)SOUT;");
++            s = try swapOnce(m, s, "#if !FZ_GDN_REPLAY\n  device float4* SO4 = (device float4*)SO;\n#endif", "  device float4* SO4 = (device float4*)SO;");
++            s = try swapOnce(
++                m,
++                s,
++                "const float4 v = SO4[((size_t(pr) * NV + hv) * DV + sg * RPS + j) * DK / 4 + lane];",
++                "const float4 v = SO4[size_t(TREE_SLOT[pr]) * (STATE_STRIDE ? STATE_STRIDE / 16 : NV * DV * DK / 4) + ((size_t(hv) * DV + sg * RPS + j) * DK / 4 + lane)];",
++            );
++            s = try swapOnce(
++                m,
++                s,
++                "#if !FZ_GDN_REPLAY\n    for (int j = 0; j < RPS; j++) SO4[size_t(r) * (STATE_STRIDE ? STATE_STRIDE / 16 : NV * DV * DK / 4) + ((size_t(hv) * DV + sg * RPS + j) * DK / 4 + lane)] = float4(state[j][0], state[j][1], state[j][2], state[j][3]);\n#endif",
++                "    if ((SAVE_MASK >> r) & 1u) for (int j = 0; j < RPS; j++) SO4[size_t(TREE_SLOT[r]) * (STATE_STRIDE ? STATE_STRIDE / 16 : NV * DV * DK / 4) + ((size_t(hv) * DV + sg * RPS + j) * DK / 4 + lane)] = float4(state[j][0], state[j][1], state[j][2], state[j][3]);",
++            );
++            return a.dupe(u8, s);
++        }
++        fn replayTreePipe(a: std.mem.Allocator, device: metal.Device, text: []const u8) !metal.Pipeline {
++            const s = try replayTreeSource(a, text);
++            defer a.free(s);
++            const lib = try metal.Library.fromSource(device, s, metal.CompileOptions.mlx());
++            defer lib.deinit();
++            const pipe = try metal.Pipeline.init(device, lib, "qwen4_gdn_chain", false);
++            if (pipe.maxThreads() < 1024 or pipe.simdWidth() != 32) {
++                pipe.deinit();
++                return error.Qwen4GdnThreads;
++            }
++            return pipe;
++        }
+         /// The owner drains its queue before releasing a recurrence used by queued work.
+         pub fn deinit(self: *Self) void {
+             self.pipe.deinit();
+             if (self.last) |p| p.deinit();
+             if (self.replay) |p| p.deinit();
+             if (self.prompt) |ps| for (ps) |p| p.deinit();
++            if (self.replay_tree) |p| p.deinit();
+             self.* = undefined;
+         }
+         pub fn encode(self: *Self, encoder: metal.ComputeEncoder, p: gdn.Params, views: [10]View) !void {
+@@ -174,6 +232,39 @@ pub fn Kernels(comptime metal: type) type {
+             encoder.dispatchGroups(metal.Size.of(p.values, 1, 1), metal.Size.of(1024, 1, 1));
+             encoder.barrier();
+         }
++        /// Replays `keep` rows along `keep_idx` into SOUT, then runs `p.rows` following `tree`.
++        pub fn encodeReplayTree(self: *Self, encoder: metal.ComputeEncoder, p: gdn.Params, keep: usize, keep_idx: *const [16]i32, tree: *const [16 * 18]i32, tree_slot: *const [16]i32, save_mask: u32, views: [13]View) !void {
++            const pipe = self.replay_tree orelse return error.Qwen4GdnShape;
++            if (p.rows > 16 or keep > 16 or p.weight_flags & 3 != 3 or p.keys != self.keys or p.values != self.values or p.gate != self.gate) return error.Qwen4GdnShape;
++            if (encoder.deviceId() != self.device.id) return error.Qwen4GdnContext;
++            encoder.setPipeline(pipe);
++            for (views[0..7], 0..) |view, i| encoder.setBuffer(view.buffer, view.offset, i);
++            encoder.setBytes(std.mem.asBytes(&p.eps), 7);
++            const rows: c_int = @intCast(p.rows);
++            encoder.setBytes(std.mem.asBytes(&rows), 8);
++            encoder.setBuffer(views[7].buffer, views[7].offset, 9);
++            encoder.setBuffer(views[8].buffer, views[8].offset, 10);
++            encoder.setBuffer(views[9].buffer, views[9].offset, 11);
++            const head_offset: c_int = 0;
++            encoder.setBytes(std.mem.asBytes(&head_offset), 12);
++            encoder.setBuffer(views[10].buffer, views[10].offset, 13);
++            const keep_i: c_int = @intCast(keep);
++            encoder.setBytes(std.mem.asBytes(&keep_i), 14);
++            const stride: u64 = @intCast(p.row_stride);
++            encoder.setBytes(std.mem.asBytes(&stride), 15);
++            const norm_round: u32 = if (p.weight_flags & 4 == 0) 1 else 0;
++            encoder.setBytes(std.mem.asBytes(&norm_round), 16);
++            const conv_round: u32 = @intFromBool(p.weight_flags & 8 != 0);
++            encoder.setBytes(std.mem.asBytes(&conv_round), 17);
++            encoder.setBuffer(views[11].buffer, views[11].offset, 18);
++            encoder.setBytes(std.mem.sliceAsBytes(keep_idx), 19);
++            encoder.setBytes(std.mem.sliceAsBytes(tree), 20);
++            encoder.setBuffer(views[12].buffer, views[12].offset, 21);
++            encoder.setBytes(std.mem.sliceAsBytes(tree_slot), 22);
++            encoder.setBytes(std.mem.asBytes(&save_mask), 23);
++            encoder.dispatchGroups(metal.Size.of(p.values, 1, 1), metal.Size.of(1024, 1, 1));
++            encoder.barrier();
++        }
+         pub fn testEncode(self: *Self, encoder: metal.ComputeEncoder, p: gdn.Params, views: [10]View, repeat: u32) !void {
+             return self.encodeWith(self.pipe, encoder, p, views, repeat);
+         }
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index d2bec22a0..ce6ca6b46 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -17,7 +17,8 @@ pub fn Gpu(comptime M: type) type {
+     const Units = @import("metal_units.zig");
+     const Int8 = @import("metal_int8_dense.zig");
+     const Prefill = @import("metal_prefill.zig");
+-    const Gdn = @import("metal_gdn.zig").Kernels(M);
++    const GdnMod = @import("metal_gdn.zig");
++    const Gdn = GdnMod.Kernels(M);
+     const Attention = @import("metal_attention.zig").Kernels(M);
+     const Ple = @import("metal_ple.zig").Kernels(M);
+     const Exl3 = if (@hasDecl(core, "exl3_projection")) @import("metal_exl3.zig").Kernels(M) else void;
+@@ -119,11 +120,13 @@ pub fn Gpu(comptime M: type) type {
+             g.drop();
+         }
+         pub fn begin(g: *Self) !void {
++            if (g.units) |*u| u.resetEncoder();
+             try g.backend.commands.?.begin();
+             if (g.times) |*t| try t.begin(g.backend.commands.?);
+         }
+         pub fn submit(g: *Self) !void {
+             try g.settle();
++            if (g.units) |*u| u.resetEncoder();
+             try g.backend.commands.?.submit();
+             if (g.times) |*t| {
+                 try t.submitted(g.backend.commands.?, g.rows);
+@@ -134,6 +137,7 @@ pub fn Gpu(comptime M: type) type {
+         /// Commits the queued work and opens the next buffer, so the GPU starts while the rest is encoded.
+         pub fn flush(g: *Self) !void {
+             if (g.times) |t| if (t.mode != .step) return; // step mode times the whole forward across its buffers
++            if (g.units) |*u| u.resetEncoder();
+             try g.backend.commands.?.submit();
+             try g.backend.commands.?.begin();
+         }
+@@ -143,6 +147,7 @@ pub fn Gpu(comptime M: type) type {
+         }
+         pub fn discard(g: *Self) void {
+             g.owed = null;
++            if (g.units) |*u| u.resetEncoder();
+             g.backend.commands.?.discard();
+         }
+         fn open(g: *Self) !M.ComputeEncoder {
+@@ -347,6 +352,18 @@ pub fn Gpu(comptime M: type) type {
+             try g.units.?.gatherHost(try g.encoder(), table, table_rows, ids, rep, y);
+             try g.lap("mtp_gather", y.rows, 0, 0);
+         }
++        /// Greedy top-k (1 or 4) ids and fp32 softmax probabilities for MTP chain or tree steps.
++        pub fn mtpArgmaxProb(g: *Self, x: Tensor, out_id: M.Buffer, id_offset: usize, slot: usize) !void {
++            try g.units.?.argmaxProb(try g.encoder(), x, out_id, id_offset, slot);
++            try g.lap("mtp_argmax", x.rows, 0, 0);
++        }
++        pub fn mtpTopkProb(g: *Self, x: Tensor, out_id: M.Buffer, id_offset: usize, slot: usize, topk: usize) !void {
++            try g.units.?.topkProb(try g.encoder(), x, out_id, id_offset, slot, topk);
++            try g.lap("mtp_argmax", x.rows, 0, 0);
++        }
++        pub fn mtpReadProbs(g: *const Self, out: []f32) void {
++            g.units.?.readProbs(out);
++        }
+         /// Two fp16 matrices of one input (x through a, then b, packed from out's column col) in one launch.
+         pub fn unitsF16Pair(g: *Self, a: Model.Matrix, b: Model.Matrix, x: Tensor, out: Tensor, col: usize) !void {
+             if (a.params.format != .f16 or b.params.format != .f16 or a.params.k != b.params.k) return error.Qwen4UnitsMatrix;
+@@ -434,10 +451,16 @@ pub fn Gpu(comptime M: type) type {
+         pub fn canReplayGdn(g: *const Self) bool {
+             return if (g.gdn) |*k| k.replay != null else false;
+         }
++        pub fn canTreeVerify(g: *const Self) bool {
++            const gdn_ok = if (g.gdn) |*k| k.replay_tree != null else true;
++            const attn_ok = if (g.attention) |*k| k.verify_tree != null and k.tree_pool_score != null else true;
++            const ple_ok = if (g.lexical) |*k| k.conv_tree != null else true;
++            return gdn_ok and attn_ok and ple_ok;
++        }
+         /// Commits any deferred GDN replay and conv frame back into frame 0 (before prefill or snapshot capture).
+         pub fn flushGdn(g: *Self, model: *const Model, state: anytype) !void {
+             if (!state.gdnDeferred()) return;
+-            if (state.gdn_pending > 0) for (model.layers, 0..) |layer, i| {
++            if (state.gdn_pending > 0) for (model.layers[0..g.c.layers], 0..) |layer, i| {
+                 const w = switch (layer.mixer) {
+                     .linear => |w| w,
+                     else => continue,
+@@ -447,14 +470,10 @@ pub fn Gpu(comptime M: type) type {
+                 const prev = stateView(Gdn.View, try state.frameView(2 + state.gdn_rec, l.recurrent));
+                 const s_out = stateView(Gdn.View, try state.frameView(0, l.recurrent));
+                 const p: @import("cuda_gdn.zig").Params = .{ .rows = 0, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .row_stride = state.layout.state_bytes, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16) };
+-                try g.gdn.?.encodeReplay(try g.encoder(), p, state.gdn_pending, .{
+-                    s_in,                         s_in,                  s_in,
+-                    raw(Gdn.View, w.conv),        raw(Gdn.View, w.alog), raw(Gdn.View, w.dt),
+-                    raw(Gdn.View, w.norm.buffer), s_in,                  s_in,
+-                    prev,                         s_in,                  s_out,
+-                });
++                const vs: [12]Gdn.View = .{ s_in, s_in, s_in, raw(Gdn.View, w.conv), raw(Gdn.View, w.alog), raw(Gdn.View, w.dt), raw(Gdn.View, w.norm.buffer), s_in, s_in, prev, s_in, s_out };
++                if (state.gdn_keep_nonprefix) try g.gdn.?.encodeReplayTree(try g.encoder(), p, state.gdn_pending, &state.gdn_keep_path, &GdnMod.chain_tree, &GdnMod.zero_slot, 0, vs ++ .{s_out}) else try g.gdn.?.encodeReplay(try g.encoder(), p, state.gdn_pending, vs);
+             };
+-            if (state.gdn_pending == 0 and state.gdn_cur != 0) for (model.layers, 0..) |layer, i| {
++            if (state.gdn_pending == 0 and state.gdn_cur != 0) for (model.layers[0..g.c.layers], 0..) |layer, i| {
+                 if (layer.mixer != .linear) continue;
+                 const l = state.layout.layers[i];
+                 const src = try state.frameView(state.gdn_cur, l.recurrent);
+@@ -476,14 +495,18 @@ pub fn Gpu(comptime M: type) type {
+             const l = state.layout.layers[layer];
+             if (state.gdn_replayed) {
+                 const p: @import("cuda_gdn.zig").Params = .{ .rows = x.rows, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .row_stride = state.layout.state_bytes, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16) };
+-                try g.gdn.?.encodeReplay(try g.encoder(), p, state.gdn_pending, .{
++                const vs: [12]Gdn.View = .{
+                     try view(Gdn.View, x),                                                          stateView(Gdn.View, try state.frameView(state.conv_frame, l.conv)),
+                     stateView(Gdn.View, try state.frameView(state.gdn_cur, l.recurrent)),           raw(Gdn.View, w.conv),
+                     raw(Gdn.View, w.alog),                                                          raw(Gdn.View, w.dt),
+                     raw(Gdn.View, w.norm.buffer),                                                   try view(Gdn.View, y),
+                     stateView(Gdn.View, try state.convSpan(x.rows, l.conv)),                        stateView(Gdn.View, try state.frameView(2 + state.gdn_rec, l.recurrent)),
+                     stateView(Gdn.View, try state.frameView(2 + (1 - state.gdn_rec), l.recurrent)), stateView(Gdn.View, try state.frameView(1 - state.gdn_cur, l.recurrent)),
+-                });
++                };
++                if (state.is_tree or state.gdn_keep_nonprefix) {
++                    const ckpt = stateView(Gdn.View, try state.frameView(if (state.window >= 4) 4 else 1 - state.gdn_cur, l.recurrent));
++                    try g.gdn.?.encodeReplayTree(try g.encoder(), p, state.gdn_pending, &state.gdn_keep_path, if (state.is_tree) &state.tree_gdn else &GdnMod.chain_tree, &state.tree_slot, if (state.is_tree) state.tree_save_mask else 0, vs ++ .{ckpt});
++                } else try g.gdn.?.encodeReplay(try g.encoder(), p, state.gdn_pending, vs);
+                 try g.lap("gdn", x.rows, 0, 0);
+                 return;
+             }
+@@ -555,7 +578,9 @@ pub fn Gpu(comptime M: type) type {
+                 v[i] = try view(Attention.View, buffer);
+             }
+             const gate: ?Attention.Gate = if (g.trace == null and x.width == k.geometry.projectionWidth() and y.width == g.c.heads * 256) .{ .y = try view(Attention.View, y), .round = @backingInt(g.rounding) } else null;
+-            const gated = try k.encodeGated(g.backend.commands.?, p, v, &state.rope, gate, g.prompt and g.prompt_order);
++            const has_t = comptime @hasField(@TypeOf(state.*), "is_tree");
++            const tree: ?Attention.Tree = if (has_t and state.is_tree) .{ .base = if (@hasField(@TypeOf(state.*), "tree_base")) state.tree_base else p.start, .depth = state.tree_depth[0..x.rows], .anc = &state.tree_anc } else null;
++            const gated = try k.encodeGatedTree(g.backend.commands.?, p, v, &state.rope, gate, g.prompt and g.prompt_order, tree);
+             if (g.trace != null) {
+                 try g.note(layer, "self_attn", "query", v[6], x.rows, g.c.heads * 256, .bf16, 0);
+                 try g.note(layer, "self_attn", "key", v[7], x.rows, g.c.kv_heads * 256, .bf16, 0);
+@@ -583,17 +608,44 @@ pub fn Gpu(comptime M: type) type {
+             const pt: core.hc_pointwise.Params = .{ .rows = @intCast(x.rows), .hidden = @intCast(y.width), .streams = 1, .op = .output_gate, .round_mid = g.rounding, .gate_stride = @intCast(x.width), .gate_dim = 256 };
+             try g.pointwise.?.encode(try g.encoder(), pt, .{ .{ .buffer = v[17].buffer, .offset = v[17].offset, .len = v[17].len }, try view(Pointwise.View, x), raw(Pointwise.View, w.qn.buffer), try view(Pointwise.View, y) });
+         }
++        /// Compacts kept non-prefix tree KV rows into [base_pos, base_pos + path.len) and pools completed blocks.
++        pub fn compactKv(g: *Self, model: *const Model, state: anytype, base_pos: usize, path: []const u32, nonprefix: bool) !void {
++            const k = &(g.attention orelse return);
++            const first_pool = base_pos / g.c.index_ratio;
++            const pool_count = (base_pos + path.len) / g.c.index_ratio - first_pool;
++            if (!nonprefix and pool_count == 0) return;
++            const kv_row = g.c.kv_heads * 256 * 2;
++            const idx_row = g.c.index_dim * 2;
++            for (model.layers[0..g.c.layers], 0..) |layer, i| {
++                const w = switch (layer.mixer) {
++                    .indexed => |w| w,
++                    else => continue,
++                };
++                const l = state.layout.layers[i];
++                if (l.key.bytes == 0) continue;
++                const kc = try state.kv(l.key);
++                const vc = try state.kv(l.value);
++                const ic = try state.kv(l.index);
++                if (nonprefix) for (path, 0..) |row_idx, j| if (row_idx != j) {
++                    try g.backend.copy(kc.buffer, kc.offset + (base_pos + j) * kv_row, kc.buffer, kc.offset + (base_pos + row_idx) * kv_row, kv_row);
++                    try g.backend.copy(vc.buffer, vc.offset + (base_pos + j) * kv_row, vc.buffer, vc.offset + (base_pos + row_idx) * kv_row, kv_row);
++                    try g.backend.copy(ic.buffer, ic.offset + (base_pos + j) * idx_row, ic.buffer, ic.offset + (base_pos + row_idx) * idx_row, idx_row);
++                };
++                if (pool_count > 0) try k.encodePool(g.backend.commands.?, stateView(Attention.View, ic), raw(Attention.View, w.ikn.buffer), raw(Attention.View, g.rope.?), stateView(Attention.View, try state.kv(l.pooled)), first_pool, pool_count, g.c.eps, &state.rope);
++            }
++        }
+         /// Past the window one launch pair keeps the last row's tail; a trace chains half-window pieces through `cin`.
+         pub fn ple(g: *Self, _: *Scratch, w: Model.Ple, state: anytype, layer: usize, projections: Tensor, h: Tensor, gated: Tensor, normed: Tensor, cin: Tensor) !void {
+             try g.settle();
+             const l = state.layout.layers[layer];
+             if (state.gdn_replayed) {
+                 const tail = try state.frameView(state.conv_frame, l.ple);
+-                try g.lexical.?.encode(g.backend.commands.?, h.rows, .{
++                const tree: ?@import("metal_ple.zig").Tree = if (@hasField(@TypeOf(state.*), "is_tree") and state.is_tree) .{ .depth = state.tree_depth[0..h.rows], .anc = &state.tree_anc } else null;
++                try g.lexical.?.encodeTree(g.backend.commands.?, h.rows, .{
+                     try view(Ple.View, projections),                        try view(Ple.View, h),      raw(Ple.View, w.key_norm.buffer), raw(Ple.View, w.query_norm.buffer), raw(Ple.View, w.conv_norm.buffer),
+                     try view(Ple.View, gated),                              try view(Ple.View, normed), try view(Ple.View, cin),          raw(Ple.View, w.conv),              stateView(Ple.View, tail),
+                     stateView(Ple.View, try state.convSpan(h.rows, l.ple)),
+-                }, state.layout.state_bytes);
++                }, state.layout.state_bytes, tree);
+                 try g.lap("ple", h.rows, 0, 0);
+                 return;
+             }
+diff --git a/zig/src/families/qwen4/metal_ple.zig b/zig/src/families/qwen4/metal_ple.zig
+index 1143146aa..c82315cfe 100644
+--- a/zig/src/families/qwen4/metal_ple.zig
++++ b/zig/src/families/qwen4/metal_ple.zig
+@@ -5,9 +5,54 @@ const cfg = @import("config.zig");
+ const hc = @import("hc_layout.zig");
+ const wo = @import("core").weight_only;
+ pub const names = [_][]const u8{ "qwen4_ple_gate", "qwen4_ple_conv" };
++pub const Tree = struct { depth: []const u8, anc: *const [16 * 16]i32 };
+ pub fn source(a: std.mem.Allocator, c: *const cfg.Config) ![]u8 {
+     return from(a, c, @embedFile("../../../kernels/metal/flashnext/q4_ple_gate_6b4b48a5b2338042.metal"), @embedFile("../../../kernels/metal/flashnext/q4_ple_conv_f30f7bbf4be76b4e.metal"));
+ }
++pub fn treeSource(a: std.mem.Allocator, c: *const cfg.Config) ![]u8 {
++    try (hc.Geometry{ .hidden = c.hidden, .streams = c.streams }).validate();
++    if (c.ple_conv < 1 or c.ngram < 2) return error.Qwen4PleGeometry;
++    return std.fmt.allocPrint(a,
++        \\[[kernel]] void qwen4_ple_conv_tree(
++        \\  const device bfloat16_t* CIN [[buffer(0)]],
++        \\  const device float* CW [[buffer(1)]],
++        \\  const device bfloat16_t* GATED [[buffer(2)]],
++        \\  const device bfloat16_t* H [[buffer(3)]],
++        \\  device bfloat16_t* HOUT [[buffer(4)]],
++        \\  device bfloat16_t* TAIL_OUT [[buffer(5)]],
++        \\  const constant int* TREE_ANC [[buffer(6)]],
++        \\  const constant int* TREE_DEPTH [[buffer(7)]],
++        \\  constant ulong& TAIL_STRIDE_EL [[buffer(8)]],
++        \\  uint3 thread_position_in_grid [[thread_position_in_grid]]) {{
++        \\  constexpr int S = {d};
++        \\  constexpr int D = {d};
++        \\  constexpr int TAPS = {d};
++        \\  constexpr int DIL = {d};
++        \\  constexpr int W = S * D;
++        \\  constexpr int TAIL_ROWS = (TAPS - 1) * DIL;
++        \\  const int c = int(thread_position_in_grid.x), r = int(thread_position_in_grid.y);
++        \\  const int depth = TREE_DEPTH[r];
++        \\  const constant int* anc = TREE_ANC + r * 16;
++        \\  float y = 0.0f;
++        \\  for (int j = 0; j < TAPS; j++) {{
++        \\    const int tpos = depth - (TAPS - 1 - j) * DIL;
++        \\    const int src = tpos < 0 ? (TAIL_ROWS + tpos) : (TAIL_ROWS + anc[tpos]);
++        \\    y = fma(CW[c * TAPS + j], float(CIN[size_t(src) * W + c]), y);
++        \\  }}
++        \\  const float yb = float(bfloat(y));
++        \\  const float silu = float(bfloat(yb >= 0.0f ? yb / (1.0f + metal::precise::exp(-yb)) : (yb * metal::precise::exp(yb)) / (1.0f + metal::precise::exp(yb))));
++        \\  const size_t at = size_t(r) * W + c;
++        \\  HOUT[at] = bfloat(float(H[at]) + float(bfloat(float(GATED[at]) + silu)));
++        \\  device bfloat16_t* tout = TAIL_OUT + size_t(r) * TAIL_STRIDE_EL;
++        \\  for (int s = 0; s < TAIL_ROWS; s++) {{
++        \\    const int tpos = depth - (TAIL_ROWS - 1 - s);
++        \\    const int src = tpos < 0 ? (TAIL_ROWS + tpos) : (TAIL_ROWS + anc[tpos]);
++        \\    tout[size_t(s) * W + c] = CIN[size_t(src) * W + c];
++        \\  }}
++        \\}}
++        \\
++    , .{ c.streams, c.hidden, c.ple_conv, c.ngram });
++}
+ pub fn from(a: std.mem.Allocator, c: *const cfg.Config, original: []const u8, conv: []const u8) ![]u8 {
+     try (hc.Geometry{ .hidden = c.hidden, .streams = c.streams }).validate();
+     if (c.ple_conv < 1 or c.ngram < 2) return error.Qwen4PleGeometry;
+@@ -37,6 +82,7 @@ pub fn Kernels(comptime metal: type) type {
+         device: metal.Device,
+         c: *const cfg.Config,
+         pipes: [2]metal.Pipeline = undefined,
++        conv_tree: ?metal.Pipeline = null,
+         count: usize = 0,
+         control: @import("ple_control_source.zig").Control = .production,
+         pub fn load(a: std.mem.Allocator, d: metal.Device, c: *const cfg.Config) !Self {
+@@ -45,8 +91,12 @@ pub fn Kernels(comptime metal: type) type {
+         pub fn loadControl(a: std.mem.Allocator, d: metal.Device, c: *const cfg.Config, control: @import("ple_control_source.zig").Control) !Self {
+             const production = try source(a, c);
+             defer a.free(production);
+-            const text = try @import("ple_control_source.zig").metal(a, production, control);
+-            defer a.free(text);
++            const base = try @import("ple_control_source.zig").metal(a, production, control);
++            defer a.free(base);
++            const tree_src = if (control == .production) try treeSource(a, c) else null;
++            defer if (tree_src) |t| a.free(t);
++            const text = if (tree_src) |t| try std.mem.concat(a, u8, &.{ base, "\n", t }) else base;
++            defer if (tree_src != null) a.free(text);
+             const lib = try metal.Library.fromSource(d, text, metal.CompileOptions.mlx());
+             defer lib.deinit();
+             var out: Self = .{ .device = d, .c = c, .control = control };
+@@ -56,27 +106,40 @@ pub fn Kernels(comptime metal: type) type {
+                 out.count += 1;
+                 if (out.pipes[i].maxThreads() < 256 or out.pipes[i].simdWidth() != 32) return error.Qwen4PleThreads;
+             }
++            if (control == .production) {
++                if (metal.Pipeline.init(d, lib, "qwen4_ple_conv_tree", false)) |p| {
++                    if (p.maxThreads() >= 256 and p.simdWidth() == 32) out.conv_tree = p else p.deinit();
++                } else |_| {}
++            }
+             return out;
+         }
+         /// The owner drains every inference command before releasing the pipelines.
+         pub fn deinit(k: *Self) void {
+             for (k.pipes[0..k.count]) |pipe| pipe.deinit();
++            if (k.conv_tree) |p| p.deinit();
+             k.* = undefined;
+         }
+         pub fn encode(k: *const Self, session: anytype, rows: usize, v: [11]View, tail_stride: usize) !void {
+-            return k.testEncode(session, rows, v, tail_stride, 0);
++            return k.run(session, rows, v, tail_stride, 0, false, null);
++        }
++        pub fn encodeTree(k: *const Self, session: anytype, rows: usize, v: [11]View, tail_stride: usize, tree: ?Tree) !void {
++            return k.run(session, rows, v, tail_stride, 0, false, tree);
+         }
+         pub fn testEncode(k: *const Self, session: anytype, rows: usize, v: [11]View, tail_stride: usize, repeat: u32) !void {
+-            return k.run(session, rows, v, tail_stride, repeat, false);
++            return k.run(session, rows, v, tail_stride, repeat, false, null);
+         }
+         /// A prompt forward's rows in one gate and one convolution launch; v[10] takes the last row's tail alone.
+         pub fn encodePrompt(k: *const Self, session: anytype, rows: usize, v: [11]View) !void {
+-            return k.run(session, rows, v, 16, 0, true);
++            return k.run(session, rows, v, 16, 0, true, null);
+         }
+-        fn run(k: *const Self, session: anytype, rows: usize, v: [11]View, tail_stride: usize, repeat: u32, last_only: bool) !void {
++        fn run(k: *const Self, session: anytype, rows: usize, v: [11]View, tail_stride: usize, repeat: u32, last_only: bool, tree: ?Tree) !void {
+             const c = k.c;
+             const wide = c.wide();
+             if (rows == 0 or (rows > 128 and !last_only) or rows * wide > std.math.maxInt(i32) or tail_stride % 16 != 0) return error.Qwen4PleGeometry;
++            if (tree) |tr| {
++                if (last_only or rows > 16 or tr.depth.len != rows) return error.Qwen4PleGeometry;
++                if (k.conv_tree == null) return error.Qwen4TreeUnsupported;
++            }
+             const tail = (c.ple_conv - 1) * c.ngram * wide * 2;
+             const needs = [_]usize{ rows * (wide + c.hidden) * 2, rows * wide * 2, wide * 4, wide * 4, wide * 4, rows * wide * 2, rows * wide * 2, (tail + rows * wide * 2), wide * c.ple_conv * 4, tail, if (last_only) tail else (rows - 1) * tail_stride + tail };
+             if (session.queue.deviceId() != k.device.id) return error.Qwen4PleContext;
+@@ -107,6 +170,20 @@ pub fn Kernels(comptime metal: type) type {
+             try session.copy(v[7].buffer, v[7].offset, v[9].buffer, v[9].offset, tail);
+             try session.copy(v[7].buffer, v[7].offset + tail, v[6].buffer, v[6].offset, rows * wide * 2);
+             e = try session.encoder();
++            if (tree) |tr| {
++                e.setPipeline(k.conv_tree.?);
++                const bind = [_]View{ v[7], v[8], v[5], v[1], v[1], v[10] };
++                for (bind, 0..) |view, i| e.setBuffer(view.buffer, view.offset, i);
++                e.setBytes(std.mem.sliceAsBytes(tr.anc), 6);
++                var depths: [16]i32 = @splat(0);
++                for (tr.depth, 0..) |d, r| depths[r] = @intCast(d);
++                e.setBytes(std.mem.sliceAsBytes(&depths), 7);
++                const stride_el: u64 = @intCast(tail_stride / 2);
++                e.setBytes(std.mem.asBytes(&stride_el), 8);
++                e.dispatchThreads(metal.Size.of(wide, rows, 1), metal.Size.of(256, 1, 1));
++                e.barrier();
++                return;
++            }
+             e.setPipeline(k.pipes[1]);
+             if (k.control == .repeat) @import("metal_control.zig").bind(e, repeat);
+             const bind = [_]View{ v[7], v[8], v[5], v[1], v[1] };
+diff --git a/zig/src/families/qwen4/metal_source_inventory.zig b/zig/src/families/qwen4/metal_source_inventory.zig
+index f311450d1..db8284597 100644
+--- a/zig/src/families/qwen4/metal_source_inventory.zig
++++ b/zig/src/families/qwen4/metal_source_inventory.zig
+@@ -40,11 +40,25 @@ pub fn generate(a: std.mem.Allocator) ![]const Entry {
+         const ple = try @import("metal_ple.zig").source(a, &c);
+         for (std.enums.values(@import("hc_control_source.zig").Control)) |control| try add(a, &list, try std.fmt.allocPrint(a, "hc-{d}-{t}", .{ geometry, control }), try @import("hc_control_source.zig").source(a, hc, control));
+         for (std.enums.values(@import("ple_control_source.zig").Control)) |control| try add(a, &list, try std.fmt.allocPrint(a, "ple-{d}-{t}", .{ geometry, control }), try @import("ple_control_source.zig").metal(a, ple, control));
++        if (geometry == 1) {
++            const ptree = try @import("metal_ple.zig").treeSource(a, &c);
++            try add(a, &list, "ple-1-tree", try std.mem.concat(a, u8, &.{ ple, "\n", ptree }));
++        }
+         for ([_]@import("cuda_gdn.zig").Gate{ .silu, .sigmoid }) |gate| {
+             const gdn = try @import("metal_gdn.zig").source(a, c.key_heads, c.value_heads, gate);
+             for (std.enums.values(@import("gdn_control_source.zig").Control)) |control| try add(a, &list, try std.fmt.allocPrint(a, "gdn-{d}-{t}-{t}", .{ geometry, gate, control }), try @import("gdn_control_source.zig").metal(a, gdn, control));
++            if (geometry == 1 and gate == .sigmoid) {
++                const K = @import("metal_gdn.zig").Kernels(empty);
++                try add(a, &list, "gdn-1-sigmoid-replay-tree", try K.replayTreeSource(a, gdn));
++            }
+         }
+         const qsa = try @import("metal_attention_source.zig").source(a, .{ .heads = c.heads, .kv = c.kv_heads, .rotary = c.rotary, .index_heads = c.index_heads, .index_dim = c.index_dim, .ratio = c.index_ratio, .top = c.index_budget });
++        if (geometry == 1) {
++            const vg: @import("cuda_attention.zig").Geometry = .{ .heads = c.heads, .kv = c.kv_heads, .rotary = c.rotary, .index_heads = c.index_heads, .index_dim = c.index_dim, .ratio = c.index_ratio, .top = c.index_budget };
++            const V = @import("metal_attention_verify.zig");
++            try add(a, &list, "qsa-verify-chain", try V.source(a, vg));
++            try add(a, &list, "qsa-verify-tree", try V.sourceTree(a, vg));
++        }
+         const control = @import("qsa_control_source.zig");
+         for (std.enums.values(control.Control)) |fault| {
+             try add(a, &list, try std.fmt.allocPrint(a, "qsa-front-{d}-{t}", .{ geometry, fault }), try control.frontend(a, qsa, fault));
+diff --git a/zig/src/families/qwen4/metal_tree_gate.zig b/zig/src/families/qwen4/metal_tree_gate.zig
+new file mode 100644
+index 000000000..16bf053a4
+--- /dev/null
++++ b/zig/src/families/qwen4/metal_tree_gate.zig
+@@ -0,0 +1,486 @@
++//! Real-GPU bit-exactness gate for Qwen4 tree verify: GDN replay_tree, QSA tree attention, and keepPath compaction.
++const std = @import("std");
++const qsa = @import("cuda_attention.zig");
++const gdn = @import("cuda_gdn.zig");
++const Rope = @import("rope.zig").Rope;
++
++fn fillBf16(buf: []u16, seed: u64, scale: f32) void {
++    var x = seed;
++    for (buf) |*v| {
++        x = x *% 6364136223846793005 +% 1442695040888963407;
++        const f: f32 = (@as(f32, @floatFromInt(@as(u32, @truncate(x >> 40)))) / 16777216.0 - 0.5) * scale;
++        v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
++    }
++}
++
++fn fillF32(buf: []f32, seed: u64, lo: f32, hi: f32) void {
++    var x = seed;
++    for (buf) |*v| {
++        x = x *% 6364136223846793005 +% 1442695040888963407;
++        const u: f32 = @as(f32, @floatFromInt(@as(u32, @truncate(x >> 40)))) / 16777216.0;
++        v.* = lo + u * (hi - lo);
++    }
++}
++
++const Topo = struct {
++    parents: [7]i32 = .{ -1, 0, 1, 0, 3, 1, 5 },
++    depth: [7]u8 = undefined,
++    anc: [16 * 16]i32 = @splat(0),
++    gdn_tree: [16 * 18]i32 = @splat(0),
++    slot: [16]i32 = @splat(0),
++    save_mask: u32 = 0,
++    fn init() Topo {
++        var t: Topo = .{};
++        for (t.parents, 0..) |p, r| {
++            t.depth[r] = if (r == 0) 0 else t.depth[@intCast(p)] + 1;
++            const d = t.depth[r];
++            if (r > 0) @memcpy(t.anc[r * 16 ..][0..d], t.anc[@as(usize, @intCast(p)) * 16 ..][0..d]);
++            t.anc[r * 16 + d] = @intCast(r);
++            t.gdn_tree[r * 18] = p;
++            t.gdn_tree[r * 18 + 1] = d;
++            @memcpy(t.gdn_tree[r * 18 + 2 ..][0 .. d + 1], t.anc[r * 16 ..][0 .. d + 1]);
++        }
++        var next: i32 = 0;
++        for (0..7) |r| {
++            if (r + 2 < 7) for (r + 2..7) |c| if (t.parents[c] == @as(i32, @intCast(r))) {
++                t.save_mask |= @as(u32, 1) << @intCast(r);
++                t.slot[r] = next;
++                next += 1;
++                break;
++            };
++        }
++        return t;
++    }
++};
++
++fn gateGdn(comptime M: type, a: std.mem.Allocator, device: M.Device, queue: M.Queue) !void {
++    const GdnMod = @import("metal_gdn.zig");
++    const K = GdnMod.Kernels(M);
++    const nk: usize = 2;
++    const nv: usize = 4;
++    const c_ch: usize = 2 * nk * 128 + nv * 128;
++    const pw: usize = c_ch + nv * 128 + 2 * nv;
++    const src = try GdnMod.source(a, nk, nv, .sigmoid);
++    defer a.free(src);
++    var k = try K.load(device, src, nk, nv, .sigmoid);
++    defer k.deinit();
++    if (k.replay_tree == null) return error.Qwen4TreeUnsupported;
++    const topo = Topo.init();
++    const conv_b = 3 * c_ch * 2;
++    const state_b = nv * 128 * 128 * 4;
++    const out_row_b = nv * 128 * 2;
++    const rec_b = (2 * 16 * nv * 128) * 2 + (16 * nv * 4) * 4;
++    const mk = struct {
++        fn buf(dev: M.Device, n: usize) !M.Buffer {
++            return dev.buffer(n, M.ResourceOptions.shared);
++        }
++        fn v(b: M.Buffer, off: usize, len: usize) K.View {
++            return .{ .buffer = b, .offset = off, .len = len };
++        }
++    };
++    const p0 = try mk.buf(device, 7 * pw * 2);
++    defer p0.deinit();
++    const p1 = try mk.buf(device, 4 * pw * 2);
++    defer p1.deinit();
++    const cs0 = try mk.buf(device, conv_b);
++    defer cs0.deinit();
++    const s0 = try mk.buf(device, state_b);
++    defer s0.deinit();
++    const cw = try mk.buf(device, c_ch * 4 * 4);
++    defer cw.deinit();
++    const alog = try mk.buf(device, nv * 4);
++    defer alog.deinit();
++    const dt = try mk.buf(device, nv * 4);
++    defer dt.deinit();
++    const nw = try mk.buf(device, 128 * 4);
++    defer nw.deinit();
++    fillBf16(p0.slice(u16, 7 * pw), 101, 1.5);
++    fillBf16(p1.slice(u16, 4 * pw), 202, 1.5);
++    fillBf16(cs0.slice(u16, 3 * c_ch), 303, 1.0);
++    fillF32(s0.slice(f32, nv * 128 * 128), 404, -0.5, 0.5);
++    fillF32(cw.slice(f32, c_ch * 4), 505, -0.4, 0.4);
++    fillF32(alog.slice(f32, nv), 606, -2.0, 0.0);
++    fillF32(dt.slice(f32, nv), 707, -1.0, 1.0);
++    fillF32(nw.slice(f32, 128), 808, 0.5, 1.5);
++    var session = M.CommandSession.init(a, queue);
++    defer session.deinit() catch {};
++    const out_t = try mk.buf(device, 7 * out_row_b);
++    defer out_t.deinit();
++    const out_t2 = try mk.buf(device, 4 * out_row_b);
++    defer out_t2.deinit();
++    const cso = try mk.buf(device, 7 * conv_b);
++    defer cso.deinit();
++    const cso2 = try mk.buf(device, 4 * conv_b);
++    defer cso2.deinit();
++    const s_mid = try mk.buf(device, state_b);
++    defer s_mid.deinit();
++    const s_end = try mk.buf(device, state_b);
++    defer s_end.deinit();
++    const rec0 = try mk.buf(device, rec_b);
++    defer rec0.deinit();
++    const rec1 = try mk.buf(device, rec_b);
++    defer rec1.deinit();
++    const ckpt = try mk.buf(device, 4 * state_b);
++    defer ckpt.deinit();
++    const w_flags = gdn.weightFlags(false, false);
++    const keep_none: [16]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
++    const keep_nonprefix: [16]i32 = .{ 0, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
++    try session.begin();
++    try k.encodeReplayTree(try session.encoder(), .{ .rows = 7, .keys = nk, .values = nv, .eps = 1e-6, .gate = .sigmoid, .weight_flags = w_flags }, 0, &keep_none, &topo.gdn_tree, &topo.slot, topo.save_mask, .{
++        mk.v(p0, 0, p0.length()),   mk.v(cs0, 0, conv_b), mk.v(s0, 0, state_b), mk.v(cw, 0, cw.length()),
++        mk.v(alog, 0, nv * 4),      mk.v(dt, 0, nv * 4),  mk.v(nw, 0, 128 * 4), mk.v(out_t, 0, out_t.length()),
++        mk.v(cso, 0, 7 * conv_b),   mk.v(rec1, 0, rec_b), mk.v(rec0, 0, rec_b), mk.v(s_mid, 0, state_b),
++        mk.v(ckpt, 0, 4 * state_b),
++    });
++    // Round 2: replay non-prefix kept path [0, 3, 4] from rec0 onto s_mid, with conv tail from row 4.
++    try k.encodeReplayTree(try session.encoder(), .{ .rows = 4, .keys = nk, .values = nv, .eps = 1e-6, .gate = .sigmoid, .weight_flags = w_flags }, 3, &keep_nonprefix, &GdnMod.chain_tree, &GdnMod.zero_slot, 0, .{
++        mk.v(p1, 0, p1.length()),   mk.v(cso, 4 * conv_b, conv_b), mk.v(s_mid, 0, state_b), mk.v(cw, 0, cw.length()),
++        mk.v(alog, 0, nv * 4),      mk.v(dt, 0, nv * 4),           mk.v(nw, 0, 128 * 4),    mk.v(out_t2, 0, out_t2.length()),
++        mk.v(cso2, 0, 4 * conv_b),  mk.v(rec0, 0, rec_b),          mk.v(rec1, 0, rec_b),    mk.v(s_end, 0, state_b),
++        mk.v(ckpt, 0, 4 * state_b),
++    });
++    try session.submit();
++    try session.drain();
++    // Reference: sequential 1-row Gdn.encode along every tree node's root-to-node path, plus round 2 after [0, 3, 4].
++    const cs_a = try mk.buf(device, conv_b);
++    defer cs_a.deinit();
++    const cs_b = try mk.buf(device, conv_b);
++    defer cs_b.deinit();
++    const s_a = try mk.buf(device, state_b);
++    defer s_a.deinit();
++    const s_b = try mk.buf(device, state_b);
++    defer s_b.deinit();
++    const out_1 = try mk.buf(device, out_row_b);
++    defer out_1.deinit();
++    const run1 = struct {
++        fn step(kk: *K, sess: *M.CommandSession, pbuf: M.Buffer, row: usize, pw_len: usize, c_in: M.Buffer, s_in: M.Buffer, c_w: M.Buffer, a_w: M.Buffer, d_w: M.Buffer, n_w: M.Buffer, o: M.Buffer, c_out: M.Buffer, s_out: M.Buffer, wf: u4) !void {
++            try sess.begin();
++            try kk.encode(try sess.encoder(), .{ .rows = 1, .keys = nk, .values = nv, .eps = 1e-6, .gate = .sigmoid, .weight_flags = wf }, .{
++                .{ .buffer = pbuf, .offset = row * pw_len * 2, .len = pw_len * 2 }, .{ .buffer = c_in, .len = c_in.length() },
++                .{ .buffer = s_in, .len = s_in.length() },                          .{ .buffer = c_w, .len = c_w.length() },
++                .{ .buffer = a_w, .len = a_w.length() },                            .{ .buffer = d_w, .len = d_w.length() },
++                .{ .buffer = n_w, .len = n_w.length() },                            .{ .buffer = o, .len = o.length() },
++                .{ .buffer = c_out, .len = c_out.length() },                        .{ .buffer = s_out, .len = s_out.length() },
++            });
++            try sess.submit();
++            try sess.drain();
++        }
++    }.step;
++    const got1 = out_t.slice(u16, 7 * nv * 128);
++    for (0..7) |r| {
++        @memcpy(cs_a.contents()[0..conv_b], cs0.contents()[0..conv_b]);
++        @memcpy(s_a.contents()[0..state_b], s0.contents()[0..state_b]);
++        var cur: usize = 0;
++        for (0..topo.depth[r] + 1) |d| {
++            const anc: usize = @intCast(topo.anc[r * 16 + d]);
++            try run1(&k, &session, p0, anc, pw, if (cur == 0) cs_a else cs_b, if (cur == 0) s_a else s_b, cw, alog, dt, nw, out_1, if (cur == 0) cs_b else cs_a, if (cur == 0) s_b else s_a, w_flags);
++            cur = 1 - cur;
++        }
++        const want = out_1.slice(u16, nv * 128);
++        if (!std.mem.eql(u16, want, got1[r * nv * 128 ..][0 .. nv * 128])) return error.Qwen4TreeGdnMismatch;
++        if (r == 4) {
++            const got2 = out_t2.slice(u16, 4 * nv * 128);
++            for (0..4) |j| {
++                try run1(&k, &session, p1, j, pw, if (cur == 0) cs_a else cs_b, if (cur == 0) s_a else s_b, cw, alog, dt, nw, out_1, if (cur == 0) cs_b else cs_a, if (cur == 0) s_b else s_a, w_flags);
++                cur = 1 - cur;
++                if (!std.mem.eql(u16, out_1.slice(u16, nv * 128), got2[j * nv * 128 ..][0 .. nv * 128])) return error.Qwen4TreeGdnReplayMismatch;
++            }
++        }
++    }
++}
++
++fn gateAttn(comptime M: type, a: std.mem.Allocator, device: M.Device, queue: M.Queue) !void {
++    const Attn = @import("metal_attention.zig");
++    const K = Attn.Kernels(M);
++    const g: qsa.Geometry = .{ .heads = 4, .kv = 2, .index_heads = 2, .index_dim = 128, .rotary = 64, .ratio = 2, .top = 2 };
++    const cap: usize = 32;
++    var k = try K.load(a, device, g);
++    defer k.deinit();
++    if (k.verify_tree == null or k.tree_pool_score == null) return error.Qwen4TreeUnsupported;
++    const topo = Topo.init();
++    const pw = g.projectionWidth();
++    const rope_tbl = try a.alloc(f32, 3 + g.rotary / 2);
++    defer a.free(rope_tbl);
++    try @import("rotary_table.zig").fill(10000.0, g.rotary, rope_tbl);
++    const rope_buf = try device.buffer(rope_tbl.len * 4, M.ResourceOptions.shared);
++    defer rope_buf.deinit();
++    @memcpy(rope_buf.contents()[0 .. rope_tbl.len * 4], std.mem.sliceAsBytes(rope_tbl));
++    const qn = try device.buffer(1024, M.ResourceOptions.shared);
++    defer qn.deinit();
++    const kn = try device.buffer(1024, M.ResourceOptions.shared);
++    defer kn.deinit();
++    const iqn = try device.buffer(g.index_dim * 4, M.ResourceOptions.shared);
++    defer iqn.deinit();
++    const ikn = try device.buffer(g.index_dim * 4, M.ResourceOptions.shared);
++    defer ikn.deinit();
++    fillF32(qn.slice(f32, 256), 11, 0.5, 1.5);
++    fillF32(kn.slice(f32, 256), 22, 0.5, 1.5);
++    fillF32(iqn.slice(f32, g.index_dim), 33, 0.5, 1.5);
++    fillF32(ikn.slice(f32, g.index_dim), 44, 0.5, 1.5);
++    const x_pre = try device.buffer(16 * pw * 2, M.ResourceOptions.shared);
++    defer x_pre.deinit();
++    const x_tree = try device.buffer(7 * pw * 2, M.ResourceOptions.shared);
++    defer x_tree.deinit();
++    const x_next = try device.buffer(pw * 2, M.ResourceOptions.shared);
++    defer x_next.deinit();
++    fillBf16(x_pre.slice(u16, 16 * pw), 55, 1.0);
++    fillBf16(x_tree.slice(u16, 7 * pw), 66, 1.0);
++    fillBf16(x_next.slice(u16, pw), 77, 1.0);
++    const zmax = try Attn.sizes(g, .{ .rows = 7, .start = 16, .capacity = cap, .eps = 1e-6 });
++    const kv_b = zmax.bytes[8];
++    const idx_b = zmax.bytes[11];
++    const pool_b = zmax.bytes[12];
++    const mk = struct {
++        fn b(dev: M.Device, n: usize) !M.Buffer {
++            const out = try dev.buffer(n, M.ResourceOptions.shared);
++            @memset(out.contents()[0..n], 0);
++            return out;
++        }
++        fn v(buf: M.Buffer, off: usize, len: usize) K.View {
++            return .{ .buffer = buf, .offset = off, .len = len };
++        }
++    };
++    // Shared scratch buffers for attention call.
++    var scr: [8]M.Buffer = undefined;
++    const scr_idx = [_]usize{ 6, 7, 10, 13, 14, 15, 16, 17 };
++    for (scr_idx, 0..) |si, i| scr[i] = try mk.b(device, zmax.bytes[si]);
++    defer for (scr) |buf| buf.deinit();
++    const y_tree = try mk.b(device, 7 * g.heads * 256 * 2);
++    defer y_tree.deinit();
++    const y_1 = try mk.b(device, g.heads * 256 * 2);
++    defer y_1.deinit();
++    const kv_t = [4]M.Buffer{ try mk.b(device, kv_b), try mk.b(device, kv_b), try mk.b(device, idx_b), try mk.b(device, pool_b) };
++    defer for (kv_t) |buf| buf.deinit();
++    const kv_p = [4]M.Buffer{ try mk.b(device, kv_b), try mk.b(device, kv_b), try mk.b(device, idx_b), try mk.b(device, pool_b) };
++    defer for (kv_p) |buf| buf.deinit();
++    const kv_r = [4]M.Buffer{ try mk.b(device, kv_b), try mk.b(device, kv_b), try mk.b(device, idx_b), try mk.b(device, pool_b) };
++    defer for (kv_r) |buf| buf.deinit();
++    var session = M.CommandSession.init(a, queue);
++    defer session.deinit() catch {};
++    const rope: Rope = .{};
++    const buildViews = struct {
++        fn make(xbuf: M.Buffer, xoff: usize, xlen: usize, qnb: M.Buffer, knb: M.Buffer, iqnb: M.Buffer, iknb: M.Buffer, rb: M.Buffer, kvs: [4]M.Buffer, sc: [8]M.Buffer) [18]K.View {
++            var vs: [18]K.View = undefined;
++            vs[0] = .{ .buffer = xbuf, .offset = xoff, .len = xlen };
++            vs[1] = .{ .buffer = qnb, .len = qnb.length() };
++            vs[2] = .{ .buffer = knb, .len = knb.length() };
++            vs[3] = .{ .buffer = iqnb, .len = iqnb.length() };
++            vs[4] = .{ .buffer = iknb, .len = iknb.length() };
++            vs[5] = .{ .buffer = rb, .len = rb.length() };
++            vs[8] = .{ .buffer = kvs[0], .len = kvs[0].length() };
++            vs[9] = .{ .buffer = kvs[1], .len = kvs[1].length() };
++            vs[11] = .{ .buffer = kvs[2], .len = kvs[2].length() };
++            vs[12] = .{ .buffer = kvs[3], .len = kvs[3].length() };
++            for ([_]usize{ 6, 7, 10, 13, 14, 15, 16, 17 }, 0..) |si, i| vs[si] = .{ .buffer = sc[i], .len = sc[i].length() };
++            return vs;
++        }
++    }.make;
++    // Test dense (base=1), straddling sparse (base=5), and deep sparse (base=9).
++    for ([_]usize{ 1, 5, 9 }) |base| {
++        for (kv_p) |buf| @memset(buf.contents()[0..buf.length()], 0);
++        for (0..base) |pos| {
++            try session.begin();
++            const vs = buildViews(x_pre, pos * pw * 2, pw * 2, qn, kn, iqn, ikn, rope_buf, kv_p, scr);
++            _ = try k.encodeGated(&session, .{ .rows = 1, .start = pos, .capacity = cap, .eps = 1e-6 }, vs, &rope, .{ .y = mk.v(y_1, 0, y_1.length()), .round = 0 });
++            try session.submit();
++            try session.drain();
++        }
++        for (kv_t, kv_p) |dst, src| @memcpy(dst.contents()[0..dst.length()], src.contents()[0..src.length()]);
++        try session.begin();
++        const tvs = buildViews(x_tree, 0, 7 * pw * 2, qn, kn, iqn, ikn, rope_buf, kv_t, scr);
++        const gated = try k.encodeGatedTree(&session, .{ .rows = 7, .start = base, .capacity = cap, .eps = 1e-6 }, tvs, &rope, .{ .y = mk.v(y_tree, 0, y_tree.length()), .round = 0 }, .{ .base = base, .depth = &topo.depth, .anc = &topo.anc });
++        if (!gated) return error.Qwen4TreeAttnNotGated;
++        try session.submit();
++        try session.drain();
++        const got = y_tree.slice(u16, 7 * g.heads * 256);
++        for (0..7) |r| {
++            for (kv_r, kv_p) |dst, src| @memcpy(dst.contents()[0..dst.length()], src.contents()[0..src.length()]);
++            for (0..topo.depth[r] + 1) |d| {
++                const anc: usize = @intCast(topo.anc[r * 16 + d]);
++                try session.begin();
++                const vs = buildViews(x_tree, anc * pw * 2, pw * 2, qn, kn, iqn, ikn, rope_buf, kv_r, scr);
++                const g1 = try k.encodeGated(&session, .{ .rows = 1, .start = base + d, .capacity = cap, .eps = 1e-6 }, vs, &rope, .{ .y = mk.v(y_1, 0, y_1.length()), .round = 0 });
++                if (!g1) return error.Qwen4TreeAttnNotGated;
++                try session.submit();
++                try session.drain();
++            }
++            if (!std.mem.eql(u16, y_1.slice(u16, g.heads * 256), got[r * g.heads * 256 ..][0 .. g.heads * 256])) return error.Qwen4TreeAttnMismatch;
++            if (base == 5 and r == 4) {
++                // Reference next token after non-prefix kept path [0, 3, 4] at pos = 8.
++                try session.begin();
++                const rvs = buildViews(x_next, 0, pw * 2, qn, kn, iqn, ikn, rope_buf, kv_r, scr);
++                _ = try k.encodeGated(&session, .{ .rows = 1, .start = base + 3, .capacity = cap, .eps = 1e-6 }, rvs, &rope, .{ .y = mk.v(y_1, 0, y_1.length()), .round = 0 });
++                try session.submit();
++                try session.drain();
++                // Compact kv_t for path [0, 3, 4] and re-pool blocks [2, 4), then run next token at pos = 8.
++                const kv_row = g.kv * 256 * 2;
++                const idx_row = g.index_dim * 2;
++                const path = [_]usize{ 0, 3, 4 };
++                try session.begin();
++                for (path, 0..) |row_idx, j| if (row_idx != j) {
++                    try session.copy(kv_t[0], (base + j) * kv_row, kv_t[0], (base + row_idx) * kv_row, kv_row);
++                    try session.copy(kv_t[1], (base + j) * kv_row, kv_t[1], (base + row_idx) * kv_row, kv_row);
++                    try session.copy(kv_t[2], (base + j) * idx_row, kv_t[2], (base + row_idx) * idx_row, idx_row);
++                };
++                try k.encodePool(&session, mk.v(kv_t[2], 0, idx_b), mk.v(ikn, 0, ikn.length()), mk.v(rope_buf, 0, rope_buf.length()), mk.v(kv_t[3], 0, pool_b), base / g.ratio, (base + 3) / g.ratio - base / g.ratio, 1e-6, &rope);
++                const nvs = buildViews(x_next, 0, pw * 2, qn, kn, iqn, ikn, rope_buf, kv_t, scr);
++                _ = try k.encodeGated(&session, .{ .rows = 1, .start = base + 3, .capacity = cap, .eps = 1e-6 }, nvs, &rope, .{ .y = mk.v(y_tree, 0, y_1.length()), .round = 0 });
++                try session.submit();
++                try session.drain();
++                if (!std.mem.eql(u16, y_1.slice(u16, g.heads * 256), y_tree.slice(u16, g.heads * 256))) return error.Qwen4TreeCompactMismatch;
++            }
++        }
++    }
++}
++
++fn gatePle(comptime M: type, a: std.mem.Allocator, device: M.Device, queue: M.Queue) !void {
++    const cfg = @import("config.zig");
++    const PleMod = @import("metal_ple.zig");
++    const K = PleMod.Kernels(M);
++    var problem: cfg.Problem = .{};
++    var c = try cfg.parse(a, @embedFile("fixtures/native-dense.json"), &problem);
++    defer c.deinit();
++    c.hidden = 2048;
++    c.streams = 4;
++    c.ple_conv = 4;
++    c.ngram = 3;
++    var k = try K.load(a, device, &c);
++    defer k.deinit();
++    if (k.conv_tree == null) return error.Qwen4TreeUnsupported;
++    const topo = Topo.init();
++    const wide = c.wide();
++    const tail_rows = (c.ple_conv - 1) * c.ngram;
++    const tail_b = tail_rows * wide * 2;
++    const stride = ((tail_b + 15) / 16) * 16;
++    const kv_w = wide + c.hidden;
++    const mk = struct {
++        fn buf(dev: M.Device, n: usize) !M.Buffer {
++            return dev.buffer(n, M.ResourceOptions.shared);
++        }
++        fn v(b: M.Buffer, off: usize, len: usize) K.View {
++            return .{ .buffer = b, .offset = off, .len = len };
++        }
++    };
++    const kv_t = try mk.buf(device, 7 * kv_w * 2);
++    defer kv_t.deinit();
++    const h_init = try mk.buf(device, 7 * wide * 2);
++    defer h_init.deinit();
++    const h_tree = try mk.buf(device, 7 * wide * 2);
++    defer h_tree.deinit();
++    const h_1 = try mk.buf(device, wide * 2);
++    defer h_1.deinit();
++    const kv_next = try mk.buf(device, kv_w * 2);
++    defer kv_next.deinit();
++    const h_next_in = try mk.buf(device, wide * 2);
++    defer h_next_in.deinit();
++    const h_next_tree = try mk.buf(device, wide * 2);
++    defer h_next_tree.deinit();
++    const ks = try mk.buf(device, wide * 4);
++    defer ks.deinit();
++    const qs = try mk.buf(device, wide * 4);
++    defer qs.deinit();
++    const cs = try mk.buf(device, wide * 4);
++    defer cs.deinit();
++    const cw = try mk.buf(device, wide * c.ple_conv * 4);
++    defer cw.deinit();
++    const gated = try mk.buf(device, 7 * wide * 2);
++    defer gated.deinit();
++    const normed = try mk.buf(device, 7 * wide * 2);
++    defer normed.deinit();
++    const cin = try mk.buf(device, (tail_rows + 7) * wide * 2);
++    defer cin.deinit();
++    const tail_0 = try mk.buf(device, tail_b);
++    defer tail_0.deinit();
++    const tail_out = try mk.buf(device, 7 * stride);
++    defer tail_out.deinit();
++    const tail_ref = try mk.buf(device, tail_b);
++    defer tail_ref.deinit();
++    const tail_tmp = try mk.buf(device, tail_b);
++    defer tail_tmp.deinit();
++    fillBf16(kv_t.slice(u16, 7 * kv_w), 701, 1.2);
++    fillBf16(h_init.slice(u16, 7 * wide), 702, 1.0);
++    fillBf16(kv_next.slice(u16, kv_w), 703, 1.2);
++    fillBf16(h_next_in.slice(u16, wide), 704, 1.0);
++    fillBf16(tail_0.slice(u16, tail_rows * wide), 705, 0.8);
++    fillF32(ks.slice(f32, wide), 706, -0.3, 0.3);
++    fillF32(qs.slice(f32, wide), 707, -0.3, 0.3);
++    fillF32(cs.slice(f32, wide), 708, -0.3, 0.3);
++    fillF32(cw.slice(f32, wide * c.ple_conv), 709, -0.4, 0.4);
++    @memcpy(h_tree.contents()[0..h_tree.length()], h_init.contents()[0..h_init.length()]);
++
++    var session = M.CommandSession.init(a, queue);
++    defer session.deinit() catch {};
++    try session.begin();
++    try k.encodeTree(&session, 7, .{
++        mk.v(kv_t, 0, kv_t.length()),     mk.v(h_tree, 0, h_tree.length()), mk.v(ks, 0, ks.length()),
++        mk.v(qs, 0, qs.length()),         mk.v(cs, 0, cs.length()),         mk.v(gated, 0, gated.length()),
++        mk.v(normed, 0, normed.length()), mk.v(cin, 0, cin.length()),       mk.v(cw, 0, cw.length()),
++        mk.v(tail_0, 0, tail_b),          mk.v(tail_out, 0, 7 * stride),
++    }, stride, .{ .depth = &topo.depth, .anc = &topo.anc });
++    try session.submit();
++    try session.drain();
++
++    const got = h_tree.slice(u16, 7 * wide);
++    for (0..7) |r| {
++        @memcpy(tail_ref.contents()[0..tail_b], tail_0.contents()[0..tail_b]);
++        for (0..topo.depth[r] + 1) |d| {
++            const anc: usize = @intCast(topo.anc[r * 16 + d]);
++            @memcpy(h_1.contents()[0 .. wide * 2], h_init.contents()[anc * wide * 2 ..][0 .. wide * 2]);
++            try session.begin();
++            try k.encode(&session, 1, .{
++                mk.v(kv_t, anc * kv_w * 2, kv_w * 2), mk.v(h_1, 0, wide * 2),                   mk.v(ks, 0, ks.length()),
++                mk.v(qs, 0, qs.length()),             mk.v(cs, 0, cs.length()),                 mk.v(gated, 0, wide * 2),
++                mk.v(normed, 0, wide * 2),            mk.v(cin, 0, (tail_rows + 1) * wide * 2), mk.v(cw, 0, cw.length()),
++                mk.v(tail_ref, 0, tail_b),            mk.v(tail_tmp, 0, tail_b),
++            }, stride);
++            try session.submit();
++            try session.drain();
++            @memcpy(tail_ref.contents()[0..tail_b], tail_tmp.contents()[0..tail_b]);
++        }
++        if (!std.mem.eql(u16, h_1.slice(u16, wide), got[r * wide ..][0..wide])) return error.Qwen4TreePleMismatch;
++        if (!std.mem.eql(u16, tail_ref.slice(u16, tail_rows * wide), tail_out.slice(u16, 7 * stride / 2)[r * (stride / 2) ..][0 .. tail_rows * wide])) return error.Qwen4TreePleTailMismatch;
++        if (r == 4) {
++            // Next token after non-prefix kept path [0, 3, 4]: tail_out[4] must match sequential tail_ref bit-for-bit.
++            @memcpy(h_1.contents()[0 .. wide * 2], h_next_in.contents()[0 .. wide * 2]);
++            @memcpy(h_next_tree.contents()[0 .. wide * 2], h_next_in.contents()[0 .. wide * 2]);
++            try session.begin();
++            try k.encode(&session, 1, .{
++                mk.v(kv_next, 0, kv_w * 2), mk.v(h_1, 0, wide * 2),                   mk.v(ks, 0, ks.length()),
++                mk.v(qs, 0, qs.length()),   mk.v(cs, 0, cs.length()),                 mk.v(gated, 0, wide * 2),
++                mk.v(normed, 0, wide * 2),  mk.v(cin, 0, (tail_rows + 1) * wide * 2), mk.v(cw, 0, cw.length()),
++                mk.v(tail_ref, 0, tail_b),  mk.v(tail_tmp, 0, tail_b),
++            }, stride);
++            try session.submit();
++            try session.drain();
++            try session.begin();
++            try k.encode(&session, 1, .{
++                mk.v(kv_next, 0, kv_w * 2),         mk.v(h_next_tree, 0, wide * 2),           mk.v(ks, 0, ks.length()),
++                mk.v(qs, 0, qs.length()),           mk.v(cs, 0, cs.length()),                 mk.v(gated, 0, wide * 2),
++                mk.v(normed, 0, wide * 2),          mk.v(cin, 0, (tail_rows + 1) * wide * 2), mk.v(cw, 0, cw.length()),
++                mk.v(tail_out, 4 * stride, tail_b), mk.v(tail_tmp, 0, tail_b),
++            }, stride);
++            try session.submit();
++            try session.drain();
++            if (!std.mem.eql(u16, h_1.slice(u16, wide), h_next_tree.slice(u16, wide))) return error.Qwen4TreePleNextMismatch;
++        }
++    }
++}
++
++fn gateQwen435bLoad(comptime M: type, a: std.mem.Allocator, device: M.Device) !void {
++    const GdnMod = @import("metal_gdn.zig");
++    const gsrc = try GdnMod.source(a, 16, 32, .sigmoid);
++    defer a.free(gsrc);
++    var gk = try GdnMod.Kernels(M).load(device, gsrc, 16, 32, .sigmoid);
++    defer gk.deinit();
++    if (gk.replay_tree == null) return error.Qwen4TreeUnsupported;
++    var ak = try @import("metal_attention.zig").Kernels(M).load(a, device, .{ .heads = 16, .kv = 2, .index_heads = 4, .index_dim = 128, .rotary = 64, .ratio = 4, .top = 512 });
++    defer ak.deinit();
++    if (ak.verify_tree == null or ak.tree_pool_score == null) return error.Qwen4TreeUnsupported;
++}
++
++pub fn gate(comptime M: type, a: std.mem.Allocator, device: M.Device, queue: M.Queue) !void {
++    try gateGdn(M, a, device, queue);
++    try gateAttn(M, a, device, queue);
++    try gatePle(M, a, device, queue);
++    try gateQwen435bLoad(M, a, device);
++}
+diff --git a/zig/src/families/qwen4/metal_units.zig b/zig/src/families/qwen4/metal_units.zig
+index d35a3021e..4ec3d20a9 100644
+--- a/zig/src/families/qwen4/metal_units.zig
++++ b/zig/src/families/qwen4/metal_units.zig
+@@ -29,7 +29,8 @@ const moe_counters = route_counters + 64;
+ const hc_counters = moe_counters + 64;
+ const moe_gu_counters = hc_counters + 16;
+ const moe_gu_words = 1024;
+-const counter_words = moe_gu_counters + moe_gu_words;
++const mtp_prob_offset = moe_gu_counters + moe_gu_words;
++const counter_words = mtp_prob_offset + 16;
+ /// TF_QWEN4_FUSE when unset: every fusion but 16 (hc boundary) and 32 (boundary route), which slow one-row decode.
+ pub const fuse_default: u32 = ~@as(u32, 16 | 32);
+ /// Routed layers group their pairs by expert from this many rows a forward; fewer rows keep a unit a pair.
+@@ -42,7 +43,7 @@ pub const moe_units = 5;
+ pub fn Kernels(comptime M: type) type {
+     return struct {
+         const Self = @This();
+-        const names = [_][:0]const u8{ "q4u_rot_in", "q4u_rot_out", "q4u_mm1", "q4u_mm4", "q4u_mm8", "q4u_mm16", "q4u_f16mv", "q4m_select", "q4m_swiglu_rot", "q4m_combine", "q4u_mm1r", "q4m_group", "q4m_combine_wb", "q4t_rms", "q4t_add", "q4t_gather", "q4u_rot_out_wb", "q4m_down_glu", "q4m_select_group", "q4u_mm1r_rot", "q4u_mm1r_rot_wb", "q4m_route1", "q4m_down_comb", "q4m_down_comb_wb", "q4u_mm1r_rot_pair", "q4h_boundary_route1", "q4m_route_group", "q4m_gu_glu4", "q4m_gu_glu8", "q4m_gu_glu16", "q4u_mm4_rot", "q4u_mm4_rot_wb", "q4u_mm4_rot_pair", "q4u_mm8_rot", "q4u_mm8_rot_wb", "q4u_mm8_rot_pair", "q4u_mm16_rot", "q4u_mm16_rot_wb", "q4u_mm16_rot_pair" };
++        const names = [_][:0]const u8{ "q4u_rot_in", "q4u_rot_out", "q4u_mm1", "q4u_mm4", "q4u_mm8", "q4u_mm16", "q4u_f16mv", "q4m_select", "q4m_swiglu_rot", "q4m_combine", "q4u_mm1r", "q4m_group", "q4m_combine_wb", "q4t_rms", "q4t_add", "q4t_gather", "q4u_rot_out_wb", "q4m_down_glu", "q4m_select_group", "q4u_mm1r_rot", "q4u_mm1r_rot_wb", "q4m_route1", "q4m_down_comb", "q4m_down_comb_wb", "q4u_mm1r_rot_pair", "q4h_boundary_route1", "q4m_route_group", "q4m_gu_glu4", "q4m_gu_glu8", "q4m_gu_glu16", "q4u_mm4_rot", "q4u_mm4_rot_wb", "q4u_mm4_rot_pair", "q4u_mm8_rot", "q4u_mm8_rot_wb", "q4u_mm8_rot_pair", "q4u_mm16_rot", "q4u_mm16_rot_wb", "q4u_mm16_rot_pair", "q4t_argmax_prob" };
+         /// A kernel's pipeline index, by name.
+         fn pipe(comptime name: []const u8) usize {
+             for (names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
+@@ -172,6 +173,10 @@ pub fn Kernels(comptime M: type) type {
+             e.useResources(k.ids.items, M.ResourceUsage.read);
+             k.encoder = e.id;
+         }
++        /// Clears the cached encoder pointer once a command buffer or foreign encoder ends (prevents pointer reuse).
++        pub fn resetEncoder(k: *Self) void {
++            k.encoder = null;
++        }
+         fn bind1(e: M.ComputeEncoder, t: anytype, i: usize) void {
+             e.setBuffer(t.buffer, t.offset, i);
+         }
+@@ -349,7 +354,23 @@ pub fn Kernels(comptime M: type) type {
+             e.dispatchGroups(.{ .width = (ids.len * y.width + 255) / 256 }, .{ .width = 256 });
+             e.barrier();
+         }
+-
++        /// Greedy top-k (1 or 4) ids (into out_id at id_offset) and fp32 softmax probs (into counters' MTP slots).
++        pub fn argmaxProb(k: *Self, e: M.ComputeEncoder, x: anytype, out_id: M.Buffer, id_offset: usize, slot: usize) !void {
++            return k.topkProb(e, x, out_id, id_offset, slot, 1);
++        }
++        pub fn topkProb(k: *Self, e: M.ComputeEncoder, x: anytype, out_id: M.Buffer, id_offset: usize, slot: usize, topk: usize) !void {
++            if (x.rows == 0 or x.width == 0 or id_offset % 4 != 0 or slot + x.rows * topk > 16) return error.Qwen4UnitsShape;
++            e.setPipeline(k.pipes[comptime pipe("q4t_argmax_prob")]);
++            bind1(e, x, 0);
++            e.setBuffer(out_id, id_offset, 1);
++            e.setBuffer(k.counters.?, (mtp_prob_offset + slot) * 4, 2);
++            e.setValue(TArgs{ .rows = @intCast(x.rows), .width = @intCast(x.width), .x_f32 = f32of(x), .y_f32 = 1, .pad = .{ @intCast(topk), 0, 0 } }, 3);
++            e.dispatchGroups(.{ .width = x.rows }, .{ .width = 1024 });
++            e.barrier();
++        }
++        pub fn readProbs(k: *const Self, out: []f32) void {
++            @memcpy(out, k.counters.?.slice(f32, counter_words)[mtp_prob_offset..][0..out.len]);
++        }
+         pub const Moe = struct { logits: T, picks: T, weights: T, units: T, order: T, plane_gu: T, sums_gu: T, plane_d: T, sums_d: T };
+         /// The residual the combine writes back into, its fp32 injection gates, and their layout.
+         pub const Wb = struct { h: T, injection: T, args: WbArgs };
+diff --git a/zig/src/families/qwen4/mtp.zig b/zig/src/families/qwen4/mtp.zig
+index c53158c51..bba7efb11 100644
+--- a/zig/src/families/qwen4/mtp.zig
++++ b/zig/src/families/qwen4/mtp.zig
+@@ -20,6 +20,10 @@ pub fn Head(comptime B: type) type {
+         has_pending: bool = false,
+         rows_at: usize = 0, // the target position of the window's first saved row
+         rows_n: usize = 0,
++        is_tree: bool = false,
++        tree_base: usize = 0,
++        tree_depth: [16]u8 = @splat(0),
++        tree_anc: [16 * 16]i32 = @splat(0),
+         pub fn bytes(c: *const cfg.Config, capacity: usize) !usize {
+             return std.math.add(usize, (try layout_.Layout.head(c, capacity)).kv_bytes, c.wide() * 2 * (1 + window));
+         }
+@@ -36,6 +40,7 @@ pub fn Head(comptime B: type) type {
+             h.base_pos = 0;
+             h.has_pending = false;
+             h.rows_n = 0;
++            h.is_tree = false;
+         }
+         pub fn kv(h: *const Self, range: layout_.Range) !View {
+             if (range.offset > h.layout.kv_bytes or range.bytes > h.layout.kv_bytes - range.offset) return error.Qwen4StateRange;
+@@ -60,11 +65,15 @@ pub fn Drawn(comptime Buffer: type) type {
+ }
+ /// Head rows at `head.pos` on `hidden`, each with its next token (host ids, or one `Drawn`); logits: the last row's.
+ pub fn run(o: anytype, head: anytype, hidden: anytype, tokens: anytype, logits: bool) !Result(@TypeOf(hidden)) {
++    return runLogits(o, head, hidden, tokens, if (logits) hidden.rows - 1 else null);
++}
++/// Like `run`; when `logits_from` is set, projects rows `logits_from .. rows` through readout and draft head.
++pub fn runLogits(o: anytype, head: anytype, hidden: anytype, tokens: anytype, logits_from: ?usize) !Result(@TypeOf(hidden)) {
+     const c = o.model.c;
+     const m = o.model.mtp orelse return error.Qwen4MtpMissing;
+     const drawn = comptime @typeInfo(@TypeOf(tokens)) == .@"struct";
+     const host: []const u32 = if (drawn) &.{} else tokens;
+-    const rows = if (drawn) 1 else host.len;
++    const rows = if (drawn) hidden.rows else host.len;
+     if (rows == 0 or hidden.rows != rows or hidden.width != c.wide()) return error.Qwen4MtpShape;
+     if (head.pos + rows > head.layout.capacity) return error.Qwen4StateCapacity;
+     const embedded = try o.scratch.take(rows, c.hidden, .bf16);
+@@ -107,8 +116,8 @@ pub fn run(o: anytype, head: anytype, hidden: anytype, tokens: anytype, logits:
+     const mlp = try o.hyper(layer, .mlp, h, c.eps, true);
+     _ = try o.routedWriteback(layer, mlp.mixed, h, mlp.injection.?);
+     head.pos += rows;
+-    if (!logits) return .{ .logits = null, .streams = h };
+-    const out = try o.hyper(layer, .readout, try h.subRows(rows - 1, 1), c.eps, false);
++    const from = logits_from orelse return .{ .logits = null, .streams = h };
++    const out = try o.hyper(layer, .readout, try h.subRows(from, rows - from), c.eps, false);
+     return .{ .logits = if (m.draft_head) |d| try o.draftHead(d, out.mixed) else try o.head(out.mixed), .streams = h };
+ }
+ 
+diff --git a/zig/src/families/qwen4/mtp_serve.zig b/zig/src/families/qwen4/mtp_serve.zig
+index 5e606f720..6ab7c7f51 100644
+--- a/zig/src/families/qwen4/mtp_serve.zig
++++ b/zig/src/families/qwen4/mtp_serve.zig
+@@ -52,11 +52,17 @@ pub fn afterForward(e: anytype, o: anytype, items: anytype, prompt: bool) !void
+ 
+ /// The pending row (if held), then `window_rows` window rows, each with its next token; out: the chained drafts.
+ pub fn step(e: anytype, d: anytype, slot: anytype, window_rows: usize, tokens: []const u32, out: []u32) !void {
++    return stepProbs(e, d, slot, window_rows, tokens, out, null);
++}
++
++/// Like `step`; when `probs` is given and tensor-unit argmax is available, fills each draft's softmax probability.
++pub fn stepProbs(e: anytype, d: anytype, slot: anytype, window_rows: usize, tokens: []const u32, out: []u32, probs: ?[]f32) !void {
+     const c = &e.c;
+     const head = &(slot.head orelse return error.Qwen4MtpMissing);
+     const pending: usize = @intFromBool(head.has_pending);
+     const n = pending + window_rows;
+     if (n == 0 or tokens.len != n or window_rows > head.rows_n) return error.Qwen4MtpRows;
++    if (probs) |ps| if (ps.len != out.len) return error.Qwen4MtpRows;
+     // a head that missed rows (a restored prompt) drafts from the rows it has
+     if (window_rows > 0) head.pos = head.rows_at - pending;
+     const kept = head.pos + n;
+@@ -83,6 +89,8 @@ pub fn step(e: anytype, d: anytype, slot: anytype, window_rows: usize, tokens: [
+     const D = @typeInfo(@TypeOf(d)).pointer.child;
+     if (comptime @hasDecl(@TypeOf(e.gpu), "mtpGather") and @hasField(D, "output")) {
+         if (e.model.mtp.?.draft_embed != null and out.len * 4 <= d.output.length()) {
++            const want_prob = comptime @hasDecl(@TypeOf(e.gpu), "mtpArgmaxProb");
++            const use_prob = want_prob and probs != null and e.gpu.hasUnits() and out.len <= 16;
+             // one command buffer and compute encoder: each step's last row stays in scratch for the next step
+             for (0..out.len) |s| {
+                 if (s > 0) {
+@@ -90,10 +98,11 @@ pub fn step(e: anytype, d: anytype, slot: anytype, window_rows: usize, tokens: [
+                     try e.scratch.rewind(prev.offset + try prev.bytes());
+                     r = try mtp.run(&o, head, prev, mtp.Drawn(@TypeOf(d.output)){ .buffer = d.output, .offset = 4 * (s - 1) }, true);
+                 }
+-                try d.draw(r.logits.?, 4 * s, &.{kept + s + 1}, null, &.{});
++                if (use_prob) try e.gpu.mtpArgmaxProb(r.logits.?, d.output, 4 * s, s) else try d.draw(r.logits.?, 4 * s, &.{kept + s + 1}, null, &.{});
+             }
+             try e.gpu.submit();
+             try d.read(0, out);
++            if (use_prob) e.gpu.mtpReadProbs(probs.?) else if (probs) |ps| @memset(ps, 1);
+             head.pos = kept;
+             return;
+         }
+@@ -111,6 +120,7 @@ pub fn step(e: anytype, d: anytype, slot: anytype, window_rows: usize, tokens: [
+         try d.read(0, &one);
+         token.* = one[0];
+     }
++    if (probs) |ps| @memset(ps, 1);
+     head.pos = kept;
+ }
+ 
+diff --git a/zig/src/families/qwen4/mtp_tree.zig b/zig/src/families/qwen4/mtp_tree.zig
+new file mode 100644
+index 000000000..3f122efaf
+--- /dev/null
++++ b/zig/src/families/qwen4/mtp_tree.zig
+@@ -0,0 +1,184 @@
++//! Single-CB zero-sync batched MTP tree drafting: 1->2->2(->1) GPU-gathered steps build a best-first tree in ~1.7 ms.
++const std = @import("std");
++const cfg = @import("config.zig");
++const mtp = @import("mtp.zig");
++
++pub const max_nodes = 15;
++
++pub const TreeOut = struct {
++    tokens: [max_nodes]u32 = undefined,
++    parents: [max_nodes]i32 = @splat(-1),
++    probs: [max_nodes]f64 = @splat(0),
++    len: usize = 0,
++    is_tree: bool = false,
++};
++
++const Cand = struct { token: u32, parent: i32, depth: u8, cum: f64 };
++
++pub fn enabled() bool {
++    return (@import("sys").environment.read(u32, "TF_QWEN4_MTP_TREE", 1) catch 1) != 0;
++}
++
++fn opsOf(e: anytype, p: *cfg.Problem) @import("gpu_ops.zig").Ops(@TypeOf(e.*).Gpu) {
++    return .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p };
++}
++
++/// Runs a 3- or 4-step fixed-fanout MTP tree (1->2->2->1) in ONE single command buffer with zero mid-tree GPU syncs.
++pub fn stepTree(e: anytype, d: anytype, slot: anytype, window_rows: usize, tokens: []const u32, max_depth: usize, max_out: usize) !TreeOut {
++    const c = &e.c;
++    const head = &(slot.head orelse return error.Qwen4MtpMissing);
++    const pending: usize = @intFromBool(head.has_pending);
++    const n = pending + window_rows;
++    if (n == 0 or tokens.len != n or window_rows > head.rows_n) return error.Qwen4MtpRows;
++    if (window_rows > 0) head.pos = head.rows_at - pending;
++    const kept = head.pos + n;
++    const want_nodes = @min(max_out, max_nodes);
++    var out: TreeOut = .{};
++    if (want_nodes == 0) return out;
++    const m = e.model.mtp orelse return error.Qwen4MtpMissing;
++    if (m.draft_embed == null or d.output.length() < 12 * 4) return error.Qwen4MtpMissing;
++    const do_s1 = max_depth >= 2 and want_nodes >= 2 and kept + 2 <= head.layout.capacity;
++    const do_s2 = do_s1 and max_depth >= 3 and kept + 4 <= head.layout.capacity;
++    const do_s2_both = do_s2 and want_nodes >= 4;
++    const do_s3 = do_s2 and max_depth >= 4 and want_nodes >= 4 and kept + 5 <= head.layout.capacity;
++    var problem: cfg.Problem = .{};
++    var o = opsOf(e, &problem);
++    const row_b = c.wide() * 4;
++
++    try e.gpu.begin();
++    errdefer {
++        head.pos = kept;
++        head.is_tree = false;
++        e.fail();
++        e.gpu.discard();
++    }
++    try e.scratch.rewind(0);
++    std.debug.assert(head.pendingOffset() + c.wide() * 2 == head.rowsOffset());
++    const hid0: @TypeOf(e.scratch).Tensor = .{
++        .buffer = head.buffer,
++        .offset = if (pending == 1) head.pendingOffset() else head.rowsOffset(),
++        .rows = n,
++        .width = c.wide(),
++        .kind = .bf16,
++    };
++    head.has_pending = false;
++    head.is_tree = false;
++
++    // Step 0 (depth 1): absorb kept rows -> top-2 roots into d.output[0..2], probs[0..2].
++    const r0 = try mtp.run(&o, head, hid0, tokens, true);
++    try e.gpu.mtpTopkProb(r0.logits.?, d.output, 0, 0, 2);
++
++    if (do_s1) {
++        // Step 1 (depth 2): 2-row batched MTP on top-2 roots from GPU d.output[0..2] -> d.output[2..6], probs[2..6].
++        const prev0 = try r0.streams.subRows(r0.streams.rows - 1, 1);
++        try e.scratch.rewind(prev0.offset + try prev0.bytes());
++        const hid1 = try e.scratch.take(2, c.wide(), .f32);
++        try e.backend.copy(hid1.buffer, hid1.offset, prev0.buffer, prev0.offset, row_b);
++        try e.backend.copy(hid1.buffer, hid1.offset + row_b, prev0.buffer, prev0.offset, row_b);
++        head.pos = kept;
++        head.is_tree = true;
++        head.tree_base = kept;
++        head.tree_depth[0] = 0;
++        head.tree_depth[1] = 0;
++        head.tree_anc[0] = 0;
++        head.tree_anc[16] = 1;
++        const r1 = try mtp.runLogits(&o, head, hid1, mtp.Drawn(@TypeOf(d.output)){ .buffer = d.output, .offset = 0 }, 0);
++        try e.gpu.mtpTopkProb(r1.logits.?, d.output, 2 * 4, 2, 2);
++
++        if (do_s2) {
++            // Step 2 (depth 3): 1-row primary path when want_nodes <= 3, else 2-row on both roots' top-1 children.
++            try e.backend.copy(d.output, 6 * 4, d.output, 2 * 4, 4);
++            if (do_s2_both) try e.backend.copy(d.output, 7 * 4, d.output, 4 * 4, 4);
++            const r1_in = if (do_s2_both) r1.streams else try r1.streams.subRows(0, 1);
++            try e.scratch.rewind(r1_in.offset + try r1_in.bytes());
++            head.pos = kept + 2;
++            head.is_tree = true;
++            head.tree_base = kept;
++            head.tree_depth[0] = 1;
++            head.tree_anc[0] = 0;
++            head.tree_anc[1] = 2;
++            if (do_s2_both) {
++                head.tree_depth[1] = 1;
++                head.tree_anc[16] = 1;
++                head.tree_anc[17] = 3;
++            }
++            const r2 = try mtp.runLogits(&o, head, r1_in, mtp.Drawn(@TypeOf(d.output)){ .buffer = d.output, .offset = 6 * 4 }, 0);
++            try e.gpu.mtpTopkProb(r2.logits.?, d.output, 8 * 4, 6, 1);
++
++            if (do_s3) {
++                // Step 3 (depth 4): 1-row continuation along primary greedy path [0, 2, 4] -> d.output[10], probs[8].
++                const prev2 = try r2.streams.subRows(0, 1);
++                try e.scratch.rewind(prev2.offset + try prev2.bytes());
++                head.pos = kept + 4;
++                head.is_tree = true;
++                head.tree_base = kept;
++                head.tree_depth[0] = 2;
++                head.tree_anc[0] = 0;
++                head.tree_anc[1] = 2;
++                head.tree_anc[2] = 4;
++                const r3 = try mtp.runLogits(&o, head, prev2, mtp.Drawn(@TypeOf(d.output)){ .buffer = d.output, .offset = 8 * 4 }, 0);
++                try e.gpu.mtpTopkProb(r3.logits.?, d.output, 10 * 4, 8, 1);
++            }
++        }
++    }
++
++    try e.gpu.submit();
++    head.pos = kept;
++    head.is_tree = false;
++
++    const n_ids: usize = if (do_s3) 11 else if (do_s2_both) 10 else if (do_s2) 9 else if (do_s1) 6 else 2;
++    const n_p: usize = if (do_s3) 9 else if (do_s2_both) 8 else if (do_s2) 7 else if (do_s1) 6 else 2;
++    var ids: [11]u32 = @splat(0);
++    var p: [9]f32 = @splat(0);
++    try d.read(0, ids[0..n_ids]);
++    e.gpu.mtpReadProbs(p[0..n_p]);
++
++    var pool: [9]Cand = undefined;
++    var npool: usize = 0;
++    pool[0] = .{ .token = ids[0], .parent = -1, .depth = 0, .cum = p[0] };
++    pool[1] = .{ .token = ids[1], .parent = -1, .depth = 0, .cum = p[1] };
++    npool = 2;
++    if (do_s1) {
++        pool[2] = .{ .token = ids[2], .parent = 0, .depth = 1, .cum = @as(f64, p[0]) * p[2] };
++        pool[3] = .{ .token = ids[3], .parent = 0, .depth = 1, .cum = @as(f64, p[0]) * p[3] };
++        pool[4] = .{ .token = ids[4], .parent = 1, .depth = 1, .cum = @as(f64, p[1]) * p[4] };
++        pool[5] = .{ .token = ids[5], .parent = 1, .depth = 1, .cum = @as(f64, p[1]) * p[5] };
++        npool = 6;
++    }
++    if (do_s2) {
++        pool[6] = .{ .token = ids[8], .parent = 2, .depth = 2, .cum = pool[2].cum * p[6] };
++        npool = 7;
++        if (do_s2_both) {
++            pool[7] = .{ .token = ids[9], .parent = 4, .depth = 2, .cum = pool[4].cum * p[7] };
++            npool = 8;
++        }
++    }
++    if (do_s3) {
++        pool[8] = .{ .token = ids[10], .parent = 6, .depth = 3, .cum = pool[6].cum * p[8] };
++        npool = 9;
++    }
++
++    // Best-first within want_nodes; branch off primary chain only when cum >= 0.18 to justify tree verify.
++    var map: [9]i32 = @splat(-1);
++    while (out.len < want_nodes) {
++        var best: ?usize = null;
++        for (0..npool) |i| {
++            if (map[i] >= 0) continue;
++            const par = pool[i].parent;
++            if (par >= 0 and map[@intCast(par)] < 0) continue;
++            const primary = (i == 0 or i == 2 or i == 6 or i == 8);
++            if (!primary and pool[i].cum < 0.18) continue;
++            if (out.len > 0 and pool[i].cum < 0.04) continue;
++            if (best == null or pool[i].cum > pool[best.?].cum or (pool[i].cum == pool[best.?].cum and pool[i].depth < pool[best.?].depth)) best = i;
++        }
++        const idx = best orelse break;
++        const at = out.len;
++        map[idx] = @intCast(at);
++        out.tokens[at] = pool[idx].token;
++        out.parents[at] = if (pool[idx].parent < 0) -1 else map[@intCast(pool[idx].parent)];
++        out.probs[at] = pool[idx].cum;
++        if (out.parents[at] != @as(i32, @intCast(at)) - 1) out.is_tree = true;
++        out.len += 1;
++    }
++    return out;
++}
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index f78c721b5..298bcf522 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -191,7 +191,8 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 if (comptime @hasDecl(E.Gpu, "mtpRms")) if (e.model.mtp != null and o.mtp_drafts != null) {
+                     h.mtp_step_ms = try @import("mtp_serve.zig").stepMs(e, h.adapter.draftDrawer());
+                     for (&h.auto_window, w) |*v, cost| v.* = cost.ms;
+-                    const pass = h.drafter.?.drafter().facts().step_ms * 7;
++                    const df = h.drafter.?.drafter().facts();
++                    const pass = df.step_ms * @as(f64, @floatFromInt(if (df.tree_nodes > 0) df.tree_nodes else df.depth));
+                     h.auto = .{ .a = a, .adapter = &h.adapter, .dflash = h.drafter.?.drafter(), .costs = .{ .window = &h.auto_window, .mtp_step = h.mtp_step_ms, .dflash_pass = pass }, .mtp_depth = o.mtp_drafts.? };
+                     std.log.info("qwen4: auto drafts (MTP step {d:.2} ms, DFlash2 pass {d:.2} ms, prompt lookup)", .{ h.mtp_step_ms, pass });
+                 };
+@@ -228,6 +229,9 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 facts.window_costs = &h.window_costs;
+                 facts.draft_prior = &mtp_prior;
+                 facts.draft_confidence = o.mtp_confidence;
++                if (o.mtp_confidence != null and @hasDecl(E.Gpu, "mtpArgmaxProb") and e.gpu.hasUnits()) {
++                    facts.draft_probabilities = true;
++                }
+             }
+             facts.copy_drafts = o.drafts and !h.automatic(); // auto prices prompt lookup itself
+             h.config = try L.Config.init(a, facts, @intCast(e.o.window), @intCast(e.o.window - 1));
+diff --git a/zig/src/families/qwen4/qwen4.zig b/zig/src/families/qwen4/qwen4.zig
+index eb96e58f8..6ff7543ed 100644
+--- a/zig/src/families/qwen4/qwen4.zig
++++ b/zig/src/families/qwen4/qwen4.zig
+@@ -21,6 +21,7 @@ pub const metal_draw = @import("metal_draw.zig");
+ pub const metal_gpu = @import("metal_gpu.zig");
+ pub const metal_taps = @import("metal_taps.zig");
+ pub const metal_hc32 = @import("metal_hc32.zig");
++pub const metal_tree_gate = @import("metal_tree_gate.zig");
+ pub const cuda_gpu = @import("cuda_gpu.zig");
+ pub const reader = @import("reader.zig");
+ pub const node_gate = @import("node_gate.zig");
+diff --git a/zig/src/families/qwen4/spec_choice.zig b/zig/src/families/qwen4/spec_choice.zig
+index 69167c832..78a3ee7d6 100644
+--- a/zig/src/families/qwen4/spec_choice.zig
++++ b/zig/src/families/qwen4/spec_choice.zig
+@@ -37,7 +37,7 @@ pub const Measured = struct {
+ };
+ 
+ /// What each source can offer this round (0: none); `order`: the lookup's match (0: 6-gram, 1: 4-gram, 2: 3-gram).
+-pub const Offer = struct { mtp: usize = 0, dflash: usize = 0, lookup: usize = 0, order: usize = 0 };
++pub const Offer = struct { mtp: usize = 0, dflash: usize = 0, lookup: usize = 0, order: usize = 0, dflash_tree: bool = false };
+ pub const Choice = struct { source: Source, k: usize, value: f64, probe: bool = false };
+ 
+ /// Landing probability per position: cumulative P(accepted > i) for neural heads, conditional for copies.
+@@ -60,7 +60,11 @@ pub const Rates = struct {
+     fn expected(r: Rates, k: usize) f64 {
+         var tokens: f64 = 1;
+         if (!r.geometric) {
+-            for (0..k) |i| tokens += r.p[@min(i, max_drafts - 1)];
++            var cap: f64 = 1;
++            for (0..k) |i| {
++                cap = @min(cap, r.p[@min(i, max_drafts - 1)]);
++                tokens += cap;
++            }
+             return tokens;
+         }
+         var run: f64 = 1;
+@@ -70,15 +74,17 @@ pub const Rates = struct {
+         }
+         return tokens;
+     }
+-    /// Neural heads update cumulative P(accepted > i) across all known positions; copies update conditional rates.
++    /// Neural heads update cumulative P(accepted > i) on offered slots (monotone tail); copies use conditional rates.
+     fn observe(r: *Rates, offered: usize, accepted: usize, rate: f64) void {
+         const n = @min(offered, max_drafts);
+         if (!r.geometric) {
+-            const limit = if (accepted < offered) max_drafts else n;
+-            for (0..limit) |i| {
++            for (0..n) |i| {
+                 const hit: f64 = if (i < accepted) 1 else 0;
+                 r.p[i] += rate * (hit - r.p[i]);
+             }
++            if (n > 0) for (n..max_drafts) |i| {
++                if (r.p[i] > r.p[i - 1]) r.p[i] = r.p[i - 1];
++            };
+             return;
+         }
+         for (0..n) |i| {
+@@ -90,7 +96,7 @@ pub const Rates = struct {
+     }
+ };
+ 
+-pub const mtp_prior = [_]f64{ 0.78, 0.41, 0.12, 0.03, 0.006, 0.001, 0.0005 };
++pub const mtp_prior = [_]f64{ 0.80, 0.55, 0.30, 0.16, 0.08, 0.04, 0.02 };
+ pub const dflash_prior = [_]f64{ 0.85, 0.68, 0.53, 0.40, 0.29, 0.20, 0.14 };
+ /// A copy's priors by match (6-, 4-, 3-gram): a long match usually runs on, so it takes the round until scored down.
+ pub const copy_prior = [3]Rates{ Rates.copy(0.75, 0.92), Rates.copy(0.6, 0.9), Rates.copy(0.45, 0.85) };
+@@ -108,7 +114,7 @@ pub const Stream = struct {
+     gap: [3]u64 = @splat(0), // 0: probe_every; rounds before a left-out source probes: doubles (to 192) while its probes lose by a fifth
+     warmup: u64 = 2, // the first rounds alternate the model sources, so each has rounds of its own to learn from
+     alone: bool = true, // this round drafts no other stream: measured ms price it (a shared round's do not)
+-    deepen_every: u64 = 16, // a model source's chain goes one draft past its best this often, so deeper positions are measured
++    deepen_every: u64 = 8, // a model source's chain goes one draft past its best this often, so deeper positions are measured
+ 
+     fn gapOf(s: *const Stream, i: usize) u64 {
+         return if (s.gap[i] > 0) s.gap[i] else s.probe_every;
+@@ -134,7 +140,8 @@ pub const Stream = struct {
+         var own: [3]?Choice = @splat(null);
+         for ([_]Source{ .mtp, .dflash, .lookup }, [_]usize{ offer.mtp, offer.dflash, offer.lookup }, 0..) |source, n, i| {
+             const top: usize = @min(n, max_drafts); // a usize: @min alone narrows to max_drafts' width
+-            for (1..top + 1) |k| {
++            const lo: usize = if (source == .dflash and offer.dflash_tree and top > 0) top else 1;
++            for (lo..top + 1) |k| {
+                 const v = s.value(c, source, k) orelse break;
+                 if (own[i] == null or v > own[i].?.value) own[i] = .{ .source = source, .k = k, .value = v };
+             }
+@@ -152,6 +159,7 @@ pub const Stream = struct {
+             best.probe = true;
+             break;
+         };
++        if (best.source == .dflash and offer.dflash >= 7 and s.rates[1].p[0] >= 0.88 and s.rates[1].p[1] >= 0.65) best.k = @max(best.k, 7);
+         const most = switch (best.source) {
+             .mtp => offer.mtp,
+             .dflash => offer.dflash,
+@@ -189,7 +197,7 @@ pub const Stream = struct {
+         var s: Stream = .{};
+         if (pool.streams == 0) return s;
+         for (&s.rates, pool.rates) |*dst, src| for (&dst.p, src.p) |*a, b| {
+-            a.* = 0.5 * (a.* + b);
++            a.* = 0.7 * a.* + 0.3 * b;
+         };
+         s.copies = pool.copies;
+         s.warmup = 2;
+@@ -212,7 +220,8 @@ pub const Stream = struct {
+                 run *= r.at(i);
+                 v.* = run;
+             } else {
+-                v.* = r.p[@min(i, max_drafts - 1)];
++                run = @min(run, r.p[@min(i, max_drafts - 1)]);
++                v.* = run;
+             }
+         }
+     }
+@@ -315,4 +324,11 @@ test "spec choice: cumulative tokens-per-round drops all deep slots on early mis
+     try std.testing.expectEqual(Source.mtp, chat_pick.source);
+     try std.testing.expect(s.rates[1].p[5] < 0.05);
+     try std.testing.expect(!s.wants(.dflash, 6));
++    // Partial-depth offers must not censor unobserved deeper slots to zero (e.g. MTP k=2 -> p[2] stays usable).
++    var m: Stream = .{ .warmup = 0, .probe_every = 1000, .deepen_every = 1000 };
++    for (0..10) |_| {
++        m.observe(.mtp, 2, 2);
++        m.observe(.mtp, 2, 1);
++    }
++    try std.testing.expect(m.rates[0].p[2] > 0.25);
+ }
+diff --git a/zig/src/families/qwen4/state.zig b/zig/src/families/qwen4/state.zig
+index 8c172703d..647b7001c 100644
+--- a/zig/src/families/qwen4/state.zig
++++ b/zig/src/families/qwen4/state.zig
+@@ -27,9 +27,19 @@ pub fn State(comptime B: type) type {
+         gdn_cur: u8 = 0, // committed recurrent frame (0 or 1) while deferred GDN replay is active
+         gdn_rec: u8 = 0, // replay record frame (2 + gdn_rec) holding the prior verify's kept rows
+         gdn_pending: u8 = 0, // kept rows in PREV waiting to be replayed into the next committed state
++        gdn_keep_path: [16]i32 = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
++        gdn_keep_nonprefix: bool = false, // true when gdn_keep_path differs from 0..gdn_pending-1
+         conv_frame: u8 = 0, // current committed conv/ple frame (0..window)
+         conv_base: u8 = 1, // first conv/ple output frame for an active deferred replay forward
+         gdn_replayed: bool = false, // active forward ran in deferred GDN replay mode
++        is_tree: bool = false, // active forward has non-chain tree parents
++        tree_parents: [16]i32 = @splat(-1),
++        tree_depth: [16]u8 = @splat(0),
++        tree_anc: [16 * 16]i32 = @splat(0), // [r * 16 + d] = ancestor row of r at depth d
++        tree_gdn: [16 * 18]i32 = @splat(0), // FZ_GDN_TREE layout: parent, depth, anc[0..15]
++        tree_slot: [16]i32 = @splat(0), // branch checkpoint frame slot (0..12) for rows with SAVE_MASK bit set
++        tree_save_mask: u32 = 0, // bit r set iff some row c > r + 1 has parent r
++        tree_tokens: [16]u32 = @splat(0), // window tokens for tree keepPath compaction
+         recorded: [cfg.max_layers]bool = @splat(false),
+         /// Slots' M-RoPE positions: empty (plain) for text; the adapter sets an image prompt's before its pass.
+         rope: @import("rope.zig").Rope = .{},
+@@ -78,9 +88,48 @@ pub fn State(comptime B: type) type {
+             s.gdn_cur = 0;
+             s.gdn_rec = 0;
+             s.gdn_pending = 0;
++            s.gdn_keep_nonprefix = false;
++            for (&s.gdn_keep_path, 0..) |*x, i| x.* = @intCast(i);
+             s.conv_frame = 0;
+             s.conv_base = 1;
+             s.gdn_replayed = false;
++            s.is_tree = false;
++        }
++        /// Populates tree topology for the current working window; returns whether parents form a non-chain tree.
++        pub fn setTree(s: *Self, parents: []const i32) !bool {
++            if (s.phase != .working or parents.len != s.rows or s.rows == 0 or s.rows > 16) return error.Qwen4StatePhase;
++            if (parents[0] != -1) return error.Qwen4TreeUnsupported;
++            var non_chain = false;
++            for (parents, 0..) |p, r| {
++                if (r > 0 and (p < 0 or p >= @as(i32, @intCast(r)))) return error.Qwen4TreeUnsupported;
++                if (p != @as(i32, @intCast(r)) - 1) non_chain = true;
++                s.tree_parents[r] = p;
++                s.tree_depth[r] = if (r == 0) 0 else s.tree_depth[@intCast(p)] + 1;
++                const d = s.tree_depth[r];
++                if (d >= 16) return error.Qwen4TreeUnsupported;
++                if (r > 0) @memcpy(s.tree_anc[r * 16 ..][0..d], s.tree_anc[@as(usize, @intCast(p)) * 16 ..][0..d]);
++                s.tree_anc[r * 16 + d] = @intCast(r);
++                s.tree_gdn[r * 18] = p;
++                s.tree_gdn[r * 18 + 1] = d;
++                @memcpy(s.tree_gdn[r * 18 + 2 ..][0 .. d + 1], s.tree_anc[r * 16 ..][0 .. d + 1]);
++            }
++            s.tree_save_mask = 0;
++            var next_slot: i32 = 0;
++            for (0..s.rows) |r| {
++                var needs = false;
++                if (r + 2 < s.rows) for (r + 2..s.rows) |c| if (s.tree_parents[c] == @as(i32, @intCast(r))) {
++                    needs = true;
++                    break;
++                };
++                if (needs) {
++                    if (next_slot > @as(i32, @intCast(s.window)) - 4) return error.Qwen4TreeUnsupported;
++                    s.tree_save_mask |= @as(u32, 1) << @intCast(r);
++                    s.tree_slot[r] = next_slot;
++                    next_slot += 1;
++                } else s.tree_slot[r] = 0;
++            }
++            s.is_tree = non_chain;
++            return non_chain;
+         }
+         pub fn gdnDeferred(s: *const Self) bool {
+             return s.gdn_pending != 0 or s.gdn_cur != 0 or s.conv_frame != 0;
+@@ -189,33 +238,73 @@ pub fn State(comptime B: type) type {
+                 if ((layer.conv.bytes != 0 or layer.ple.bytes != 0) and !s.recorded[i]) return error.Qwen4StateMissingRow;
+             }
+             for (tokens) |token| if (token >= s.c.vocab) return error.TokenOutOfRange;
+-            @memcpy(s.tokens[s.base_pos..][0..tokens.len], tokens);
++            if (s.is_tree) {
++                @memcpy(s.tree_tokens[0..tokens.len], tokens);
++                s.tokens[s.base_pos] = tokens[0];
++            } else @memcpy(s.tokens[s.base_pos..][0..tokens.len], tokens);
+             s.pos = s.base_pos + tokens.len;
+             s.phase = .verified;
+         }
+         /// The lane verifier passes a prefix count; no discarded row's state is replayed or reused.
+         pub fn keep(s: *Self, count: usize) !void {
++            var prefix: [16]u32 = undefined;
++            if (count <= 16 and s.rows <= s.window) {
++                for (0..count) |i| prefix[i] = @intCast(i);
++                return s.keepPath(prefix[0..count]);
++            }
+             if (s.phase != .verified or count > s.rows or (s.rows > s.window and count != 0 and count != s.rows)) return error.Qwen4StatePhase;
++            s.poison();
++            if (count > 0) {
++                s.base_valid = false;
++                try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + s.rowFrame(count - 1) * s.layout.state_bytes, s.layout.state_bytes);
++            }
++            s.pos = s.base_pos + count;
++            s.rows = 0;
++            s.base_valid = false;
++            s.is_tree = false;
++            s.phase = .ready;
++        }
++        /// Commits a tree or chain path of verified rows; discarded branches are never replayed or reused.
++        pub fn keepPath(s: *Self, path: []const u32) !void {
++            const count = path.len;
++            if (s.phase != .verified or count > s.rows or count > 16) return error.Qwen4StatePhase;
++            var nonprefix = false;
++            for (path, 0..) |row_idx, i| {
++                if (row_idx >= s.rows) return error.Qwen4StateRow;
++                if (i == 0 and row_idx != 0) return error.Qwen4StateRow;
++                if (i > 0) {
++                    const parent: i32 = if (s.is_tree) s.tree_parents[row_idx] else @as(i32, @intCast(row_idx)) - 1;
++                    if (parent != @as(i32, @intCast(path[i - 1]))) return error.Qwen4StateRow;
++                }
++                if (row_idx != i) nonprefix = true;
++            }
++            if (s.is_tree and count > 0) for (path, 0..) |row_idx, i| {
++                s.tokens[s.base_pos + i] = s.tree_tokens[row_idx];
++            };
+             if (s.gdn_replayed) {
+                 s.gdn_cur = 1 - s.gdn_cur;
+                 if (count > 0) {
+                     s.gdn_rec = 1 - s.gdn_rec;
+                     s.gdn_pending = @intCast(count);
+-                    s.conv_frame = @intCast(@as(usize, s.conv_base) + count - 1);
++                    s.gdn_keep_nonprefix = nonprefix;
++                    for (path, 0..) |row_idx, i| s.gdn_keep_path[i] = @intCast(row_idx);
++                    s.conv_frame = @intCast(@as(usize, s.conv_base) + path[count - 1]);
+                 } else {
+                     s.gdn_pending = 0;
++                    s.gdn_keep_nonprefix = false;
+                 }
+                 s.gdn_replayed = false;
+             } else {
+                 s.poison();
+                 if (count > 0) {
+                     s.base_valid = false; // a failed copy may leave the current frame half written
+-                    try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + s.rowFrame(count - 1) * s.layout.state_bytes, s.layout.state_bytes);
++                    try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + s.rowFrame(path[count - 1]) * s.layout.state_bytes, s.layout.state_bytes);
+                 }
+             }
+             s.pos = s.base_pos + count;
+             s.rows = 0;
+             s.base_valid = false;
++            s.is_tree = false;
+             s.phase = .ready;
+         }
+         /// An interrupted forward leaves the current frame as it was; a failed keep copy requires reset instead.
+@@ -225,6 +314,7 @@ pub fn State(comptime B: type) type {
+             s.rows = 0;
+             s.base_valid = false;
+             s.gdn_replayed = false;
++            s.is_tree = false;
+             s.phase = .ready;
+         }
+     };
+diff --git a/zig/src/native/qwen4_dflash2.zig b/zig/src/native/qwen4_dflash2.zig
+index 25ca16cbd..3ec2bb41c 100644
+--- a/zig/src/native/qwen4_dflash2.zig
++++ b/zig/src/native/qwen4_dflash2.zig
+@@ -8,7 +8,25 @@ const rt = q.dflash.runtime_model;
+ const cfg = q.dflash.config;
+ const proj = tf.exl3_projection;
+ const dr = lanes.drafter;
+-const Lane = struct { context: *rt.Context, held: [7]u32 = undefined, count: usize = 0 };
++const max_nodes = 15;
++const Lane = struct {
++    context: *rt.Context,
++    held: [max_nodes]u32 = undefined,
++    parents: [max_nodes]i32 = undefined,
++    own: [max_nodes]f64 = undefined,
++    chances: [max_nodes]f64 = undefined,
++    count: usize = 0,
++    is_tree: bool = false,
++    landing: lanes.draft_tree.Landing = .{},
++};
++const Gumbel = struct {
++    seed: u64,
++    fn draw(ptr: *anyopaque, pos: u64, token: u32) anyerror!f64 {
++        const g: *const Gumbel = @ptrCast(@alignCast(ptr));
++        const u = @min(lanes.gpu_rule.uniform24(g.seed, @intCast(pos), token), @as(f32, @bitCast(@as(u32, 0x3F7FFFFF))));
++        return -@log(-@log(@as(f64, u)));
++    }
++};
+ /// Streams one draft pass takes together (rt.Model.proposeBatch), each a block of eight rows through the head.
+ const batch = 8;
+ /// Acceptance by depth until a stream has its own: the model card's greedy acceptance lengths, about 3 to 5.8.
+@@ -46,6 +64,8 @@ const Units = struct {
+                 const yv: View = .{ .buffer = y, .offset = y_off, .rows = rows, .width = n, .kind = .bf16 };
+                 const pv: View = .{ .buffer = u.plane, .rows = rows, .width = k / 2, .kind = .f32 };
+                 const sv: View = .{ .buffer = u.sums, .rows = rows, .width = n, .kind = .f32 };
++                ks.resetEncoder();
++                defer ks.resetEncoder();
+                 try ks.dense(e, Stage{}, &mats, k, xv, pv, sv, yv, n, &.{0}, null);
+             }
+         };
+@@ -65,6 +85,7 @@ pub const Drafter = struct {
+     units: ?Units = null, // the target's tensor-unit kernels run the head where it has them
+     lanes: std.AutoHashMapUnmanaged(*lanes.Stream, Lane) = .empty,
+     step_ms: f64 = 0,
++    tree_nodes: usize = max_nodes,
+ 
+     /// Device bytes beyond the target's: the checkpoint, the head's scratch and `streams` streams' caches and taps.
+     pub fn reserve(a: std.mem.Allocator, io: std.Io, dir: []const u8, streams: usize, layers: usize, tap_rows: usize) !u64 {
+@@ -111,8 +132,9 @@ pub const Drafter = struct {
+         if (!std.mem.eql(u32, d.model.graph.config.tapIds(), cfg.qwen4_tap_ids[0..5])) return error.UnsupportedDraftTaps;
+         if (d.model.graph.config.block != 8) return error.BadDraftConfig;
+         try d.model.setTreeBlock(8);
++        d.tree_nodes = lanes.draft_tree.nodes(16, false) catch max_nodes;
+         try d.warm();
+-        std.log.info("qwen4: DFlash2 drafter loaded; a block pass {d:.2} ms", .{d.step_ms * 7});
++        std.log.info("qwen4: DFlash2 drafter loaded; a block pass {d:.2} ms (tree nodes {d})", .{ d.step_ms * 7, d.tree_nodes });
+         return d;
+     }
+ 
+@@ -159,8 +181,10 @@ pub const Drafter = struct {
+         return @as(usize, c.window) * c.tapWidth() * 2 + @as(usize, c.layers) * (c.window + 16) * c.kvWidth() * 4;
+     }
+ 
++    const vtable_chain: dr.Drafter.VTable = .{ .taps = taps, .facts = facts, .open = open, .absorb = absorb, .hold = hold, .held = held, .release = release };
++    const vtable_tree: dr.Drafter.VTable = .{ .taps = taps, .facts = facts, .open = open, .absorb = absorb, .hold = hold, .held = held, .release = release, .tree = treeFn, .chances = chancesFn };
+     pub fn drafter(d: *Drafter) dr.Drafter {
+-        return .{ .kind = "DFlash2", .ptr = d, .vtable = &.{ .taps = taps, .facts = facts, .open = open, .absorb = absorb, .hold = hold, .held = held, .release = release } };
++        return .{ .kind = "DFlash2", .ptr = d, .vtable = if (d.tree_nodes > 0) &vtable_tree else &vtable_chain };
+     }
+     fn self(ptr: *anyopaque) *Drafter {
+         return @ptrCast(@alignCast(ptr));
+@@ -172,8 +196,9 @@ pub const Drafter = struct {
+         const d = self(ptr);
+         const c = d.model.graph.config;
+         const kv = @as(usize, c.layers) * (c.window + 16) * c.kvWidth() * 4;
+-        // one block pass drafts every depth: the rule prices a drafted round as that pass, whatever its depth
+-        return .{ .depth = 7, .fixed_block = true, .step_ms = d.step_ms, .prior = &prior, .batched = true, .draft_kv = .{ .bytes = kv, .dtype = .bf16 }, .stream_bytes = streamBytesOf(c) };
++        // one block pass drafts every depth: scale step_ms by tree_nodes so fixed_block prices the exact block pass
++        const step_ms = if (d.tree_nodes > 0) d.step_ms * 7.0 / @as(f64, @floatFromInt(d.tree_nodes)) else d.step_ms;
++        return .{ .depth = 7, .fixed_block = true, .step_ms = step_ms, .prior = &prior, .batched = true, .draft_kv = .{ .bytes = kv, .dtype = .bf16 }, .stream_bytes = streamBytesOf(c), .tree_nodes = @intCast(d.tree_nodes), .shared_cap = if (d.tree_nodes > 0) 7 else 0, .chances = d.tree_nodes > 0, .slack = if (d.tree_nodes > 0) 3 else 1 };
+     }
+     fn open(ptr: *anyopaque, s: *lanes.Stream) !void {
+         const d = self(ptr);
+@@ -190,7 +215,16 @@ pub const Drafter = struct {
+             const l = d.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+             const x = l.context;
+             const f = item.features;
+-            if (f.space != .host or f.dtype != .bf16 or f.ready != .none or f.row_bytes != c.tapWidth() * 2 or item.rows != null) return error.BadQwen4Features;
++            if (f.space != .host or f.dtype != .bf16 or f.ready != .none or f.row_bytes != c.tapWidth() * 2) return error.BadQwen4Features;
++            if (!item.prompt and l.is_tree and item.offered > 0) {
++                var pref: [16]u32 = undefined;
++                const kept_rows: []const u32 = if (item.rows) |rs| rs else blk: {
++                    const n = @min(item.follow.len, pref.len);
++                    for (0..n) |i| pref[i] = @intCast(i);
++                    break :blk pref[0..n];
++                };
++                l.landing.observeTree(item.stream.sampling != null, l.parents[0..l.count], l.own[0..l.count], item.offered, kept_rows);
++            }
+             if (x.committed_end == 0 and item.start > 0) {
+                 x.committed_end = item.start;
+                 x.context = .{ .cache = 1, .begin = item.start, .end = item.start };
+@@ -198,8 +232,16 @@ pub const Drafter = struct {
+             }
+             if (x.committed_end != item.start) return error.DraftContextGap;
+             const bytes: [*]const u8 = @ptrFromInt(f.buffer + f.offset);
+-            try x.ring(c).absorbBytes(bytes[0 .. @as(usize, f.rows) * f.row_bytes], f.rows);
++            if (item.rows) |rows| {
++                for (rows) |row| {
++                    if (row >= f.rows) return error.BadQwen4Features;
++                    try x.ring(c).absorbBytes(bytes[@as(usize, row) * f.row_bytes ..][0..f.row_bytes], 1);
++                }
++            } else {
++                try x.ring(c).absorbBytes(bytes[0 .. @as(usize, f.rows) * f.row_bytes], f.rows);
++            }
+             l.count = 0;
++            l.is_tree = false;
+         }
+     }
+     fn hold(ptr: *anyopaque, items: []const dr.Hold) !void {
+@@ -207,15 +249,23 @@ pub const Drafter = struct {
+         defer pool.pop();
+         const d = self(ptr);
+         var proposals: [batch]rt.Model.Proposal = undefined;
++        var noises: [batch]Gumbel = undefined;
+         var trees: [batch]q.dflash.selector.Tree = undefined;
+         var first: usize = 0;
++        const limit: u32 = if (d.tree_nodes > 0) @intCast(d.tree_nodes) else 7;
+         while (first < items.len) {
+             const n = @min(items.len - first, batch);
+-            for (items[first..][0..n], proposals[0..n]) |item, *p| {
++            for (items[first..][0..n], proposals[0..n], noises[0..n]) |item, *p, *g| {
+                 const l = d.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+-                if (item.depth == 0 or item.depth > 7 or item.position != l.context.committed_end + 1 or item.lanes != null) return error.BadDraftPosition;
++                if (item.depth == 0 or item.depth > limit or item.position != l.context.committed_end + 1 or item.lanes != null) return error.BadDraftPosition;
+                 l.count = 0;
+-                p.* = .{ .context = l.context, .pending = item.pending, .nodes = item.depth, .chain = true };
++                l.is_tree = false;
++                if (item.sampling) |sp| {
++                    g.* = .{ .seed = sp.seed };
++                    p.* = .{ .context = l.context, .pending = item.pending, .nodes = item.depth, .chain = d.tree_nodes == 0, .noise = .{ .ptr = g, .draw = Gumbel.draw }, .temperature = sp.temperature };
++                } else {
++                    p.* = .{ .context = l.context, .pending = item.pending, .nodes = item.depth, .chain = d.tree_nodes == 0 };
++                }
+             }
+             if (n == 1) {
+                 try d.model.swap(proposals[0].context.?);
+@@ -226,14 +276,45 @@ pub const Drafter = struct {
+             defer for (trees[0..n]) |*tree| tree.deinit();
+             for (items[first..][0..n], trees[0..n]) |item, tree| {
+                 const l = d.lanes.getPtr(item.stream).?;
+-                if (tree.tokens.len != item.depth) return error.ShortDraftChain;
+-                for (tree.parents, 0..) |p, i| if (p != @as(i32, @intCast(i)) - 1) return error.NotDraftChain;
+-                @memcpy(l.held[0..item.depth], tree.tokens);
+-                l.count = item.depth;
++                if (tree.tokens.len == 0 or tree.tokens.len > max_nodes) return error.ShortDraftChain;
++                if (d.tree_nodes == 0) {
++                    if (tree.tokens.len != item.depth) return error.ShortDraftChain;
++                    for (tree.parents, 0..) |p, i| if (p != @as(i32, @intCast(i)) - 1) return error.NotDraftChain;
++                }
++                const tn = tree.tokens.len;
++                @memcpy(l.held[0..tn], tree.tokens);
++                @memcpy(l.parents[0..tn], tree.parents);
++                l.count = tn;
++                l.is_tree = d.tree_nodes > 0;
++                if (l.is_tree) {
++                    const sampled = item.sampling != null;
++                    for (0..tn) |i| {
++                        const par = tree.parents[i];
++                        l.own[i] = if (par < 0) tree.scores[i] else tree.scores[i] - tree.scores[@intCast(par)];
++                        const par_p: f64 = if (par < 0) 1.0 else l.chances[@intCast(par)];
++                        l.chances[i] = par_p * l.landing.chance(sampled, l.own[i]);
++                    }
++                }
+             }
+             first += n;
+         }
+     }
++    fn treeFn(ptr: *anyopaque, s: *lanes.Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
++        const d = self(ptr);
++        const l = d.lanes.getPtr(s) orelse return null;
++        if (!l.is_tree or l.count == 0) return null;
++        const toks = try gpa.dupe(u32, l.held[0..l.count]);
++        errdefer gpa.free(toks);
++        const pars = try gpa.dupe(i32, l.parents[0..l.count]);
++        return .{ .count = @intCast(l.count), .tokens = toks, .parents = pars };
++    }
++    fn chancesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
++        const d = self(ptr);
++        const l = d.lanes.getPtr(s) orelse return false;
++        if (!l.is_tree or l.count == 0) return false;
++        for (out, 0..) |*o, i| o.* = if (i < l.count) l.chances[i] else 0.0;
++        return true;
++    }
+     fn held(ptr: *anyopaque, streams: []const *lanes.Stream, out: []const []u32) !void {
+         const d = self(ptr);
+         if (streams.len != out.len) return error.BadDraftStreams;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 20a4c2ee4..56a763379 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -304,6 +304,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_QWEN4_INT8_DENSE", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 keeps an int8 copy of each Qwen4 EXL3 dense matrix, a scale per output and 128 inputs, and every prompt pass forward through int8 tensor-unit products on the rotated input quantized the same way, a scale per row and 128 inputs; 0 keeps the trellis products)" },
+     .{ .name = "TF_QWEN4_OP_TIME", .scope = .metal, .kind = .u32, .forms = "a whole number from 0 to 4294967295 (0, the default, times nothing; 1 waits on each Qwen4 Metal forward and logs its encode and GPU time; 2 waits on every op and logs GPU time by op; 3 gives each op its own encoder with GPU timestamps; 4 counts each op's dispatches)" },
+     .{ .name = "TF_QWEN4_FUSE", .scope = .metal, .kind = .u32, .forms = "a whole number from 0 to 4294967295 (bits of the one-row Qwen4 unit launches that finish their follower's work: 1 dense rot_out, 2 router select, 4 down combine, 8 dense with its fp16 pair, 16 the HC boundary in one launch, 32 the mlp boundary with its router and picks, 64 attention parts with their merge, 128 index scores with their select; all but 16 and 32, the default)" },
++    .{ .name = "TF_QWEN4_MTP_TREE", .scope = .metal, .kind = .u32, .forms = "0 or 1 (default 1; 1 enables single-CB batched MTP tree drafting when tree verify is supported, 0 forces chain drafting)" },
+     .{ .name = "TF_FLASHNEXT_VERIFY_HOST_LOGITS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_PREFILL_MTP_LEAN", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 keeps only MTP KV/indexer caches during prefill)" },
+     .{ .name = "TF_FLASHNEXT_DRAFTS", .scope = .flashnext, .kind = .size, .forms = "a whole draft count from 0 to the native size maximum (default 6; clamped to 1 through 15)" },

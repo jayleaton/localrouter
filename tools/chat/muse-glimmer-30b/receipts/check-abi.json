@@ -1,0 +1,32 @@
+{
+ "abi_version": "1.0",
+ "backend": "metal",
+ "capabilities": {
+  "backend": "metal",
+  "core": "muse_glimmer_metal_q",
+  "kv_fmt": "bf16",
+  "lang": "zig",
+  "max_seq_len": 256,
+  "max_slots": 4,
+  "mock": false,
+  "quant": "modelopt-nvfp4"
+ },
+ "checks": [
+  "vtable",
+  "probe_caps",
+  "create_and_load",
+  "describe_and_json",
+  "slot_lifecycle",
+  "prefill_decode_verify",
+  "slot_cow",
+  "step_buffer_and_geometry",
+  "unknown_step_flag_rejection",
+  "batch_commit_preflight_atomicity",
+  "logits_topk"
+ ],
+ "core": "libmuse_glimmer_30b_metal.dylib",
+ "max_batch_slots": 4,
+ "model_id": "muse-glimmer-1.5-30b-nvfp4-metal",
+ "status": "ok",
+ "vocab_size": 202048
+}

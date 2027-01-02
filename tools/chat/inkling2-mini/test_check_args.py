@@ -103,20 +103,56 @@ class CheckArgs(unittest.TestCase):
         self.assertEqual(self.spark(json.loads(text), "/j/ink", "/j/ink/models"), [])
 
     @unittest.skipUnless(shutil.which("jq"), "needs jq")
-    def test_the_mac_service_serves_the_recipes_mac_argv(self):
+    def test_the_mac_service_serves_the_subframe_argv(self):
         with tempfile.TemporaryDirectory() as tmp:
             j, home = os.path.join(tmp, "jarvis"), os.path.join(tmp, "home")
             env = {k: v for k, v in os.environ.items() if not k.startswith("INKLING_")}
-            env.update(JARVIS=j, HOME=home, RENDER_ONLY="1", TOOLS="Inkling-2-Mini")
+            env.update(JARVIS=j, HOME=home, RENDER_ONLY="1", TOOLS="Inkling-2-Mini", SUBFRAME_BIN="subframe")
             cfg = subprocess.run(["bash", os.path.join(REPO, "deploy", "mac", "install.sh")], env=env, check=True,
                                  capture_output=True, text=True).stdout
-            serve = os.path.join(tmp, "serve-mac.json")
+            with open(os.path.join(HERE, "pins.json")) as f:
+                rev = json.load(f)["drafter"]["revision"]
+            model = f"{home}/models/hf/Inkling-2-Mini"
+            launch = {"kind": "subframe", "argv": [
+                "subframe", "serve",
+                "--core", f"{j}/inkling2-mini/engine/zig-out/lib/libinkling2_core.dylib",
+                "--model", model,
+                "--drafter", f"{home}/.cache/huggingface/hub/models--incoai--Inkling-2-Mini-DFlash2/snapshots/{rev}",
+                "--spec-mode", "draft", "--port", "8888", "--model-name", "Inkling-2-Mini",
+                "--max-batch-size", "8", "--max-context-tokens", "131072",
+                "--prefill-chunk-cold", "256", "--prefill-chunk-mixed", "16",
+                "--tokenizer", model, "--deterministic"],
+                "env": {}}
+            serve = os.path.join(tmp, "serve-mac-subframe.json")
             with open(serve, "w") as f:
-                json.dump([launch("mac", f"{j}/inkling2-mini/engine/zig-out/native/bin/tensorfold-native",
-                                  f"{home}/models/hf/Inkling-2-Mini")], f)
+                json.dump([launch], f)
             r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "check_args.py"), "-", serve], input=cfg,
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_subframe_engine_refuses_a_changed_option(self):
+        launch = {"kind": "subframe", "argv": [
+            "subframe", "serve", "--core", "/j/core.dylib", "--model", "/m/Inkling-2-Mini",
+            "--drafter", "/d/drafter", "--spec-mode", "draft", "--port", "8888",
+            "--model-name", "Inkling-2-Mini", "--max-batch-size", "8",
+            "--max-context-tokens", "131072", "--prefill-chunk-cold", "256",
+            "--prefill-chunk-mixed", "16", "--tokenizer", "/m/Inkling-2-Mini", "--deterministic"],
+            "env": {}}
+        tool = {"id": "Inkling-2-Mini", "engine": "subframe", "weights": "/m/Inkling-2-Mini", "options": {
+            "bin": "subframe", "manifest": "/r/subframe.toml", "core": "/j/core.dylib",
+            "model": "{weights}", "drafter": "/d/drafter", "spec_mode": "draft",
+            "max_batch_size": 8, "max_context_tokens": 131072, "tokenizer": "{weights}",
+            "deterministic": True, "args": ["--prefill-chunk-cold", "256", "--prefill-chunk-mixed", "16"],
+            "env": {}}}
+        self.assertEqual(check_args.check(tool, launch)[0], [])
+        for key, value in (("core", "/elsewhere/core.dylib"), ("drafter", "/elsewhere/drafter"),
+                           ("spec_mode", "auto"), ("max_batch_size", 4), ("max_context_tokens", 32768)):
+            bad = json.loads(json.dumps(tool))
+            bad["options"][key] = value
+            self.assertTrue(check_args.check(bad, launch)[0], key)
+        bad = json.loads(json.dumps(tool))
+        bad["options"]["args"] = ["--prefill-chunk-cold", "512", "--prefill-chunk-mixed", "16"]
+        self.assertTrue(check_args.check(bad, launch)[0])
 
 
 if __name__ == "__main__":

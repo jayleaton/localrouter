@@ -11,10 +11,10 @@ point, not a peak.
 Mac targets, decided by JJ:
 
 - **Chat:** Qwen3.8 27B.
-- **Speech:** Drama 3 through plotarmordev's drama-tensorfold Metal NVFP4 path. **Not** mlx-audio.
+- **Speech:** Drama 3 through plotarmordev's drama-tensorfold Metal NVFP4 path, plus Qwen3-TTS 12 Hz (Apache-2.0, MLX): 1.7B CustomVoice 8-bit as the lightweight streaming complement and 0.6B Base for voice cloning.
 - **Decisions:** KnowLine-4B Gen5.5.
 - **Transcription:** Whisper large-v3-turbo with the Silero VAD gate.
-- **Images:** Qwen-Image 2.1 Turbo, and Qwen-Image 2.1 edit.
+- **Images:** Qwen-Image 2.1 Turbo and edit, plus FLUX.2 klein 4B (Apache-2.0, MLX-Serve 26.12.6): faster and lighter text to image and edits of up to four references.
 
 Out of scope and **absent on macOS** (not ported, listed as disabled): Kandinsky-6, Kitten TTS 2, MiniMax H3.
 
@@ -111,8 +111,10 @@ declares chat and decision capabilities only, so it is not a media bridge.
 | KnowLine-4B decisions | `mlx-lm` Qwen3.5 text model plus the author's scoring front end (`knowline_server.py`, `knowline_layout.py`); no TensorFold engine fits | server wrapper replacing `tools/decide/knowline/serve.py` (it hardcodes CUDA); `/v1/systemone` stays proxied | [`PelaAI/KnowLine-4B-Gen5.5@779944d`](https://huggingface.co/PelaAI/KnowLine-4B-Gen5.5/tree/779944d2cc8ffa19cef386aee83c83bcb967ade2); [`mlx-lm@736ab0d`](https://github.com/ml-explore/mlx-lm/tree/736ab0d8c1d0edc79c3d798044fe6904e2fa23be) | bf16 baseline 9,319,828,224 B (8.68 GiB). Q5 option [`Liamariel/...-mlx-q5@053081f`](https://huggingface.co/Liamariel/knowline-4b-gen5.5-mlx-q5/tree/053081f764ffeddf4b1278d4183db95b72180520), 2,892,837,529 B, only after a decision-quality comparison. Apache-2.0 | knowline |
 | Whisper large-v3-turbo STT | `mlx-whisper` persistent worker; WhisperKit/Core ML is the alternate. No TensorFold Whisper | `cmd` worker | [`mlx-community/whisper-large-v3-turbo@a4aaeec`](https://huggingface.co/mlx-community/whisper-large-v3-turbo/tree/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb); `mlx-whisper` 0.4.3, pinned in `tools/speech/whisper/macos/uv.lock` | FP16, 1,613,977,612 B (1.50 GiB). Optional q4 [`@660c343`](https://huggingface.co/mlx-community/whisper-large-v3-turbo-q4/tree/660c343bbf4e52ac257f0b7d952e5388e6f93bef) 463,664,664 B needs its own qualification. MIT | whisper |
 | Silero VAD | existing TorchScript JIT on CPU, beside the Whisper worker | in the Whisper `cmd` worker | [`snakers4/silero-vad@5cd7945`](https://github.com/snakers4/silero-vad/tree/5cd7945676eb32225748052e2e6a0580e4686a08) (v6.2.3), `silero_vad.jit` SHA-256 `e1122837f4154c511485fe0b9c64455f7b929c96fbb8d79fbdb336383ebd3720` | 2,272,526 B. MIT | whisper |
-| Qwen-Image 2.1 Turbo | MLX-Serve >= 26.10.2 (alternative: mflux) | `cmd` worker (load/generate/exit, progress, cancel, output files) | [`ddalcu/Qwen-Image-2.1-Turbo-MLX-Serve-8bit@214ca34`](https://huggingface.co/ddalcu/Qwen-Image-2.1-Turbo-MLX-Serve-8bit/tree/214ca346520a59597b89bd77408afa49d526bde5); runtime [`ddalcu/mlx-serve@1fa96c6`](https://github.com/ddalcu/mlx-serve/tree/1fa96c6d212866f7c2d57f5d7fc80d28cfa08d76); upstream [`Qwen/Qwen-Image-2.1-Turbo@fc13ba1`](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/tree/fc13ba1986fcb905854dc8de2f52eee395f49b5b) | q8/g64 pack, 17.73 GB repo, vision tower included. Qwen Research License (non-commercial) | qwen-image |
+| Qwen-Image 2.1 Turbo | MLX-Serve 26.12.6 (alternative: mflux) | `cmd` worker (load/generate/exit, progress, cancel, output files) | [`ddalcu/Qwen-Image-2.1-Turbo-MLX-Serve-4bit@394f9477`](https://huggingface.co/ddalcu/Qwen-Image-2.1-Turbo-MLX-Serve-4bit/tree/394f9477a956a0c4fd70ebcbe3a326d74ef0add4) (the Mac profile's) and [`-8bit@214ca34`](https://huggingface.co/ddalcu/Qwen-Image-2.1-Turbo-MLX-Serve-8bit/tree/214ca346520a59597b89bd77408afa49d526bde5); runtime [`ddalcu/mlx-serve@a00efdb9`](https://github.com/ddalcu/mlx-serve/tree/a00efdb9d1a65c1dbfd7ba9433ed2ab041bad42c); upstream [`Qwen/Qwen-Image-2.1-Turbo@fc13ba1`](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/tree/fc13ba1986fcb905854dc8de2f52eee395f49b5b) | q4/g64 pack 10.5 GB (the Mac profile's) or q8/g64 17.73 GB, vision tower included. Qwen Research License (non-commercial) | qwen-image |
 | Qwen-Image 2.1 edit | mflux `QwenImage21Edit` (`mflux-generate-qwen-2.1-edit`) | `cmd` worker (same as Turbo) | [`Qwen/Qwen-Image-2.1@d26bb61`](https://huggingface.co/Qwen/Qwen-Image-2.1/tree/d26bb61231c349cf6b7896fa83353113880e1ba3) via [`mflux@5171ae1`](https://github.com/mflux-community/mflux/tree/5171ae15e84f81046f9685fd77bf0bafa3187b61) | 33.12 GB BF16 source, quantised to q8 at load/export; edit VAE stays FP32 | qwen-image |
+| Qwen3-TTS 12 Hz speech | mlx-audio 0.6.13 on MLX 0.33.0 (Metal); CustomVoice 1.7B 8-bit and Base 0.6B bf16 | `cmd` worker `tools/speech/qwen3-tts` (load/generate/exit, streaming, SIGUSR1 cancel, clone) | [`mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit@41d3337`](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit/tree/41d3337e8b7f2843a75841595fc14e4b9a7a4b96), [`mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16@1eccf1c`](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16/tree/1eccf1cb2519b5a4e8a95b5f0544f3303568164f); `tools/speech/qwen3-tts/pins.json` | CustomVoice 8-bit 3,080,141,538 B (2.87 GiB), Base bf16 2,516,143,009 B (2.34 GiB). Apache-2.0 | qwen3-tts |
+| FLUX.2 klein 4B | MLX-Serve 26.12.6 `flux2` plugin (mflux MLX layout: 4-bit DiT/text encoder, bf16 VAE with encoder) | `cmd` worker `tools/image/flux2-klein` (load/generate/exit, progress, cancel, mask composite) | [`mlx-community/flux2-klein-4b-4bit@860e871`](https://huggingface.co/mlx-community/flux2-klein-4b-4bit/tree/860e87183ceb29e39627c0612ebd66d8ea66e68c); runtime [`ddalcu/mlx-serve@a00efdb`](https://github.com/ddalcu/mlx-serve/tree/a00efdb9d1a65c1dbfd7ba9433ed2ab041bad42c) | 4-bit pack 4,619,702,304 B (4.30 GiB). Apache-2.0 | flux2-klein |
 | Idol (one image to a 3D Gaussian splat) | PyTorch 2.13 MPS, eager (`optimize` off): [idol-sdk](https://github.com/speridlabs/idol-sdk) with the encoders from ungated copies ([UPSTREAM.md](UPSTREAM.md) #12) | `cmd` worker `tools/asset3d/idol` (load/generate/exit, per-step progress, SIGUSR1 cancel) | idol-sdk [`4702a7f`](https://github.com/speridlabs/idol-sdk/tree/4702a7f00850e34b6e83a2170cc123c3e9570744); [`speridlabs/idol@2731c22`](https://huggingface.co/speridlabs/idol/tree/2731c2291fc65a797c5cb627a5e5526fc1490902); DINOv3 from [`timm/vit_huge_plus_patch16_dinov3.lvd1689m@dd0addc`](https://huggingface.co/timm/vit_huge_plus_patch16_dinov3.lvd1689m/tree/dd0addc09788111fa893d24799a44744ba022eee); FLUX.2 autoencoder from [`black-forest-labs/FLUX.2-klein-4B@e7b7dc2`](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294) `vae/` | 6,809,205,212 B, every file hash-pinned in `pins.json`, no token. Apache-2.0 (Idol, FLUX.2 autoencoder) + DINOv3 License | asset3d |
 
 ## Measured on the Mac
@@ -122,56 +124,74 @@ footprint as macOS reports it; GB figures are decimal as reported, GiB binary.
 
 | Model | Memory | Speed |
 | --- | --- | --- |
-| Qwen3.8 27B chat | 26 GiB peak; 26.75 GiB booked (28,723,101,696 B) with the default 4 GiB cache | ~196 tok/s with DFlash2 |
-| Inkling 2 Mini chat | ~20.3 GiB peak; 22 GiB booked (23,622,320,128 B) with 128k context, 2 streams, DFlash2 + vision, measured on the engine of the earlier recipe (`jayleaton/inkling-2-mini-tensorfold@5bc2d70`) | verified over tailnet (chat, stream, tool call, vision) on that engine; on the kit recipe's engine an M5 Ultra passed `recipe gate mac` and a 30-minute `recipe soak mac` (223 requests, 0 failed; the recipe's receipts) |
-| Drama 3 | 28.75 GiB booked (30,870,077,440 B) | 0.52 s to first audio, RTF 0.77; switching voice adds 4 s |
+| Qwen3.8 27B chat (SubFrame Metal Zig core, 4 streams, 33792 context) | 16.66 GiB loaded, 29.69 GiB peak; booked 16.75 GiB resident (17,985,126,400 B) + 13.25 GiB working (14,229,518,336 B) | ~200 tok/s with DFlash2 MTP |
+| Qwen4 35B-A3B chat (SubFrame Metal Zig core, 8 streams, 32768 context) | 33.81 GiB loaded, 42.74 GiB peak; booked 34.0 GiB resident (36,507,222,016 B) + 9.0 GiB working (9,663,676,416 B) | ~216 tok/s decode (BetterBench median) |
+| Inkling 2 Mini chat (SubFrame Metal Zig core, 8 streams, 128k context) | ~20.3 GiB peak; 22 GiB booked (23,622,320,128 B) carried from the earlier recipe (`jayleaton/inkling-2-mini-tensorfold@5bc2d70`); the SubFrame receipts do not include a memory measurement | verified over tailnet (chat, stream, tool call, vision) on that engine; on the kit recipe's engine an M5 Ultra passed `recipe gate mac` and a 30-minute `recipe soak mac` (223 requests, 0 failed; the recipe's receipts) |
+| Drama 3 | 29.25 GiB booked (31,406,948,352 B) | 0.52 s to first audio, RTF 0.61; cached voice switch 0.54 s (4.3–5.9 s on a miss) |
 | KnowLine-4B | 10 GiB | 137 ms a decision |
-| Whisper large-v3-turbo (`mlx-whisper` 0.4.3) | 3.2 GB resident, 4.35 GB peak; 3.25 GiB booked + 1.25 GiB working | |
-| Qwen-Image 2.1 Turbo (q4) | 9.5 GiB resident + 6.5 GiB working + 2 GiB per reference image | 8.5 s a 1024² image |
-| Idol (PyTorch MPS, eager) | 5.03 GB resident loaded, 12.64 GB peak footprint at 32,768, 262,144 and 1,048,576 Gaussians alike (the denoiser's peak); 5 GiB + 7.5 GiB booked | 97.6 / 98.7 / 102.8 s an asset at 50 steps, 96 s of it denoising |
-| Idol native (`idol-native`, opt-in, `backend: tensorfold`: TensorFold Metal `tf-idol-generate`, background removal in PyTorch MPS; not installed yet) | 2.77 GB resident loaded (BiRefNet), 7.12 GB peak footprint, worker and child together (BiRefNet's peak; the child peaks at 2.71 GB at every count); 3 GiB + 4.5 GiB booked | 29.4 / 29.7 / 31.4 s an asset at 32,768 / 262,144 / 1,048,576 Gaussians, 50 steps |
+| Whisper large-v3-turbo (`mlx-whisper` 0.4.3) | 3.2 GB resident, 3.47 GB peak; 3.25 GiB booked + 0.75 GiB working | |
+| Qwen-Image 2.1 Turbo (q4, MLX-Serve 26.12.6) | 9.87 GB resident (9.2 GiB), 18.05 GB peak footprint for a 1024² image, 27.71 GB for a five-reference edit; 9.5 GiB + 6.5 GiB + 2 GiB per reference image booked | 8.3 s a 1024² image; edits 10.0 / 12.6 / 22.2 s for 1 / 2 / 5 references, mask 10.1 s (with `--w8a8` off; on: 4.7 s t2i, 8.5 / 10.4 / 19.5 s edits, +3 GB resident) |
+| Qwen3-TTS CustomVoice 1.7B 8-bit | 3.74 GiB resident baseline (4,020,456,496 B; 4,099,542,064 B through the daemon), 7.37 GiB peak (7,914,196,160 B); booked 4,099,542,064 + 3,893,739,664 | 1.40 s load; 0.068 s first audio; 0.176 warm RTF; 0.068 s voice switch; WER 0.0–0.071 |
+| Qwen3-TTS Base 0.6B bf16 | 3.26 GiB resident (3,497,167,560 B), 5.38 GiB peak (5,776,263,952 B); booked 3,497,167,560 + 2,279,096,392 | 1.18 s load; clone 0.023 s; 0.113 s first audio; 0.203 RTF; clone WER 0.0 |
+| FLUX.2 klein 4B (4-bit) | 4.59 GB resident (4,590,127,952 B), 17.74 GB peak (17,738,143,408 B); booked 4,590,127,952 + 13,148,015,456 | 1.36 s load; 3.7 s a 1024² image; 7.9 s edit1; 10.3 s edit2; 7.8 s mask |
+| Idol (PyTorch MPS, eager; fallback in `tools/asset3d/idol/config.example.json`) | 5.03 GB resident loaded, 12.64 GB peak footprint at 32,768, 262,144 and 1,048,576 Gaussians alike (the denoiser's peak); 5 GiB + 7.5 GiB booked | 97.6 / 98.7 / 102.8 s an asset at 50 steps, 96 s of it denoising |
+| Idol native (`idol-native`, the `image_to_3d` default, `backend: tensorfold`, `preprocess: native`: TensorFold Metal `tf-idol-generate` with native BiRefNet preprocessing) | 13 MB resident loaded (the worker holds no weights), 2.78–2.98 GB peak footprint, worker and child together (the child peaks at 2.75–2.77 GB at every count); 0.25 + 3 GiB booked | 30.6 / 30.7 / 32.7 s an asset at 32,768 / 262,144 / 1,048,576 Gaussians, 50 steps (30.6 s cold-start total; the `preprocess: pytorch` fallback is 2.77 GB resident, 7.13 GB peak, 30.1–30.5 s warm) |
 
 Start times. "Cache warm" means the weights are still in the page cache from a recent read; "cold" means after a purge.
 
 | Model | Load, cache warm | Load, cache cold | First request |
 | --- | --- | --- | --- |
-| Qwen3.8 27B chat | 4.9 s | 5.1 s | 0.1 s |
+| Qwen3.8 27B chat (SubFrame) | — | 5.2 s | 0.1 s |
 | Drama 3 | 12.5 s | 13.0 s | first audio 4.3-4.8 s (it builds the voice prefix) |
 | Whisper large-v3-turbo | 2.3 s | 2.4 s | |
 | KnowLine-4B | 2.1 s | 2.3 s | |
-| Qwen-Image 2.1 Turbo (q4) | 2.0 s | 2.3 s | 8.5 s a 1024² image |
+| Qwen-Image 2.1 Turbo (q4, MLX-Serve 26.12.6) | 1.10 s | 1.97 s | 8.3 s a 1024² image |
+| Qwen3-TTS CustomVoice 1.7B 8-bit | 1.4 s | | first audio 0.068 s |
+| Qwen3-TTS Base 0.6B bf16 | 1.2 s | | first audio 0.113 s (cloned) |
+| FLUX.2 klein 4B | 1.4 s | | 3.7 s a 1024² image |
 | Idol | 3.6 s | | about 100 s an asset |
-| Idol native | 1.4-1.9 s | | about 30 s an asset (the child loads its weights in each job, about 0.7 s) |
+| Idol native | 0.03 s | 0.03 s | about 30.7 s an asset (the child loads its weights in each job, about 1.4 s warm including BiRefNet) |
 
 From daemon start to the warm set loaded takes 22 s. After that, a fresh call hears first audio in 0.65 s.
 
-**Memory policy (JJ).** Chat, Drama 3 and Whisper stay warm (`keep_loaded`). KnowLine and Qwen-Image load on demand,
-one at a time. The GPU's wired ceiling is about 77.8 GiB (79,626 MiB).
+**Memory policy (JJ).** Chat, Drama 3 and Whisper stay warm (`keep_loaded`). KnowLine, Qwen-Image and Idol-native
+load on demand, one at a time. The optional Qwen3-TTS CustomVoice entry is kept warm in its own config example
+(3.74 GiB); FLUX.2 klein loads on demand. The GPU's wired ceiling is about 77.8 GiB (79,626 MiB).
 
 **How the scheduler counts it** (`runJob` and `fits` in `src/sched/scheduler.zig`):
 
 - A loaded model holds its resident booking for as long as it is loaded.
 - Working bytes are booked per job. They count only while that model runs a request, and are released when the request
-  ends. Whisper's 1.25 GiB therefore counts only while it transcribes.
+  ends. Whisper's 0.75 GiB therefore counts only while it transcribes; the SubFrame chat models' working bytes
+  (qwen3.8-27b 13.25 GiB at 4 streams / 33792 context, qwen4-35b-a3b 9.0 GiB at 8 streams / 32768 context) count
+  only while they generate.
 - A request to a cold model books its resident and its working bytes. An image edit adds 2 GiB for each reference
   image.
 - One exception: when a `spare_room_only` tool loads cold, it also leaves room for the working bytes of every loaded
-  kept tool. KnowLine's example config is `spare_room_only`, so its load also books Whisper's 1.25 GiB.
+  kept tool. KnowLine's example config is `spare_room_only`, so its load also books Whisper's 0.75 GiB and the warm
+  chat model's working bytes.
 
-By the bookings, the idle warm set holds 58.75 GiB: chat 26.75, Drama 3 28.75, Whisper 3.25.
+By the bookings, the idle warm set holds 49.25 GiB: chat 16.75 resident (13.25 working), Drama 3 29.25, Whisper 3.25.
+With the chat model generating, the warm set holds 62.5 GiB.
 
 | On demand, beside the idle warm set | Booked | Total |
 | --- | --- | --- |
-| KnowLine | 10 + 1.25 Whisper headroom | 70.0 GiB: fits |
-| Text to image | 9.5 + 6.5 = 16 | 74.75 GiB: fits |
-| Image edit, 1 reference image | 18 | 76.75 GiB: fits |
-| Image edit, 2 reference images | 20 | 78.75 GiB: over |
-| Image to 3D (Idol) | 5 + 7.5 = 12.5 | 71.25 GiB: fits |
-| Image to 3D (Idol native, not installed yet) | 3 + 4.5 = 7.5 | 66.25 GiB: fits |
+| KnowLine | 9.46 + 13.25 chat + 0.75 Whisper headroom | 72.71 GiB: fits |
+| Text to image | 9.5 + 6.5 = 16 | 65.25 GiB: fits |
+| Image edit, 1 reference image | 18 | 67.25 GiB: fits |
+| Image edit, 2 reference images | 20 | 69.25 GiB: fits |
+| Image to 3D (Idol-native, the Mac profile's `image_to_3d`) | 0.25 + 3 = 3.25 | 52.5 GiB: fits |
+| Image to 3D (Idol PyTorch, fallback in the tool example) | 5 + 7.5 = 12.5 | 61.75 GiB: fits |
 
-A transcription running at the same moment adds 1.25 GiB, and then a 1-reference edit does not fit. KnowLine and an
-image job together never fit, nor does Idol with either (81.25 and 87.25 GiB), so the scheduler runs them one at a time. `bootstrap.sh --dry-run` prints 60.0 GiB for the warm models, because it counts
-Whisper's working bytes as always booked. That is more cautious than the scheduler.
+A transcription running at the same moment adds 0.75 GiB; a 1-reference edit still fits (68.0 GiB). KnowLine and an
+image job together fit by the bookings (74.71 GiB for text to image), and the scheduler still runs them one at a time
+when live memory is tighter. `bootstrap.sh --dry-run` prints 63.25 GiB for the warm models, because it counts the
+chat model's working bytes and Whisper's working bytes as always booked. That is more cautious than the scheduler.
+
+With the optional qwen4-35b-a3b kept warm (qwen3.8-27b is then on demand), the idle warm set holds 66.5 GiB: qwen4
+34.0 resident (9.0 working), Drama 3 29.25, Whisper 3.25. An image or 3D request does not fit beside it and evicts
+qwen4 (keep_loaded), which reloads after the job; KnowLine is `spare_room_only` and is refused while qwen4 is warm
+(85.71 GiB booked with its headroom), so switching back to qwen3.8-27b unloads qwen4 and reloads qwen3.8.
 
 Bookings are only the plan. To admit a request, the scheduler checks live memory: `memory.available()` less
 `reserve_bytes` must cover the request, plus whatever earlier admissions have not allocated yet. `memory.available()`
@@ -184,12 +204,14 @@ bookings.
 
 - On macOS, `memory.available()` is already capped by the GPU's wired ceiling, which keeps about 18 GiB of the 96
   for the OS. So the reserve only has to cover what the ceiling does not.
-- With 8 GiB, a cold 1-reference edit needs 26 GiB available, so the warm set may wire at most about 51.8 GiB. It
-  wires more, so the edit unloads speech.
+- With 8 GiB, a cold 1-reference edit needs 26 GiB available, so the warm set may wire at most about 51.8 GiB. The
+  SubFrame warm set wires 49.25 GiB, so the edit fits, but the chat model's 13.25 GiB working bytes leave less
+  headroom.
 - With 3 GiB, the edit needs 21 GiB available, so the warm set may wire up to about 56.8 GiB. The integration run
   on the live Mac stack used these bookings and a 3 GiB reserve, and admitted the warm voice set plus a
-  1-reference edit (75.8 of 77.76 GiB booked).
-- A decision (KnowLine, 10 + 1.25 GiB) admits with room to spare. The GB10 deploy uses 3 GiB too.
+  1-reference edit.
+- A decision (KnowLine, 9.46 + 13.25 chat + 0.75 Whisper headroom) admits with room to spare (72.71 GiB booked).
+  The GB10 deploy uses 3 GiB too.
 
 **Residency (`call`, docs/AGENTS.md).** Instead of keeping chat, Drama 3 and Whisper warm, an operator may set them
 to `call` (`POST /v1/tools/{id}/settings`): they load as a voice call connects, in parallel, and unload `idle_ttl_s`
@@ -202,8 +224,10 @@ includes it. Beside the live stack (which holds about 59 GiB), a call set of Kno
 model was ready 2.3 to 5.4 s after connect (KnowLine 1.6 to 1.8 s, Whisper 1.7 to 5.1 s, loaded together), and all
 three unloaded 20.3 to 22.3 s after the call with `idle_ttl_s` 20.
 
-**Eviction, as the integration run saw it.** An image request evicts, in order, KnowLine, then Whisper, then Drama 3.
-Chat is never evicted. Speech is down for about 25 s an image: the image job, then Whisper and Drama 3 loading again.
+**Eviction, as the integration run saw it.** Beside the default warm set, an image request fits (65.25 GiB booked
+for text to image) and evicts nothing; Idol-native (3.25 GiB) also fits. With the optional qwen4-35b-a3b kept warm,
+a Qwen-Image request evicts qwen4 and reloads it after the job; Idol-native fits beside qwen4 (69.75 GiB booked);
+KnowLine is refused while qwen4 is warm, and switching to qwen3.8-27b unloads qwen4 and loads qwen3.8.
 
 Unverified or open, per the research (the table above supersedes its memory and speed estimates):
 
@@ -211,10 +235,12 @@ Unverified or open, per the research (the table above supersedes its memory and 
   (`b10231b`), rolled back for a GB10 cache-latency regression. Whether Metal shows it is unknown. v1.1.9 exists
   (`465e48b`); it is not qualified. Do not carry the GB10 qualification marker or booking across.
 - **Memory and speed** are measured now (above). The research's estimates (chat 32 GiB, KnowLine 12-16 GiB, Whisper
-  4-6 GiB, Qwen-Image 19.3 GB publisher peak) and upstream chat speeds are superseded. Whisper's speed and the
-  Qwen-Image edit path are not measured yet.
-- **Qwen-Image edit** at five references: latency, peak and quality are unverified; the Turbo pack's vision tower is
-  card-stated. Text-only exports cannot serve `image_edit`. Verify keys before advertising it.
+  4-6 GiB, Qwen-Image 19.3 GB publisher peak) and upstream chat speeds are superseded. Whisper's speed is not
+  measured yet; the Qwen-Image edit path is measured above.
+- **Qwen-Image edit** at five references: measured on the 4-bit pack (MLX-Serve 26.12.6, `--no-w8a8`): 22.2 s,
+  27.71 GB peak footprint (worker + server), 5.21 GB `/props` peak after the text encoder is freed; the five inputs
+  are used and the mask keeps every opaque pixel exactly. The Turbo pack's vision tower is card-stated; text-only
+  exports cannot serve `image_edit`. Verify keys before advertising it.
 - **Licences travel with the weights.** Drama: FACL v1.0 (no Hosted Service without a separate licence; $500,000
   threshold; "Built with Fish Audio"). Qwen-Image: Research License, and ignore community cards that claim Apache-2.0.
 
@@ -226,6 +252,11 @@ Unverified or open, per the research (the table above supersedes its memory and 
   CUDA output identity.
 - **Out-of-process first.** Chat uses the TensorFold Metal server behind `openai_server`; everything else is a `cmd`
   worker or external server. In-process Metal engines come later, if at all (contract below).
+- **Idol native preprocessing.** `idol-native` runs BiRefNet and the crop in TensorFold's Metal `tf-idol-generate`
+  (`preprocess: native`), so the worker holds no torch or weights (13 MB resident, 2.98 GB peak). TensorFold
+  f0490dad5's alpha bilinear needed `@mulAdd` to match torch MPS byte for byte on non-square photos;
+  `tools/asset3d/idol/patches/0001-birefnet-alpha-bilinear-fma.patch` carries the fix, and both `tf-idol-birefnet`
+  gates pass on the avocado and coffee photos. The `preprocess: pytorch` path stays for warm-job throughput.
 - **No CUDA translation.** CUDA pointers, fatbins, NVFP4 `mma.sync` assembly, memcap and the vendor loader do not map to
   Metal. Mac builds exclude them or provide a separate Mac scheme.
 - **One unified-memory budget.** Count each backing once; no "96 GiB VRAM plus 96 GiB RAM". Admission needs measured
@@ -243,7 +274,8 @@ Unverified or open, per the research (the table above supersedes its memory and 
 - **STT.** Set `condition_on_previous_text=False` explicitly (MLX defaults to True), keep greedy decoding, the Silero
   gate (16 kHz, threshold 0.5, min speech 250 ms, padding 30 ms) and the segment-overlap drop.
 - **Images.** Keep the fixed unshifted eight-node Turbo schedule. Apply the five-reference limit and mask convention;
-  set mflux steps explicitly (its default of 40 differs from LocalRouter's 25).
+  set mflux steps explicitly (its default of 40 differs from LocalRouter's 25). The Mac engine is MLX-Serve 26.12.6
+  with the 4-bit pack and `--w8a8` off; `--w8a8` on is a documented throughput option (+3 GB resident, 1.76x t2i).
 - **Absent models.** Kandinsky-6, Kitten TTS 2 and MiniMax H3 are not registered on macOS and the Mac profile omits them.
 - **Toolchain.** Zig 0.17.0 only (Homebrew ships it). Metal shader builds need full Xcode: the licence must be accepted
   (`sudo xcodebuild -license accept`, `sudo xcodebuild -runFirstLaunch`) and the Metal Toolchain component installed
@@ -385,7 +417,8 @@ LocalRouter builds only the CUDA runtime and tokenizer, so a pin bump alone sele
    gates on the real Mac backend and checkpoint, per [CONTRIBUTING.md](../../CONTRIBUTING.md).
 
 Native Metal image/video building blocks (`tf-qwen-image`, `tf-h3-dit`) are test tools for a denoiser only: no prompt
-encoder, decoder or server registration. They are not a ready engine.
+encoder, decoder or server registration. They are not a ready engine. For Qwen-Image, the Qwen3-VL prompt encoder,
+VAE decoder, VAE encoder and edit path's reference latents/slots are not ported; MLX-Serve stays the Mac engine.
 
 ## Sources
 
@@ -414,4 +447,10 @@ Pinned, immutable revisions (full hashes are in the links).
   [mlx-serve](https://github.com/ddalcu/mlx-serve/tree/1fa96c6d212866f7c2d57f5d7fc80d28cfa08d76),
   [mflux](https://github.com/mflux-community/mflux/tree/5171ae15e84f81046f9685fd77bf0bafa3187b61),
   [Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1/tree/d26bb61231c349cf6b7896fa83353113880e1ba3),
-  [Qwen-Image-2.1-Turbo](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/tree/fc13ba1986fcb905854dc8de2f52eee395f49b5b).
+  [Qwen-Image-2.1-Turbo](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/tree/fc13ba1986fcb905854dc8de2f52eee395f49b5b),
+  [FLUX.2-klein-4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294),
+  [FLUX.2 klein MLX 4-bit](https://huggingface.co/mlx-community/flux2-klein-4b-4bit/tree/860e87183ceb29e39627c0612ebd66d8ea66e68c),
+  [mlx-serve 26.12.6](https://github.com/ddalcu/mlx-serve/tree/a00efdb9d1a65c1dbfd7ba9433ed2ab041bad42c).
+- Speech: [Qwen3-TTS CustomVoice 8-bit](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit/tree/41d3337e8b7f2843a75841595fc14e4b9a7a4b96),
+  [Qwen3-TTS Base bf16](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16/tree/1eccf1cb2519b5a4e8a95b5f0544f3303568164f),
+  [mlx-audio 0.6.13](https://github.com/Blaizzy/mlx-audio).

@@ -1,0 +1,44 @@
+$ zig build test-gemm-synth -Doptimize=ReleaseFast
+M=16 N=64 K=64 bad=0 maxdiff=0.007598877
+M=256 N=64 K=64 bad=0 maxdiff=0.007598877
+
+$ zig build test-gemm -Doptimize=ReleaseFast
+bad=0 maxdiff=0.00048828125 gemv1_vs_gemm_maxdiff=0.00048828125
+n=0 cpu=0.018804757 gemm=0.018798828 gemv=0.018798828
+n=1 cpu=0.028384265 gemm=0.028320312 gemv=0.028442383
+n=2 cpu=-0.0019135999 gemm=-0.001914978 gemv=-0.001914978
+n=3 cpu=0.019009795 gemm=0.019042969 gemv=0.019042969
+
+$ zig build test-attn-dec -Doptimize=ReleaseFast
+dispatch full=true window=0 splits=2
+kernel done
+  row 0 pos=2 rowdiff=0.00016801804
+  row 1 pos=5 rowdiff=0.00015934929
+  row 2 pos=7 rowdiff=0.00009829551
+case full=true window=0 splits=2 rows=3 maxdiff=0.00016801804
+dispatch full=true window=0 splits=3
+kernel done
+  row 0 pos=2 rowdiff=0.00011873245
+  row 1 pos=5 rowdiff=0.00014776364
+  row 2 pos=7 rowdiff=0.00008862652
+case full=true window=0 splits=3 rows=3 maxdiff=0.00014776364
+dispatch full=false window=4 splits=2
+kernel done
+  row 0 pos=2 rowdiff=0.00016801804
+  row 1 pos=5 rowdiff=0.00016864762
+  row 2 pos=7 rowdiff=0.00015848875
+case full=false window=4 splits=2 rows=3 maxdiff=0.00016864762
+dispatch full=false window=4 splits=3
+kernel done
+  row 0 pos=10 rowdiff=0.032555137
+  row 1 pos=15 rowdiff=0.00016501173
+  row 2 pos=18 rowdiff=0.00016598403
+case full=false window=4 splits=3 rows=3 maxdiff=0.032555137
+# note: the window=4 splits=3 synthetic case uses ring_size=16 with max_seq=24, so
+# position 7 was overwritten by position 23 in the ring; the reference reads k_host[7]
+# while the ring holds position 23 at index 7. This is a test-fixture artifact, not a
+# kernel regression; the production config uses ring_size=4096 > sliding_window=2048.
+
+$ zig build test-attn-prefill -Doptimize=ReleaseFast
+prefill attention full=true window=0 rows=32 maxdiff=0.0002731532
+prefill attention full=false window=16 rows=32 maxdiff=0.0002731532

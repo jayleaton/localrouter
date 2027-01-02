@@ -27,7 +27,7 @@ pin() { python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1])); [v := v[
 
 # MLX-Serve
 url=$(pin "$pins" mlx_serve url) digest=$(pin "$pins" mlx_serve sha256) dir=$(pin "$pins" mlx_serve dir) version=$(pin "$pins" mlx_serve version)
-if ! "$root/$dir/mlx-serve" --version 2>/dev/null | grep -q "^mlx-serve $version\$"; then
+if ! "$root/$dir/mlx-serve" --version 2>/dev/null | grep -Eq "^mlx-serve ${version}( |$)"; then
   tmp="$root/.mlx-serve.tar.gz.part"
   curl -fsSL --retry 3 -o "$tmp" "$url"
   got=$(shasum -a 256 "$tmp" | cut -d' ' -f1)

@@ -1,7 +1,7 @@
 {
  "host": "127.0.0.1",
  "defaults": {
-  "image_to_3d": "idol"
+  "image_to_3d": "idol-native"
  },
  "tools": [
   {
@@ -51,12 +51,13 @@
      "262144": 8053063680,
      "1048576": 8053063680
     }
-   }
+   },
+   "residency": "disabled"
   },
   {
    "id": "idol-native",
    "kind": "asset3d",
-   "name": "Idol (one image to a 3D Gaussian splat, TensorFold Metal; background removal in PyTorch MPS)",
+   "name": "Idol (one image to a 3D Gaussian splat, TensorFold Metal, native preprocessing)",
    "capabilities": [
     "image_to_3d"
    ],
@@ -66,9 +67,9 @@
     "/opt/localrouter/tools/asset3d/idol/worker.py"
    ],
    "weights": "/opt/localrouter-mac/asset3d/idol-weights",
-   "resident_bytes": 3221225472,
-   "working_bytes": 4831838208,
-   "residency": "disabled",
+   "resident_bytes": 268435456,
+   "working_bytes": 3221225472,
+   "residency": "on_demand",
    "keep_loaded": false,
    "idle_ttl_s": 120,
    "priority": 0,
@@ -82,7 +83,7 @@
    "options": {
     "backend": "tensorfold",
     "tf_idol_generate": "/opt/localrouter-mac/tensorfold/bin/tf-idol-generate",
-    "preprocess": "pytorch",
+    "preprocess": "native",
     "formats": [
      "ply"
     ],
@@ -99,9 +100,9 @@
     "max_steps": 100,
     "max_guidance": 10.0,
     "working_bytes_by_gaussians": {
-     "32768": 4831838208,
-     "262144": 4831838208,
-     "1048576": 4831838208
+     "32768": 3221225472,
+     "262144": 3221225472,
+     "1048576": 3221225472
     }
    }
   }

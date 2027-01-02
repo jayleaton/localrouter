@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 20:57:03 +0700
+Subject: [PATCH 1/2] inkling2 metal: with a drafter, the window fit prices a
+ token at a token's bytes
+
+ashhart/TensorFold#4622 by sethforprivacy, rebased onto main: a drafted
+stream's window fit prices each token at the drafter's bytes a token
+(its global rings round up by at most global_step - 1 tokens), so a
+64 GB limit holds the whole window for every stream.
+---
+ zig/src/families/inkling2/metal/dspark.zig     |  3 +++
+ .../families/inkling2/metal/dspark_state.zig   |  4 +++-
+ zig/src/native/inkling2.zig                    | 18 +++++++++++++-----
+ 3 files changed, 19 insertions(+), 6 deletions(-)
+
+diff --git a/zig/src/families/inkling2/metal/dspark.zig b/zig/src/families/inkling2/metal/dspark.zig
+index 966e7022a..f448ef25a 100644
+--- a/zig/src/families/inkling2/metal/dspark.zig
++++ b/zig/src/families/inkling2/metal/dspark.zig
+@@ -112,6 +112,9 @@ pub const Drafter = struct {
+         return state.laneBytes(capacity);
+     }
+ 
++    /// A stream's bytes a token of its window; its global rings round the window up by at most `ring_slack` tokens.
++    pub const tokenBytes = state.laneTokenBytes;
++    pub const ring_slack = state.global_step - 1;
+     /// Settles pending absorbs and updates the per-lane global ring capacity before any stream opens.
+     pub fn setContext(d: *Drafter, window: u32) !void {
+         const capacity: usize = @intCast(window);
+diff --git a/zig/src/families/inkling2/metal/dspark_state.zig b/zig/src/families/inkling2/metal/dspark_state.zig
+index 043e19dd4..42a528c8f 100644
+--- a/zig/src/families/inkling2/metal/dspark_state.zig
++++ b/zig/src/families/inkling2/metal/dspark_state.zig
+@@ -95,8 +95,10 @@ pub const Scratch = struct {
+         s.* = undefined;
+     }
+ };
++/// A global ring's rows come this many at a time.
++pub const global_step = 128;
+ pub fn globalRing(capacity: usize) usize {
+-    return std.mem.alignForward(usize, capacity, 128);
++    return std.mem.alignForward(usize, capacity, global_step);
+ }
+ 
+ pub fn scoreBytes(_: usize) u64 {
+diff --git a/zig/src/native/inkling2.zig b/zig/src/native/inkling2.zig
+index 015095895..3e1bc6196 100644
+--- a/zig/src/native/inkling2.zig
++++ b/zig/src/native/inkling2.zig
+@@ -122,8 +122,8 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
+         return null;
+     };
+     const streams: u64 = @max(o.lanes, 1);
+-    const draft_fixed = if (drafter != null) dspark.Drafter.streamBytes(0) + 127 * (dspark.Drafter.streamBytes(1) - dspark.Drafter.streamBytes(0)) else 0;
+-    const draft_token = if (drafter) |_| dspark.Drafter.streamBytes(1) - dspark.Drafter.streamBytes(0) else 0;
++    const draft_token = if (drafter != null) dspark.Drafter.tokenBytes() else 0;
++    const draft_fixed = if (drafter != null) dspark.Drafter.streamBytes(0) + dspark.Drafter.ring_slack * draft_token else 0;
+     const draft_shared_token = if (drafter) |_| dspark.Drafter.scoreBytes(1) - dspark.Drafter.scoreBytes(0) else 0;
+     const fits = longest(budget, model.config.text.max_context, streams, draft_fixed, draft_token, draft_shared_token);
+     const window: i64 = o.context orelse @intCast(fits);
+@@ -327,7 +327,15 @@ test "Inkling native longest context accounts target, streams and shared draft s
+     const budget = st.cacheBytes(7) + 2 * (11 + 7 * 13) + 7 * 17;
+     try std.testing.expectEqual(@as(usize, 7), longest(budget, 8, 2, 11, 13, 17));
+     try std.testing.expectEqual(@as(usize, 0), longest(st.cacheBytes(1) - 1, 8, 1, 0, 0, 0));
+-    const per_token = dspark.Drafter.streamBytes(1) - dspark.Drafter.streamBytes(0);
+-    const conservative = dspark.Drafter.streamBytes(0) + 127 * per_token + 129 * per_token;
+-    try std.testing.expect(conservative >= dspark.Drafter.streamBytes(129));
++    // A stream's bytes are within the ring's slack of its fixed bytes and a token's bytes a token, never under.
++    const token = dspark.Drafter.tokenBytes();
++    const fixed = dspark.Drafter.streamBytes(0) + dspark.Drafter.ring_slack * token;
++    for ([_]usize{ 1, 127, 128, 129, 4096, 262144 }) |n| {
++        const bound = fixed + n * token;
++        try std.testing.expect(bound >= dspark.Drafter.streamBytes(n));
++        try std.testing.expect(bound - dspark.Drafter.streamBytes(n) <= dspark.Drafter.ring_slack * token);
++    }
++    // 36 GiB of state hold the model's whole window for eight drafted streams.
++    const shared = dspark.Drafter.scoreBytes(1) - dspark.Drafter.scoreBytes(0);
++    try std.testing.expectEqual(@as(usize, 262144), longest(36 << 30, 262144, 8, fixed, token, shared));
+ }

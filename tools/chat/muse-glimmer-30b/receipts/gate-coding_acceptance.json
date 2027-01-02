@@ -1,0 +1,14 @@
+[
+ {
+  "gate": "coding_acceptance",
+  "passed": true,
+  "line": "4/4 gates",
+  "skipped": false,
+  "seconds": 103.42768308299128,
+  "rows": [],
+  "metrics": {
+   "passed": 4,
+   "total": 4
+  }
+ }
+]

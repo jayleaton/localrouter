@@ -1,0 +1,286 @@
+{
+ "date": "2027-01-01",
+ "host": "Apple M5 Ultra",
+ "macos": "27.3.0",
+ "model": "fishaudio/drama-3",
+ "variant": "nvfp4",
+ "engine": {
+  "tensorfold_commit": "3d219d2156d4c25dcfb74370c8703cd89e58aa49",
+  "upstream_patched_head": "1553cc4eb4a11c2499c372c490530c8711b8b52c",
+  "engine_patch": "tools/speech/drama3/patches/engine-macos/0001-drama-metal-voice-prefix-cache-frame-bursts-and-slot-release.patch",
+  "engine_patch_sha256": "52066f45a46be4e7c188064423615c8b94242488262f7375680ae29ebd2558d0",
+  "patched_head": "6291a7587e335525b39e3687074cca8a3ec2a8a0",
+  "native_sha256": "cd7d5c91afb6a2a8bd8979e465c3a721a95fa1e192f5b32af3a49e482c21d1be",
+  "pins_sha256": "4826f2878f0e12669ddb71ddbe0122bebb13f09dee922e6e7ad2daf90bddb485",
+  "serve_flags": [
+   "--cfg-gamma",
+   "1.5",
+   "--cfg-batched",
+   "--prefix-cache",
+   "6",
+   "--prefix-cache-gib",
+   "0.75"
+  ]
+ },
+ "commands": [
+  "ZIG=$ZIG tools/speech/drama3/setup-macos.sh $ROOT",
+  "python3 -I tools/speech/drama3/qualify_macos.py $CONFIG $OUT --accept-native-numerics --first-audio-gate 0.55",
+  "python3 -I tools/speech/drama3/switch_macos.py $CONFIG $OUT --rounds 2 --soak 30"
+ ],
+ "before": {
+  "load_s": 5.72,
+  "warm_first_audio_p50_s": 0.52,
+  "warm_rtf_p50": 0.763,
+  "per_voice": {
+   "Mae": {
+    "first_sentence_first_audio_s": 0.553,
+    "warm_first_audio_p50_s": 0.518,
+    "warm_rtf_p50": 0.778
+   },
+   "Arlo": {
+    "first_sentence_first_audio_s": 4.254,
+    "warm_first_audio_p50_s": 0.516,
+    "warm_rtf_p50": 0.77
+   },
+   "Ezra": {
+    "first_sentence_first_audio_s": 4.573,
+    "warm_first_audio_p50_s": 0.518,
+    "warm_rtf_p50": 0.785
+   },
+   "Nora": {
+    "first_sentence_first_audio_s": 4.987,
+    "warm_first_audio_p50_s": 0.518,
+    "warm_rtf_p50": 0.756
+   },
+   "Theo": {
+    "first_sentence_first_audio_s": 5.919,
+    "warm_first_audio_p50_s": 0.522,
+    "warm_rtf_p50": 0.753
+   },
+   "Wren": {
+    "first_sentence_first_audio_s": 5.775,
+    "warm_first_audio_p50_s": 0.52,
+    "warm_rtf_p50": 0.732
+   },
+   "clone": {
+    "first_sentence_first_audio_s": 0.552,
+    "warm_first_audio_p50_s": 0.516,
+    "warm_rtf_p50": 0.794
+   }
+  },
+  "clone": {
+   "source_audio_s": 11.38,
+   "clone_op_s": 3.61,
+   "first_request_with_restart_s": 11.76,
+   "first_sentence_first_audio_s": 0.552,
+   "warm_first_audio_p50_s": 0.516,
+   "warm_rtf_p50": 0.794
+  },
+  "memory": {
+   "server_phys_footprint_bytes": 9744946056,
+   "server_phys_footprint_peak_bytes": 9754071944,
+   "server_max_rss_sampled_bytes": 17725079552,
+   "available_drop_bytes": 35583426560,
+   "available_drop_named_voices_bytes": 35280732160,
+   "resident_bytes_configured": 30870077440
+  },
+  "gates": {
+   "ok": true,
+   "warm_first_audio_p50_s": 0.52,
+   "warm_rtf_p50": 0.763,
+   "first_audio_gate_s": 0.55,
+   "rtf_gate": 1.0,
+   "guidance": true
+  },
+  "e2e": {
+   "ok": true,
+   "whole_repeat_identical": true,
+   "streamed_equals_whole": true,
+   "audio_s": 2.88,
+   "level_dbfs": -20.1,
+   "unknown_voice": "invalid_request_error",
+   "references": "invalid_request_error"
+  },
+  "unload": {
+   "ok": true,
+   "seconds": 0.48,
+   "server_group_gone": true,
+   "lock_free": true
+  }
+ },
+ "after": {
+  "load_s": 4.96,
+  "warm_first_audio_p50_s": 0.519,
+  "warm_rtf_p50": 0.602,
+  "per_voice": {
+   "Mae": {
+    "first_sentence_first_audio_s": 0.552,
+    "warm_first_audio_p50_s": 0.518,
+    "warm_rtf_p50": 0.605
+   },
+   "Arlo": {
+    "first_sentence_first_audio_s": 4.253,
+    "warm_first_audio_p50_s": 0.516,
+    "warm_rtf_p50": 0.604
+   },
+   "Ezra": {
+    "first_sentence_first_audio_s": 4.581,
+    "warm_first_audio_p50_s": 0.518,
+    "warm_rtf_p50": 0.656
+   },
+   "Nora": {
+    "first_sentence_first_audio_s": 4.988,
+    "warm_first_audio_p50_s": 0.519,
+    "warm_rtf_p50": 0.599
+   },
+   "Theo": {
+    "first_sentence_first_audio_s": 5.913,
+    "warm_first_audio_p50_s": 0.521,
+    "warm_rtf_p50": 0.589
+   },
+   "Wren": {
+    "first_sentence_first_audio_s": 5.779,
+    "warm_first_audio_p50_s": 0.522,
+    "warm_rtf_p50": 0.55
+   },
+   "clone": {
+    "first_sentence_first_audio_s": 0.552,
+    "warm_first_audio_p50_s": 0.516,
+    "warm_rtf_p50": 0.625
+   }
+  },
+  "clone": {
+   "source_audio_s": 11.38,
+   "clone_op_s": 3.45,
+   "first_request_with_restart_s": 11.0,
+   "first_sentence_first_audio_s": 0.552,
+   "warm_first_audio_p50_s": 0.516,
+   "warm_rtf_p50": 0.625
+  },
+  "memory": {
+   "server_phys_footprint_bytes": 9761952648,
+   "server_phys_footprint_peak_bytes": 10199848176,
+   "server_max_rss_sampled_bytes": 18170527744,
+   "available_drop_bytes": 32886669312,
+   "available_drop_named_voices_bytes": 31622447104,
+   "resident_bytes_configured": 30870077440
+  },
+  "gates": {
+   "ok": true,
+   "warm_first_audio_p50_s": 0.519,
+   "warm_rtf_p50": 0.602,
+   "first_audio_gate_s": 0.55,
+   "rtf_gate": 1.0,
+   "guidance": true
+  },
+  "e2e": {
+   "ok": true,
+   "whole_repeat_identical": true,
+   "streamed_equals_whole": true,
+   "audio_s": 2.88,
+   "level_dbfs": -20.1,
+   "unknown_voice": "invalid_request_error",
+   "references": "invalid_request_error"
+  },
+  "unload": {
+   "ok": true,
+   "seconds": 0.41,
+   "server_group_gone": true,
+   "lock_free": true
+  }
+ },
+ "voice_switch": {
+  "before": {
+   "note": "single-snapshot cache; every change of voice re-prefills the reference rows",
+   "qualify_first_sentence_first_audio_s": {
+    "Mae": 0.553,
+    "Arlo": 4.254,
+    "Ezra": 4.573,
+    "Nora": 4.987,
+    "Theo": 5.919,
+    "Wren": 5.775,
+    "clone": 0.552
+   },
+   "switch_probe": "HTTP 503 speech output capacity is full at request 14 (slot release race)"
+  },
+  "after": {
+   "note": "six-entry voice prefix cache; cached switches hit",
+   "miss_first_audio_p50_s": 4.788,
+   "hit_first_audio_p50_s": 0.55,
+   "switch_first_audio_p50_s": 0.551,
+   "switch_first_audio_max_s": 0.574,
+   "parity_all_same": true,
+   "per_voice": {
+    "Mae": {
+     "miss_first_audio_s": 4.529,
+     "hit_first_audio_s": 0.55
+    },
+    "Arlo": {
+     "miss_first_audio_s": 4.257,
+     "hit_first_audio_s": 0.55
+    },
+    "Ezra": {
+     "miss_first_audio_s": 4.582,
+     "hit_first_audio_s": 0.55
+    },
+    "Nora": {
+     "miss_first_audio_s": 4.994,
+     "hit_first_audio_s": 0.551
+    },
+    "Theo": {
+     "miss_first_audio_s": 5.914,
+     "hit_first_audio_s": 0.552
+    },
+    "Wren": {
+     "miss_first_audio_s": 5.79,
+     "hit_first_audio_s": 0.557
+    }
+   }
+  }
+ },
+ "stability": {
+  "before_soak": {
+   "n": 30,
+   "ok": 30,
+   "first_audio_p50_s": 4.765,
+   "first_audio_max_s": 5.942,
+   "footprint_before": 9679688512,
+   "footprint_after": 9745109896,
+   "footprint_peak": 9753809824
+  },
+  "after_soak": {
+   "n": 30,
+   "ok": 30,
+   "errors": [],
+   "first_audio_p50_s": 0.52,
+   "first_audio_max_s": 0.556,
+   "footprint_before": 10191246576,
+   "footprint_after": 10191246576,
+   "footprint_peak": 10199979272
+  },
+  "slot_release_fix": "the speech_inflight slot is released when the engine work finishes, before the reply is written"
+ },
+ "parity": {
+  "miss_vs_hit_same_pcm": {
+   "Mae": true,
+   "Arlo": true,
+   "Ezra": true,
+   "Nora": true,
+   "Theo": true,
+   "Wren": true
+  },
+  "sha256": {
+   "Mae": "3b7bfe828351d5e26cff7bb156bb8b6195c8ea5fb8ec022907d9aae11003bb70",
+   "Arlo": "0d3c121521bea2ddf504d6eb8e37ed91b5bf2b0f66cae626a6af3ad9d6d690f6",
+   "Ezra": "16c1fbb5223192839041f8d06928ad6af8243abf9533f961188fc520d14cf8ac",
+   "Nora": "469552c5a475c3ab5edb98e3c410f81c1c13580c59bbd27032a4963e10ae1f8f",
+   "Theo": "700fef4cead4ddd8a8c9eef20d7a99d4e8e01169f306616c3450f40ac9de6cd2",
+   "Wren": "eb05b700e957bab30cfa55d311528365b02248f7a6e03f7bdd81ecbb78047175"
+  }
+ },
+ "unification_evaluation": {
+  "engine": "already TensorFold native Zig/Metal",
+  "subframe": "serving shell has no audio ingress/egress; audio encoder and TTS codec kinds are extension tables, not step() execution; not a clean fit today",
+  "upstream": "TensorFold main has the single-snapshot Metal cache (#1237), not the multi-entry cache, frame bursts or slot release"
+ }
+}

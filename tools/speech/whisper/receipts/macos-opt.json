@@ -1,0 +1,152 @@
+{
+ "date": "2027-01-01",
+ "host": "Apple M5 Ultra",
+ "macos": "27.3.0",
+ "model": "whisper-large-v3-turbo",
+ "engine": "mlx-whisper 0.4.3, FP16, mlx 0.32.4",
+ "change": "mlx_core.load sets mx.set_cache_limit(1 GiB); working_bytes booked 0.75 GiB",
+ "commands": [
+  "python3 -I tools/speech/whisper/macos/bench.py --weights $W --vad-model $VAD --fixtures $FIXTURES --report $OUT",
+  "python3 -I tools/speech/whisper/macos/check.py --weights $W --vad-model $VAD --fixtures $FIXTURES"
+ ],
+ "before": {
+  "cold_s": 8.25,
+  "resident_bytes": 3154545400,
+  "peak_footprint_bytes": 4363062440,
+  "footprint_after_bytes": 3221015456,
+  "mlx_peak_bytes": 2614406550,
+  "warm_5_9s_clip": {
+   "fixture": "en_librispeech_1272-128104-0000",
+   "wall_s": [
+    0.137,
+    0.135
+   ],
+   "rtf": [
+    0.0233,
+    0.0231
+   ],
+   "greedy_wall_s": [
+    0.095,
+    0.092
+   ]
+  },
+  "median_wall_s": 0.148,
+  "max_wall_s": 1.852,
+  "median_words_wall_s": 0.205,
+  "max_words_wall_s": 2.519,
+  "median_greedy_wall_s": 0.105,
+  "max_greedy_wall_s": 1.802,
+  "long_270s": {
+   "wall_s": 1.852,
+   "words_wall_s": 2.519,
+   "greedy_wall_s": 1.802,
+   "wer": 0.0449,
+   "cer": 0.0245
+  },
+  "long_60s": {
+   "wall_s": 0.462,
+   "words_wall_s": 0.824,
+   "greedy_wall_s": 0.425,
+   "wer": 0.006,
+   "cer": 0.0029
+  },
+  "mean_wer": 0.1615,
+  "mean_cer": 0.0162
+ },
+ "after": {
+  "cold_s": 1.55,
+  "resident_bytes": 3192916464,
+  "peak_footprint_bytes": 3471559248,
+  "footprint_after_bytes": 3241986640,
+  "mlx_peak_bytes": 2618190714,
+  "warm_5_9s_clip": {
+   "fixture": "en_librispeech_1272-128104-0000",
+   "wall_s": [
+    0.131,
+    0.131
+   ],
+   "rtf": [
+    0.0223,
+    0.0223
+   ],
+   "greedy_wall_s": [
+    0.087,
+    0.089
+   ]
+  },
+  "median_wall_s": 0.146,
+  "max_wall_s": 1.797,
+  "median_words_wall_s": 0.189,
+  "max_words_wall_s": 2.398,
+  "median_greedy_wall_s": 0.102,
+  "max_greedy_wall_s": 1.76,
+  "long_270s": {
+   "wall_s": 1.797,
+   "words_wall_s": 2.398,
+   "greedy_wall_s": 1.76,
+   "wer": 0.0449,
+   "cer": 0.0245
+  },
+  "long_60s": {
+   "wall_s": 0.448,
+   "words_wall_s": 0.635,
+   "greedy_wall_s": 0.409,
+   "wer": 0.006,
+   "cer": 0.0029
+  },
+  "mean_wer": 0.1615,
+  "mean_cer": 0.0162
+ },
+ "transcript_diffs": [],
+ "checks": {
+  "check_py": "45/45"
+ },
+ "soak": {
+  "n": 50,
+  "ok": 50,
+  "cold_s": 1.5,
+  "wall_p50_s": 0.141,
+  "wall_max_s": 1.767,
+  "footprint_drift": 37027912,
+  "exit": 0
+ },
+ "evaluated_not_adopted": {
+  "whisper_q4": {
+   "checkpoint": "mlx-community/whisper-large-v3-turbo-q4@660c343",
+   "resident_bytes": 1781712480,
+   "peak_bytes": 2212038288,
+   "median_wall_s": 0.143,
+   "mean_wer": 0.18,
+   "mean_cer": 0.0187,
+   "zh_fleurs_02": {
+    "q4_wer": 1.0,
+    "q4_cer": 0.0952,
+    "fp16_wer": 0.6667,
+    "fp16_cer": 0.0476
+   },
+   "decision": "not default: accuracy regressed"
+  },
+  "qwen3_asr_0_6b_metal": {
+   "checkpoint": "Qwen/Qwen3-ASR-0.6B@5eb1441",
+   "engine": "TensorFold upstream/lead/exlr8-qwen3-asr tf-qwen3-asr-metal",
+   "weights_gib": 1.46,
+   "scratch_gib": "0.23-1.04",
+   "warm_load_s": 0.24,
+   "short_5_86s_total_s": 0.223,
+   "short_5_86s_whisper_s": 0.135,
+   "long_60s_total_s": 3.931,
+   "long_60s_whisper_s": 0.462,
+   "long_280s_total_s": 50.367,
+   "long_280s_whisper_s": 1.797,
+   "mean_wer": 0.1513,
+   "mean_cer": 0.0404,
+   "whisper_mean_wer": 0.1615,
+   "whisper_mean_cer": 0.0162,
+   "long_280s_wer": 0.0449,
+   "long_280s_cer": 0.0232,
+   "long_280s_whisper_wer": 0.0449,
+   "long_280s_whisper_cer": 0.0245,
+   "decision": "not adopted: comparable accuracy, much slower on long audio; TensorFold has no Whisper core and SubFrame has no audio ingress/egress"
+  }
+ }
+}

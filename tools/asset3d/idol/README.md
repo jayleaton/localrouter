@@ -5,10 +5,11 @@ out. It runs the unmodified [idol-sdk](https://github.com/speridlabs/idol-sdk/tr
 (PyTorch) stage by stage, in the same order as `IdolPipeline.__call__`. On macOS it uses MPS; on Linux it uses CUDA.
 The kind is `asset3d` and the capability is `image_to_3d`.
 
-On a Mac it has a second backend, `tensorfold` ([below](#native-backend-tensorfold-metal)): background removal stays
-in PyTorch, and everything after it runs in TensorFold's native Metal `tf-idol-generate`. It takes about 30 s an asset
-instead of about 100 s, and books 7.5 GiB instead of 12.5 GiB. It is opt-in until a TensorFold release ships
-`tf-idol-generate`; PyTorch stays the default.
+On a Mac it has a second backend, `tensorfold` ([below](#native-backend-tensorfold-metal)): everything runs in
+TensorFold's native Metal `tf-idol-generate`, including BiRefNet background removal and the crop when `preprocess` is
+`native`. It takes about 30 s an asset instead of about 100 s, holds no model weights in the worker (13 MB resident,
+2.98 GB peak footprint), and books 3.25 GiB instead of 12.5 GiB. `idol-native` is the `image_to_3d` default in
+`config.example.json`; the PyTorch `idol` stays as the disabled fallback.
 
 | File | Does |
 | --- | --- |
@@ -17,7 +18,8 @@ instead of about 100 s, and books 7.5 GiB instead of 12.5 GiB. It is opt-in unti
 | `pins.json` | each file's repo, revision, size and digest (`tools/package/verify_assets.py` form) |
 | `pyproject.toml`, `uv.lock` | the environment: macOS arm64 (PyPI torch, MPS) and Linux aarch64 (PyTorch cu130 wheels) |
 | `test_worker.py` | protocol and unit tests against a fake engine (no weights, no GPU) |
-| `config.example.json` | `idol` (PyTorch, the `image_to_3d` default) and `idol-native` (the native backend, disabled: opt-in), each with its measured bookings |
+| `config.example.json` | `idol-native` (the native backend, the `image_to_3d` default) and `idol` (PyTorch, disabled fallback), each with its measured bookings |
+| `patches/` | the TensorFold patch the native BiRefNet preprocessing gate needs (below) |
 
 ## Sources and licences
 
@@ -177,20 +179,27 @@ The worst 262,144 peak, seen in a cancel run, is 12.69 GB, or 7.61 GB working.
 
 ## Native backend (TensorFold Metal)
 
-With `"backend": "tensorfold"`, the worker loads only BiRefNet (PyTorch MPS). Each generate then works like this:
+With `"backend": "tensorfold"`, `tf-idol-generate` runs both encoders, the denoiser, the decoders and the PLY
+writer from the same weights, one child process a job. Option `preprocess` picks where BiRefNet background removal
+and the crop run:
 
-1. The worker runs the SDK's own `preprocess` (background removal and the crop to 1,024 x 1,024) and empties the MPS
-   cache, so BiRefNet's peak and the child's peak never add up.
-2. It writes the picture as `<job>/.tf-idol/picture.safetensors` (`image`, [1024, 1024, 3] float32 in [0, 1]).
-3. It runs `tf_idol_generate SNAPSHOT VAE DINO PICTURE OUT --seed --steps --cfg --gaussians` from the same weights
-   directory. The child runs both encoders, the denoiser, the decoders and the PLY writer. It frees each model after
-   its stage.
-4. It moves `generate.ply` to `asset.ply`, reads `camera.json`, writes `input.png` and `asset.json` as the PyTorch path
-   does, and removes the work directory.
+- `native` (the promoted `idol-native`): the worker passes the raw picture to `tf-idol-generate` with `--mode
+  synthetic|real`; the child runs the SDK's preprocessing on Metal (`preprocess.zig`, `photo.zig`, `birefnet*.zig`),
+  writes `preprocessed.png`, and the worker moves it to `input.png`. The worker imports no torch and holds no model
+  weights: load is 0.05 s and 13 MB resident.
+- `pytorch` (the default when the option is absent): the worker runs the SDK's own `preprocess` with BiRefNet in
+  PyTorch MPS, empties the MPS cache so the two peaks never add up, and writes `<job>/.tf-idol/picture.safetensors`
+  (`image`, [1024, 1024, 3] float32 in [0, 1]). The child skips preprocessing. Load is 2.1 s and 2.77 GB resident;
+  warm jobs are about 0.5 s faster because BiRefNet is loaded once at load, not each job.
+
+The child runs `tf_idol_generate SNAPSHOT VAE DINO PICTURE OUT --seed --steps --cfg --gaussians [--mode]`, frees each
+model after its stage, and writes `generate.ply`, `camera.json` and `tf-idol-generate.json`. The worker moves
+`generate.ply` to `asset.ply`, reads `camera.json`, writes `input.png` (native: the child's `preprocessed.png`) and
+`asset.json`, and removes the work directory.
 
 The PLY uses the SDK's `save_ply` frame and properties, and the camera follows `decode_camera`'s convention, so the
-manifest, the asset check and the viewer are unchanged. The manifest's `runtime` says `backend: tensorfold`, the
-PyTorch version used for preprocessing, the child's stage times and its peak footprint.
+manifest, the asset check and the viewer are unchanged. The manifest's `runtime` says `backend: tensorfold`,
+`preprocess: native` or `pytorch <version>`, the child's stage times and its peak footprint.
 
 - **Not bit-identical to the SDK.** The starting noise is torch's CPU-seeded randn, but the other draws are native. It
   is the same model, sampled differently. TensorFold's `docs/recipes/idol.md` compares the two as distributions. The
@@ -201,24 +210,32 @@ PyTorch version used for preprocessing, the child's stage times and its peak foo
   TensorFold's recipe gives the SDK the same features and the CPU-seeded noise, and it also gets 42%. Over other seeds,
   through the daemon at 262,144, PyTorch gives 49%, 71% and 51% (seeds 1–3) and native gives 74%, 49%, 56%, 51% and
   49% (seeds 1–5).
-- **Progress** comes by phase, not by step: `encode` when the child starts, then `denoise` after the encoders,
-  `decode` after the denoiser and `write` after the decoders. The child prints its stages only as each one ends.
+- **Progress** comes by phase, not by step: `preprocess` when the job starts, `encode` when the child starts
+  (pytorch) or prints `preprocess:` (native), `denoise` after the encoders, `decode` after the denoiser and `write`
+  after the decoders. The child prints its stages only as each one ends.
 - **Cancel.** SIGUSR1 terminates the child within 50 ms. The worker removes the work directory and replies
-  `cancelled`, and it stays loaded. Measured: 0.1 s from the signal to the reply.
+  `cancelled`, and it stays loaded. Measured: 0.04 to 0.06 s from the signal to the reply.
 - **Errors.** A child that exits non-zero gives `server_error` with its last lines. Zig's `OutOfMemory` gives
   `service_unavailable`.
-- **Options.** `tf_idol_generate` (required) is the binary's path. `preprocess` is `pytorch`, the only value until
-  TensorFold's BiRefNet lands. Then `Preprocess` in `worker.py` is the one class that changes, and the torch import
-  and venv go with it. The child needs the timm `dinov3/config.json` (pinned in `pins.json`) beside
-  `model.safetensors`.
-- **Which binary.** `tf-idol-generate` is not in a TensorFold release yet. It is in TensorFold PR #1780, a draft stacked
-  on #1766, #1773, #1774 and #1775. The numbers below come from a build of `192c4e902`
-  (`zig build tf-idol-generate -Dcpu=apple_m1 -Doptimize=ReleaseFast`). The Mac install (`deploy/mac/config.json.in`)
-  keeps the PyTorch `idol` until a release ships it.
+- **Options.** `tf_idol_generate` (required) is the binary's path. `preprocess` is `native` or `pytorch`
+  (default); `native` needs `backend: tensorfold`. The child needs the timm `dinov3/config.json` (pinned in
+  `pins.json`) beside `model.safetensors`.
+- **Native preprocessing parity.** `tf-idol-birefnet` gates the native BiRefNet against the SDK's MPS preprocess.
+  TensorFold f0490dad5's alpha bilinear used `(1 - t) * a + t * b`; torch MPS uses `fma(t, b, (1 - t) * a)`, which
+  differs by one ulp on some pixels and crosses the uint8 truncation boundary. On the 600 x 400 coffee photo the old
+  form differed from the SDK's alpha on 278 pixels (by 1) and its picture on 193 pixels (by at most 2), and the gate
+  failed. `patches/0001-birefnet-alpha-bilinear-fma.patch` changes the three lines to `@mulAdd`; the alpha step on
+  the SDK's logits is then byte-identical, and the picture differs from the SDK's on 2 pixels (avocado) and 4 pixels
+  (coffee), by at most 1. Both gates pass.
+- **Which binary.** `tf-idol-generate` is not in a TensorFold release yet. It is in TensorFold PR #1787, a draft stacked
+  on #1766, #1773, #1774 and #1775. The numbers below come from a build of `f0490dad5` with
+  `patches/0001-birefnet-alpha-bilinear-fma.patch` applied (`zig build tf-idol-generate tf-idol-birefnet -Dcpu=apple_m1
+  -Doptimize=ReleaseFast`; `tf-idol-generate` sha256 `515bd6455e93a2336ff172462f2f89c3c31a39accf90150832a2d972487cfbcb`,
+  `tf-idol-birefnet` `05a19399233bd39140865fb1ec02ac25dd6b7744f47210822f192202bf74f518`). The Mac install
+  (`deploy/mac/config.json.in`) keeps the PyTorch `idol` until the engine is installed.
 
-**Switching.** `config.example.json` lists both. `idol` (PyTorch) is the `image_to_3d` default. `idol-native` has
-`residency` `disabled`, because no TensorFold release ships `tf-idol-generate` yet; set its `tf_idol_generate` to a
-built binary first. To opt in, turn the native one on and the PyTorch one off, either in the config or live:
+**Switching.** `config.example.json` promotes `idol-native` (`residency` `on_demand`, the `image_to_3d` default) and
+disables the PyTorch `idol`. A live install can switch the same way:
 
 ```sh
 curl -s localhost:8190/v1/tools/idol-native/settings -d '{"residency":"on_demand"}'
@@ -227,26 +244,43 @@ curl -s localhost:8190/v1/tools/idol/settings -d '{"residency":"disabled"}'
 
 A request that names no model goes to the next enabled `image_to_3d` model. `{"residency":"on_demand"}` alone, without
 disabling `idol`, lets a request pick `idol-native` by name. To go back, reverse the two (or send `{"reset":true}` to
-each). Once a release ships the binary, a follow-up makes the native backend the default.
+each).
 
 ### Measured (native, M5 Ultra, 96 GiB)
 
-The binary was built from TensorFold `192c4e902`; preprocessing used torch 2.13.0 MPS. Footprint is
+The binary was built from TensorFold `f0490dad5` with `patches/0001-birefnet-alpha-bilinear-fma.patch`. Footprint is
 `ri_phys_footprint` of the worker plus its child, sampled every 25 ms by a driver over the protocol. Inputs: the
 avocado (`synthetic`) and a real photo (`real`), seed 42, 50 steps, guidance 3.
 
+**`preprocess: native` (the promoted `idol-native`):**
+
+| Gaussians | Resident after load | Peak footprint (worker + child) | Working (peak − resident) | Child peak | Time (pre / generate / write) |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 32,768 (first job) | 0.013 GB | 2.78 GB | 2.77 GB | 2.75 GB | 30.6 s (0.26 / 30.2 / 0.06) |
+| 262,144 (avocado) | 0.013 GB | 2.79 GB | 2.78 GB | 2.75 GB | 30.7 s (0.26 / 30.4 / 0.01) |
+| 262,144 (real photo) | 0.013 GB | 2.98 GB | 2.97 GB | 2.77 GB | 30.8 s (0.29 / 30.5 / 0.01) |
+| 1,048,576 | 0.013 GB | 2.83 GB | 2.82 GB | 2.75 GB | 32.7 s (0.26 / 32.4 / 0.04) |
+
+**`preprocess: pytorch` (fallback):**
+
 | Gaussians | Resident after load | Peak footprint (worker + child) | Working (peak − resident) | Child peak | Time (pre / child / write) |
 | ---: | ---: | ---: | ---: | ---: | --- |
-| 32,768 (first job) | 2.77 GB | 7.12 GB | 4.35 GB | 2.71 GB | 29.4 s (0.47 / 28.9 / 0.02) |
-| 262,144 (avocado) | 2.77 GB | 6.48 GB | 3.71 GB | 2.71 GB | 29.7 s (0.42 / 29.2 / 0.02) |
-| 262,144 (real photo) | 2.77 GB | 6.65 GB | 3.88 GB | 2.71 GB | 29.8 s (0.44 / 29.3 / 0.03) |
-| 1,048,576 | 2.77 GB | 6.50 GB | 3.73 GB | 2.71 GB | 31.4 s (0.41 / 30.9 / 0.05) |
+| 32,768 (first job) | 2.77 GB | 7.13 GB | 4.36 GB | 2.69 GB | 30.1 s (0.56 / 29.5 / 0.02) |
+| 262,144 (avocado) | 2.77 GB | 6.49 GB | 3.71 GB | 2.69 GB | 30.2 s (0.43 / 29.7 / 0.02) |
+| 262,144 (real photo) | 2.77 GB | 6.65 GB | 3.88 GB | 2.69 GB | 30.5 s (0.45 / 30.0 / 0.02) |
+| 1,048,576 | 2.77 GB | 6.51 GB | 3.73 GB | 2.69 GB | 31.9 s (0.43 / 31.4 / 0.05) |
 
-- **Load** takes 1.4–1.9 s (BiRefNet only). The child loads its weights in each job, in about 0.7 s.
-- **The peak is BiRefNet**, not the child. It peaks highest on the first job after load. The child peaks at 2.71 GB
-  at every count. Before the worker emptied the MPS cache ahead of the child, the two peaks stacked to 9.41 GB.
-- **Bookings in `config.example.json` (`idol-native`):** `resident_bytes` is 3 GiB (2.77 GB measured, plus 16%). `working_bytes` is
-  4.5 GiB at every count (4.35 GB worst, plus 11%). The total is 7.5 GiB, against 12.5 GiB for the PyTorch `idol`.
+- **Load.** Native: 0.05 s and 13 MB resident (the worker holds no weights); the child loads its weights in each job,
+  about 1.4 s including BiRefNet. Pytorch: 2.14 s and 2.77 GB resident (BiRefNet only); the child loads about 0.7 s.
+  The cold-start total is 30.6 s native against 32.4 s pytorch (load plus first 262,144 job); warm jobs are about
+  0.5 s faster on pytorch because BiRefNet is loaded once at load, not each job.
+- **The peak.** Native: the child peaks at 2.75–2.77 GB at every count, plus the worker's PIL/numpy read (up to
+  0.2 GB). Pytorch: BiRefNet peaks at 6.5–7.1 GB; the child peaks at 2.69 GB. Before the worker emptied the MPS cache
+  ahead of the child, the two peaks stacked to 9.41 GB.
+- **Cancel.** SIGUSR1 ends the child in 0.04–0.06 s; the worker stays loaded.
+- **Bookings in `config.example.json` (`idol-native`):** `resident_bytes` is 256 MiB (13 MB measured, plus the
+  worker's 0.2 GB read peak). `working_bytes` is 3 GiB at every count (2.98 GB worst, plus margin). The total is
+  3.25 GiB, against 7.5 GiB for `preprocess: pytorch` and 12.5 GiB for the PyTorch `idol`.
 
 ## Spark (GB10, sm_121, aarch64)
 
@@ -269,6 +303,7 @@ $UV_PROJECT_ENVIRONMENT/bin/python -I tools/asset3d/idol/test_worker.py
 The tests use a fake engine. They cover load and refused loads (missing weights, bad config), every refusal, defaults,
 `guidance` 0, cancel mid-denoise followed by a working generate, an idle SIGUSR1 being ignored, server and OOM errors,
 the manifest's shape, camera math, the DINOv3 key map, and stdout carrying protocol lines only. For the `tensorfold`
-backend, a fake `tf-idol-generate` script covers: option checks, a non-executable binary, the child's arguments and
-picture, the work directory's removal, the far-camera convention, a failing child (`OutOfMemory` gives
-`service_unavailable`), and cancel ending the child mid-run followed by a working generate.
+backend, a fake `tf-idol-generate` script covers both preprocess modes: option checks, a non-executable binary, the
+child's arguments and picture (pytorch: `picture.safetensors`; native: the raw image and `--mode`), the work
+directory's removal, `preprocessed.png` moved to `input.png`, the far-camera convention, a failing child
+(`OutOfMemory` gives `service_unavailable`), and cancel ending the child mid-run followed by a working generate.

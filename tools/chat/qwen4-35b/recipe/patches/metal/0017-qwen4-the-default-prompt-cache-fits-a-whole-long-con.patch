@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:00:00 +0700
+Subject: [PATCH 17/23] qwen4: the default prompt cache fits a whole long
+ context
+
+Without --prompt-cache-gib the budget is at least one whole-context state
+and a quarter more, where that takes at most a quarter of room (11.4 GiB at
+--context 409600), so a 400K conversation is both kept and read back from the
+disk store; at 32K the default is unchanged.
+
+Core prompt store: when a reply's end and its own request's prompt-end state
+can never both fit, the end is refused and the prompt-end state stays, so an
+identical re-request resumes in full instead of at 16 tokens. Where both fit,
+newest-first is unchanged.
+---
+ zig/src/core/lane_host_warm_test.zig      |  4 ++--
+ zig/src/core/prompt_cache_keep.zig        | 17 +++++++++++++++++
+ zig/src/core/prompt_cache_newest_test.zig | 13 +++++++++++++
+ zig/src/families/qwen4/native_host.zig    |  5 ++++-
+ zig/src/families/qwen4/snapshot.zig       | 11 +++++++++--
+ zig/src/families/qwen4/state.zig          |  1 +
+ 6 files changed, 46 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/core/lane_host_warm_test.zig b/zig/src/core/lane_host_warm_test.zig
+index 1effc5338..b7c1c8b7e 100644
+--- a/zig/src/core/lane_host_warm_test.zig
++++ b/zig/src/core/lane_host_warm_test.zig
+@@ -267,11 +267,11 @@ test "a one-snapshot store keeps the warm pass's usable mark over an unusable en
+         try std.testing.expectEqual(Reason.length, warm.wait());
+         host.engine().drain();
+ 
+-        // The unusable end must not cost the usable mark: a follow-up resumes the grid mark, or nothing.
++        // The end never fits beside the mark, so it never costs it: a follow-up resumes the grid mark.
+         const longer = [_]u32{ 2, 7, 1, 8, 2, 8, 3, 1 };
+         const follow = try store.lookup(gpa, &longer, longer.len, &.{}, &.{}, &.{});
+         defer gpa.free(follow.marks);
+-        try std.testing.expectEqual(if (usable) @as(u32, 4) else @as(u32, 0), if (follow.entry) |e| e.at else 0);
++        try std.testing.expectEqual(@as(u32, 4), if (follow.entry) |e| e.at else 0);
+     }
+ }
+ 
+diff --git a/zig/src/core/prompt_cache_keep.zig b/zig/src/core/prompt_cache_keep.zig
+index 319203cea..0fbe60ff7 100644
+--- a/zig/src/core/prompt_cache_keep.zig
++++ b/zig/src/core/prompt_cache_keep.zig
+@@ -19,6 +19,17 @@ pub fn keepBorn(s: *Store, prompt: []const u32, born: u32, at: u32, owner: ?*any
+     return false;
+ }
+ 
++/// A reply's own request's state at its prompt: an identical re-request resumes only from that one.
++fn promptEnd(s: *const Store, prompt: []const u32, born: u32) ?*Entry {
++    if (prompt.len <= born) return null;
++    var best: ?*Entry = null;
++    for (s.entries.items) |e| if (!e.expired and !e.intermediate and e.born == born and e.tokens.len <= born and
++        std.mem.eql(u32, e.tokens, prompt[0..e.tokens.len]) and (best == null or e.tokens.len > best.?.tokens.len)) {
++        best = e;
++    };
++    return best;
++}
++
+ /// The state at `at` kept, or the same one touched; false when nothing was kept.
+ fn place(s: *Store, prompt: []const u32, born: u32, at: u32, owner: ?*anyopaque, starts: []const u32, spans: []const modes.Span) bool {
+     s.collectExpired();
+@@ -63,6 +74,12 @@ fn place(s: *Store, prompt: []const u32, born: u32, at: u32, owner: ?*anyopaque,
+             return s.fail(at, error.CachePromised);
+         }
+     }
++    if (promptEnd(s, prompt, born)) |e| if (e.bytes + bytes > limit) { // never both: keep the one both turns resume from
++        s.counts.refused += 1;
++        s.ring.note(prompt[0..n], at, .not_kept);
++        note("kept nothing at {d} tokens: the reply's end does not fit beside its prompt's state at {d}", .{ at, e.at });
++        return false;
++    };
+     // Use fitting spare storage, otherwise make room for new storage.
+     while (s.entries.items.len > 0) {
+         if (s.family.vtable.reuses) |f| if (s.entries.items.len < slots and (promised.bytes == 0 or s.held + bytes <= limit) and f(s.family.ptr, at)) break;
+diff --git a/zig/src/core/prompt_cache_newest_test.zig b/zig/src/core/prompt_cache_newest_test.zig
+index 7cfcc3a46..d2c474c64 100644
+--- a/zig/src/core/prompt_cache_newest_test.zig
++++ b/zig/src/core/prompt_cache_newest_test.zig
+@@ -100,3 +100,16 @@ test "newest cache: a re-rendered reply does not pin its equal-born endpoint as
+         try std.testing.expect(@import("prompt_cache_policy.zig").redundant(&s, endpoint, &.{}, 0));
+     }
+ }
++
++test "newest cache: a reply's end that never fits beside its prompt's state leaves that state for a resend" {
++    var f: Fake = .{ .gpa = a };
++    var s = pc.Store.init(a, f.snapshots(), .{ .warm = .on, .min_prompt = 0 }, 200);
++    defer s.deinit();
++    const own = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
++    try put(&f, &s, own[0..8], 8, 7);
++    _ = f.pass(&s, own[0..12], .{});
++    try std.testing.expect(!s.keepBorn(own[0..12], 8, 12, null, &.{}, &.{}));
++    try std.testing.expectEqual(@as(u32, 7), s.find(own[0..8], &.{}, &.{}).?.at);
++    try std.testing.expectEqual(@as(u32, 7), s.find(&own, &.{}, &.{}).?.at);
++    try std.testing.expectEqual(@as(u64, 0), s.counts.evicted);
++}
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index 298bcf522..46475eba0 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -151,7 +151,10 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 };
+             };
+             const room = try platform.room(a, io);
+-            const cache: u64 = if (o.prompt_cache_gib) |g| @intFromFloat(g * 0x1p30) else @min(@as(u64, 8) << 30, room / 10);
++            // One whole-context state and a quarter more: the disk read-back stages beside it.
++            const whole = try A.Snap.chargeAt(&c, try @import("state_layout.zig").Layout.of(&c, cap), cap);
++            const roomy = whole + whole / 4;
++            const cache: u64 = if (o.prompt_cache_gib) |g| @intFromFloat(g * 0x1p30) else @max(@min(@as(u64, 8) << 30, room / 10), if (roomy <= room / 4) roomy else 0);
+             if (cache > room or reserve > room - cache) return error.Qwen4PathDoesNotFit;
+             var digest: [32]u8 = undefined;
+             std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
+diff --git a/zig/src/families/qwen4/snapshot.zig b/zig/src/families/qwen4/snapshot.zig
+index 2d2119f38..b250a0a8b 100644
+--- a/zig/src/families/qwen4/snapshot.zig
++++ b/zig/src/families/qwen4/snapshot.zig
+@@ -28,10 +28,17 @@ pub fn Snapshot(comptime B: type) type {
+             return last.kind == kind and last.rows == 1 and last.width == c.vocab;
+         }
+         pub fn deviceBytes(s: *const State) !usize {
+-            return std.math.add(usize, (try s.layout.savedBytes(s.c, s.pos)) - s.layout.history_bytes, lastBytes(s.c));
++            return layoutBytes(s.c, s.layout, s.pos);
++        }
++        fn layoutBytes(c: *const cfg.Config, layout: State.Layout, at: usize) !usize {
++            return std.math.add(usize, (try layout.savedBytes(c, at)) - layout.history_bytes, lastBytes(c));
+         }
+         pub fn charge(s: *const State) !u64 {
+-            return std.math.add(u64, try B.allocationBytes(try deviceBytes(s)), try std.math.add(u64, @sizeOf(Self), try std.math.mul(u64, s.pos, 4)));
++            return chargeAt(s.c, s.layout, s.pos);
++        }
++        /// What a kept state of `at` tokens charges the cache, for a stream laid out as `layout`.
++        pub fn chargeAt(c: *const cfg.Config, layout: State.Layout, at: usize) !u64 {
++            return std.math.add(u64, try B.allocationBytes(try layoutBytes(c, layout, at)), try std.math.add(u64, @sizeOf(Self), try std.math.mul(u64, at, 4)));
+         }
+         /// Open queues no work. A failed capture leaves this owner available for close or a successful drain retry.
+         pub fn open(a: std.mem.Allocator, s: *const State, key: [32]u8, budget: u64) !Self {
+diff --git a/zig/src/families/qwen4/state.zig b/zig/src/families/qwen4/state.zig
+index 647b7001c..f2cfe4846 100644
+--- a/zig/src/families/qwen4/state.zig
++++ b/zig/src/families/qwen4/state.zig
+@@ -5,6 +5,7 @@ const layout_ = @import("state_layout.zig");
+ pub fn State(comptime B: type) type {
+     return struct {
+         const Self = @This();
++        pub const Layout = layout_.Layout;
+         pub const View = struct { buffer: B.Buffer, offset: usize, len: usize };
+         const Phase = enum { empty, ready, working, verified, poisoned };
+         a: std.mem.Allocator,

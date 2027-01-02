@@ -1,0 +1,19 @@
+{
+ "backend": "metal",
+ "estimator": "topk_truncated_kl_approx",
+ "eval_start": 0,
+ "fallback_policy": "cand_min_log_prob_minus_2",
+ "mean_kl": 0.0,
+ "missing_support_count": 0,
+ "missing_support_rows": 0,
+ "mode": "decode16",
+ "model_id": "qwen3.8-27b-subframe-metal",
+ "p95_kl": 0.0,
+ "p99_kl": 0.0,
+ "peak_kl": 0.0,
+ "prompt_tokens": 64,
+ "ref_support_entries": 4096,
+ "tokens_compared": 64,
+ "top1_match_rate": 1.0,
+ "top_k": 64
+}

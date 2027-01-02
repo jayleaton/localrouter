@@ -1,0 +1,324 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:00:00 +0700
+Subject: [PATCH 13/23] qwen4 metal: long contexts cost what a stream uses;
+ prompt states on NVMe
+
+A new request zeroes only the KV rows written since the last reset, so a
+short stream on a 400K context no longer clears ~11 GB per request, and the
+index-score launch stops at the rows' complete pooled blocks instead of the
+allocated context's.
+
+--prompt-cache-disk DIR and --spill-gib N keep evicted prompt states on
+disk: Qwen4's snapshot gains a rows image (tokens, recurrent frame, each
+indexed layer's key, value, index and pooled rows, and the final logits).
+States are written behind the reply and read back ahead of a returning
+conversation, so a 400K state comes back from NVMe in seconds instead of a
+multi-minute prefill. States are keyed by build, checkpoint, config, OS and
+chip; images stay in RAM only.
+---
+ zig/src/families/qwen4/lane_snapshots.zig     | 65 ++++++++++++++++++-
+ .../families/qwen4/lane_snapshots_test.zig    | 37 +++++++++++
+ zig/src/families/qwen4/metal_attention.zig    |  7 +-
+ zig/src/families/qwen4/native_host.zig        |  9 ++-
+ zig/src/families/qwen4/snapshot.zig           | 11 ++++
+ zig/src/families/qwen4/state.zig              | 17 ++++-
+ zig/src/native/qwen4_metal.zig                | 13 ++++
+ 7 files changed, 154 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/qwen4/lane_snapshots.zig b/zig/src/families/qwen4/lane_snapshots.zig
+index e8e68404e..226134905 100644
+--- a/zig/src/families/qwen4/lane_snapshots.zig
++++ b/zig/src/families/qwen4/lane_snapshots.zig
+@@ -18,8 +18,71 @@ pub fn Hooks(comptime A: type, comptime PC: type) type {
+                 h.adapter.a.destroy(s);
+             }
+         }
++        /// Kept states go to the disk store (--spill-gib, --learn-conversations) where the host maps their storage.
++        const Buffer = @FieldType(Snap, "buffer");
++        pub const on_disk = @typeInfo(Buffer) == .pointer or @hasDecl(Buffer, "contents");
++        fn mapped(b: Buffer) []u8 {
++            return if (comptime @typeInfo(Buffer) == .pointer) b else b.contents()[0..b.length()];
++        }
+         pub fn snapshots(h: *H) PC.Snapshots {
+-            return .{ .ptr = h, .vtable = &.{ .bytes = bytes, .save = save, .restore = restore, .drop = drop, .charged = charged } };
++            return .{ .ptr = h, .vtable = &.{ .bytes = bytes, .save = save, .restore = restore, .drop = drop, .charged = charged, .rows = if (on_disk) &image else null } };
++        }
++        /// The tokens, then the snapshot's buffer in snapshot.zig's order: frame, each layer's KV rows, the logits.
++        const image: PC.rows.Image = .{ .parts = parts, .gather = gather, .blank = blank, .scatter = scatter };
++        fn parts(p: *anyopaque, at: u32, out: *std.ArrayList(PC.rows.image.Part), a: std.mem.Allocator) anyerror!void {
++            const l = self(p).adapter;
++            const c = &l.e.c;
++            const layout = l.e.slots[0].state.layout;
++            const kv: u32 = @intCast(c.kv_heads * c.head_dim * 2);
++            const index: u32 = @intCast(c.index_dim * 2);
++            const ratio: u32 = @intCast(c.index_ratio);
++            try out.append(a, .{ .bytes = @as(u64, at) * 4 });
++            try out.append(a, .{ .bytes = layout.state_bytes });
++            for (layout.layers[0..layout.count]) |layer| {
++                if (layer.key.bytes == 0) continue;
++                try out.append(a, .{ .bytes = @as(u64, at) * kv, .row = kv });
++                try out.append(a, .{ .bytes = @as(u64, at) * kv, .row = kv });
++                try out.append(a, .{ .bytes = @as(u64, at) * index, .row = index });
++                try out.append(a, .{ .bytes = @as(u64, at / ratio) * index, .row = index, .per = ratio });
++            }
++            try out.append(a, .{ .bytes = c.vocab * @import("config.zig").logitBytes(c) });
++        }
++        /// Image offset `off` of `snap`: its tokens below 4 * at, its buffer above.
++        fn span(snap: *Snap, off: u64, len: usize) ![]u8 {
++            const words: u64 = @as(u64, snap.at) * 4;
++            if (off < words) {
++                if (off + len > words) return error.BadKeptRange;
++                return std.mem.sliceAsBytes(snap.tokens)[@intCast(off)..][0..len];
++            }
++            const o: usize = @intCast(off - words);
++            if (o > snap.bytes or len > snap.bytes - o) return error.BadKeptRange;
++            return mapped(snap.buffer)[o..][0..len];
++        }
++        fn gather(_: *anyopaque, saved: PC.Saved, ranges: []const PC.rows.image.Range, out: []u8) anyerror!void {
++            const snap: *Snap = @ptrCast(@alignCast(saved));
++            if (!snap.ready) return error.Qwen4SnapshotPhase; // save drained its copies before publishing it
++            var o: usize = 0;
++            for (ranges) |g| {
++                const len: usize = @intCast(g.len);
++                @memcpy(out[o..][0..len], try span(snap, g.off, len));
++                o += len;
++            }
++        }
++        fn blank(p: *anyopaque, at: u32) anyerror!PC.Saved {
++            const l = self(p).adapter;
++            const snap = try l.a.create(Snap);
++            errdefer l.a.destroy(snap);
++            snap.* = try Snap.blank(l.a, &l.e.slots[0].state, l.key, at);
++            return snap;
++        }
++        fn scatter(_: *anyopaque, saved: PC.Saved, ranges: []const PC.rows.image.Range, in: []const u8) anyerror!void {
++            const snap: *Snap = @ptrCast(@alignCast(saved));
++            var o: usize = 0;
++            for (ranges) |g| {
++                const len: usize = @intCast(g.len);
++                @memcpy(try span(snap, g.off, len), in[o..][0..len]);
++                o += len;
++            }
+         }
+         fn self(p: *anyopaque) *H {
+             return @ptrCast(@alignCast(p));
+diff --git a/zig/src/families/qwen4/lane_snapshots_test.zig b/zig/src/families/qwen4/lane_snapshots_test.zig
+index fa9094839..fc3f2e56e 100644
+--- a/zig/src/families/qwen4/lane_snapshots_test.zig
++++ b/zig/src/families/qwen4/lane_snapshots_test.zig
+@@ -36,6 +36,43 @@ test "Qwen4 shared prompt cache: native states obey budget, restore and retain a
+     hooks.reclaimDrained();
+     try t.expectEqual(before, f.b.held);
+ }
++test "Qwen4 kept states on disk: the image gathers every byte and scatters into a blank state alike" {
++    var f = try support.Fixture.open();
++    defer f.close();
++    const backend = f.adapter.backend();
++    var s = try L.Stream.init(a, .{ .id = "source", .prompt = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, .max_new = 8 });
++    defer s.deinit(a);
++    try backend.prefill(&s);
++    var hooks: Hooks = .{ .adapter = f.adapter };
++    defer hooks.reclaimDrained();
++    const family = hooks.snapshots();
++    const img = family.vtable.rows.?;
++    const saved = try family.vtable.save(family.ptr, &s, 9);
++    defer family.vtable.drop(family.ptr, saved);
++    var parts: std.ArrayList(Api.prompt_cache.rows.image.Part) = .empty;
++    defer parts.deinit(a);
++    try img.parts(family.ptr, 9, &parts, a);
++    var ranges: std.ArrayList(Api.prompt_cache.rows.image.Range) = .empty;
++    defer ranges.deinit(a);
++    var total: u64 = 0;
++    for (parts.items) |p| {
++        try ranges.append(a, .{ .off = total, .len = p.bytes });
++        total += p.bytes;
++    }
++    const src: *support.A.Snap = @ptrCast(@alignCast(saved));
++    try t.expectEqual(@as(u64, src.at * 4 + src.bytes), total);
++    const bytes = try a.alloc(u8, @intCast(total));
++    defer a.free(bytes);
++    try img.gather(family.ptr, saved, ranges.items, bytes);
++    const copy = try img.blank(family.ptr, 9);
++    defer family.vtable.drop(family.ptr, copy);
++    try img.scatter(family.ptr, copy, ranges.items, bytes);
++    const dst: *support.A.Snap = @ptrCast(@alignCast(copy));
++    try t.expectEqualSlices(u32, src.tokens, dst.tokens);
++    try t.expectEqualSlices(u8, src.buffer[0..src.bytes], dst.buffer[0..dst.bytes]);
++    try t.expectEqual(src.charged, dst.charged);
++    try t.expect(dst.ready and dst.last_valid);
++}
+ test "Qwen4 native serve admission: unsupported switches name their refusal before backend construction" {
+     const native = @import("native_host.zig");
+     const base: Api.Open = .{ .dir = "fixture", .model_type = "qwen4" };
+diff --git a/zig/src/families/qwen4/metal_attention.zig b/zig/src/families/qwen4/metal_attention.zig
+index eabf6805e..78374a4ed 100644
+--- a/zig/src/families/qwen4/metal_attention.zig
++++ b/zig/src/families/qwen4/metal_attention.zig
+@@ -190,6 +190,9 @@ pub fn Kernels(comptime metal: type) type {
+                 e.barrier();
+             }
+             const shape = [_]i32{ @intCast(p.rows), @intCast(z.score_stride) };
++            // Groups past the rows' complete blocks score nothing: the grid stops there, not at the allocated context.
++            const filled: usize = @intCast(@max(1, std.mem.max(i32, plan.complete[0..p.rows])));
++            const blocks = @min(filled, z.score_stride);
+             if (plan.sparse[p.rows - 1] == 0) {
+                 // Every row has complete <= top: scores and select are no-ops and attn_parts ignores IDS.
+             } else if (p.rows == 1 and k.scores_select != null) {
+@@ -201,7 +204,7 @@ pub fn Kernels(comptime metal: type) type {
+                 ints(e, &.{1}, 6);
+                 ints(e, &.{@intCast(z.score_stride)}, 8);
+                 e.setBuffer(k.merge_counts.?, Fused.select_at * 4, 9);
+-                e.dispatchGroups(metal.Size.of(@max(1, (z.score_stride + 31) / 32), 1, 1), metal.Size.of(1024, 1, 1));
++                e.dispatchGroups(metal.Size.of(@max(1, (blocks + 31) / 32), 1, 1), metal.Size.of(1024, 1, 1));
+                 e.barrier();
+             } else {
+                 e.setPipeline(k.pipes[2]);
+@@ -209,7 +212,7 @@ pub fn Kernels(comptime metal: type) type {
+                 ints(e, &.{@intCast(p.rows)}, 1);
+                 ints(e, &.{@intCast(z.score_stride)}, 3);
+                 ints(e, plan.complete[0..p.rows], 4);
+-                e.dispatchGroups(metal.Size.of((z.score_stride + 7) / 8, (p.rows + 7) / 8, 1), metal.Size.of(256, 1, 1));
++                e.dispatchGroups(metal.Size.of((blocks + 7) / 8, (p.rows + 7) / 8, 1), metal.Size.of(256, 1, 1));
+                 e.barrier();
+                 e.setPipeline(k.pipes[3]);
+                 bind(e, &.{ v[13], v[14] }, &.{ 0, 4 });
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index e8eff821c..d0e0c719d 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -14,7 +14,8 @@ pub fn refusal(o: anytype, comptime metal: bool) ?[]const u8 {
+     if (o.mtp_drafts) |n| if (n < 1 or n > 15) return "Qwen4: --mtp-drafts must be 1 through 15";
+     if (o.mtp_confidence) |v| if (!(v >= 0 and v <= 1)) return "Qwen4: --mtp-confidence must be from 0 to 1";
+     if (o.slide) return "Qwen4: --slide is unsupported";
+-    if (o.learn != null or o.learn_conversations) return "Qwen4: --learn and --learn-conversations are unsupported";
++    if (o.learn_conversations and !metal) return "Qwen4: --spill-gib and --learn-conversations keep conversation states on disk on Metal only";
++    if (o.learn != null and !o.learn_conversations) return "Qwen4: --learn (shared prompt prefixes) is unsupported; --spill-gib or --learn-conversations keep conversation states on disk";
+     if (o.recall or o.record != null) return "Qwen4: --recall and --record are unsupported";
+     if (o.speed_up != null or o.policy.len != 0) return "Qwen4: --speed-up and --policy are unsupported";
+     if (o.segments) |n| if (n != 1) return "Qwen4: --segments must be 1; shared windows already pack independent streams";
+@@ -208,6 +209,10 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), .{ .lookahead = 0, .chunk = 16, .warm = .on }, cache);
+             h.store_ready = true;
+             if (o.keep) |n| h.store.most = @intCast(n);
++            if (comptime @hasDecl(P, "attachDisk") and Hooks.on_disk) if (o.learn_conversations) if (o.learn) |root| {
++                if (cache == 0) return p.reject("--prompt-cache-gib");
++                try platform.attachDisk(a, io, &h.store, o, root, cap, &h.adapter.key);
++            };
+             var facts = h.adapter.facts();
+             if (comptime Dr != void) if (h.drafted) |*d| {
+                 facts.window_costs = &h.window_costs;
+@@ -293,7 +298,9 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 h.config_ready = false;
+             }
+             if (h.store_ready) {
++                const rows = h.store.disk;
+                 h.store.deinit();
++                if (rows) |r| r.deinit(); // after the store: its entries leave the write queue as they go
+                 h.store_ready = false;
+             }
+             if (h.p) |p| try p.storage.drain();
+diff --git a/zig/src/families/qwen4/snapshot.zig b/zig/src/families/qwen4/snapshot.zig
+index 391738c15..2d2119f38 100644
+--- a/zig/src/families/qwen4/snapshot.zig
++++ b/zig/src/families/qwen4/snapshot.zig
+@@ -43,6 +43,16 @@ pub fn Snapshot(comptime B: type) type {
+             const n = try deviceBytes(s);
+             return .{ .a = a, .backend = s.backend, .c = s.c, .key = key, .buffer = try s.backend.allocate(n), .tokens = tokens, .at = s.pos, .bytes = n, .payload_bytes = n - lastBytes(s.c), .charged = charged };
+         }
++        /// Storage for a state of `at` tokens laid out as `like`'s stream, filled by the disk store before any restore.
++        pub fn blank(a: std.mem.Allocator, like: *const State, key: [32]u8, at: usize) !Self {
++            if (at == 0 or at > like.layout.capacity) return error.Qwen4SnapshotCapacity;
++            var s = like.*;
++            s.pos = at;
++            const tokens = try a.alloc(u32, at);
++            errdefer a.free(tokens);
++            const n = try deviceBytes(&s);
++            return .{ .a = a, .backend = like.backend, .c = like.c, .key = key, .buffer = try like.backend.allocate(n), .tokens = tokens, .at = at, .bytes = n, .payload_bytes = n - lastBytes(like.c), .charged = try charge(&s), .ready = true, .last_valid = true };
++        }
+         pub fn close(s: *Self) !void {
+             try s.backend.drain();
+             s.deinitDrained();
+@@ -102,6 +112,7 @@ pub fn Snapshot(comptime B: type) type {
+             try s.move(state, false);
+             @memcpy(state.tokens[0..s.at], s.tokens);
+             state.pos = s.at;
++            state.high = @max(state.high, s.at);
+             state.base_pos = s.at;
+             state.rows = 0;
+             state.base_valid = false;
+diff --git a/zig/src/families/qwen4/state.zig b/zig/src/families/qwen4/state.zig
+index ae67062f4..8c172703d 100644
+--- a/zig/src/families/qwen4/state.zig
++++ b/zig/src/families/qwen4/state.zig
+@@ -18,6 +18,8 @@ pub fn State(comptime B: type) type {
+         prefill: usize = 0,
+         bytes: usize,
+         pos: usize = 0,
++        /// Positions any forward or restore may have written since the last reset; KV past it is still zero.
++        high: usize = 0,
+         base_pos: usize = 0,
+         rows: usize = 0,
+         phase: Phase = .empty,
+@@ -54,9 +56,17 @@ pub fn State(comptime B: type) type {
+         pub fn poison(s: *Self) void {
+             s.phase = .poisoned;
+         }
++        /// Zeroes the frames and the KV rows written since the last reset: the rest is still zero from allocation.
+         pub fn reset(s: *Self) !void {
+             s.poison();
+-            try s.backend.zero(s.buffer, 0, s.bytes);
++            try s.backend.zero(s.buffer, s.layout.kv_bytes, s.bytes - s.layout.kv_bytes);
++            if (s.high > 0) for (s.layout.layers[0..s.layout.count]) |layer| {
++                if (layer.key.bytes == 0) continue;
++                for ([_]layout_.Range{ layer.key, layer.value, layer.index }) |r| try s.backend.zero(s.buffer, r.offset, used(r, s.layout.capacity, s.high));
++                const blocks = @max(@as(usize, 1), s.layout.capacity / s.layout.ratio);
++                try s.backend.zero(s.buffer, layer.pooled.offset, used(layer.pooled, blocks, s.high / s.layout.ratio + 1));
++            };
++            s.high = 0;
+             s.pos = 0;
+             s.base_pos = 0;
+             s.rows = 0;
+@@ -107,6 +117,10 @@ pub fn State(comptime B: type) type {
+             }
+             s.gdn_replayed = true;
+         }
++        /// The first `n` of a range's `rows` equal rows, or all of it.
++        fn used(r: layout_.Range, rows: usize, n: usize) usize {
++            return if (n >= rows) r.bytes else r.bytes / rows * n;
++        }
+         pub fn layers(s: *const Self) usize {
+             return s.layout.count;
+         }
+@@ -155,6 +169,7 @@ pub fn State(comptime B: type) type {
+         pub fn begin(s: *Self, rows: usize) !void {
+             try s.canBegin(rows);
+             s.base_pos = s.pos;
++            s.high = @max(s.high, s.pos + rows);
+             s.rows = rows;
+             s.base_valid = true;
+             s.recorded = @splat(false);
+diff --git a/zig/src/native/qwen4_metal.zig b/zig/src/native/qwen4_metal.zig
+index 89fbf561f..3f1200c52 100644
+--- a/zig/src/native/qwen4_metal.zig
++++ b/zig/src/native/qwen4_metal.zig
+@@ -46,6 +46,19 @@ const P = struct {
+     pub fn drawer(p: *Self, a: std.mem.Allocator, vocab: usize, rows: usize, streams: usize) !Drawer {
+         return Drawer.load(a, &p.storage, vocab, rows, streams);
+     }
++    /// --prompt-cache-disk / --spill-gib: kept states on NVMe, read back only by this build, checkpoint and Mac.
++    pub fn attachDisk(p: *Self, a: std.mem.Allocator, io: std.Io, store: *Api.prompt_cache.Store, o: Api.Open, root: []const u8, longest: usize, key: *const [32]u8) !void {
++        const ident = @import("disk_identity.zig");
++        var w = std.hash.Wyhash.init(0x7134);
++        try @import("sys").file_identity.current(&w, a, io);
++        try ident.checkpoint(&w, a, io, o.dir);
++        w.update(key);
++        ident.machine(&w, std.mem.span(p.storage.device.name()));
++        ident.profile(&w, .{ .family = "qwen4", .backend = "metal" });
++        const gib = @import("metal_shared.zig").gibBytes;
++        const r = try Api.prompt_cache.rows.attach(p.a, store, .{ .root = root, .identity = w.final(), .cap = gib(o.learn_gib), .floor = gib(o.learn_min_free_gib), .daily = gib(o.learn_daily_gib), .lookahead = store.rules.lookahead, .planned = store.rules.planned, .spill = o.spill, .slots = @import("metal_spill.zig").slots(o), .longest = @intCast(longest) });
++        std.log.info("qwen4: conversation states on disk in {s} ({d} states, {d} MiB of {d} MiB)", .{ r.dir, r.states.items.len, r.held() >> 20, gib(o.learn_gib) >> 20 });
++    }
+     pub fn healthy(_: *const Self) bool {
+         return true;
+     }

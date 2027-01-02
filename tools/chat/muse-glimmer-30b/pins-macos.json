@@ -1,0 +1,134 @@
+{
+ "note": "Muse-Glimmer-1.5-30B-NVFP4 and its DFlash-2 assistant on a Mac (Metal): each file by size and sha256 at its Hugging Face revision. The SubFrame Metal core is built locally from the recipe tree (setup-macos.sh).",
+ "engine": {
+  "description": "a SubFrame Metal Zig core for Muse-Glimmer-1.5-30B-NVFP4 (libmuse_glimmer_30b_metal.dylib)",
+  "binary": "subframe",
+  "backend": "metal",
+  "serve_flags": [
+   "--manifest",
+   "--core",
+   "--model",
+   "--model-name",
+   "--host",
+   "--port",
+   "--max-batch-size",
+   "--max-context-tokens"
+  ]
+ },
+ "checkpoint": {
+  "repo": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+  "revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+  "files": {
+   ".gitattributes": [
+    1570,
+    "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930"
+   ],
+   "LICENSE": [
+    11358,
+    "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+   ],
+   "README.md": [
+    17607,
+    "341fc6ee5b4c0e707aac3893b02a668926624e358d8ae3fb81488993ab64b6bf"
+   ],
+   "USAGE_POLICY.md": [
+    5238,
+    "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af"
+   ],
+   "chat_template.jinja": [
+    17034,
+    "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"
+   ],
+   "config.json": [
+    93229,
+    "9d3946613433099a0ef754071e75d04ffec69cc844d839bd2c91602bc9fa869e"
+   ],
+   "generation_config.json": [
+    178,
+    "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9"
+   ],
+   "hf_quant_config.json": [
+    88082,
+    "40ee23b2b9371dd31100261f0e070316a8b95f3e7675224fc7716bebe1fc87d8"
+   ],
+   "model-00001-of-00005.safetensors": [
+    4453729620,
+    "577b775ce43d7b3d25bc5e4ee0e7d816ec7ad5c0c9228e1381c6c8bb4c426ebc"
+   ],
+   "model-00002-of-00005.safetensors": [
+    4486716256,
+    "902df414111bb503977d1f9b37543d4bd4e97790344dfe4729e61f0952cb383d"
+   ],
+   "model-00003-of-00005.safetensors": [
+    4486716240,
+    "e7f1b594a42bf44e5777fd34736b5825ce87b7625dbc70d1577d95623d8dfddd"
+   ],
+   "model-00004-of-00005.safetensors": [
+    2243357852,
+    "8d18a0b35eaf0d2d4a0cb6d1bc4a5b5642e4659ae7e1e5b275006110d1aa8b4b"
+   ],
+   "model-00005-of-00005.safetensors": [
+    1730909928,
+    "331a47e37b049a1bc10e1c37bcc30ae8558046618ec048a491d5fac7f3fad32b"
+   ],
+   "model.safetensors.index.json": [
+    269062,
+    "a2fa2095e1b2ee844f0f03075c9672191a03893433689fe7b1b77197707e309a"
+   ],
+   "processor_config.json": [
+    1119,
+    "784f0c92dc2a04ba1656d5b7f76be180d3d53a28eb20be83d1b11f8bee6849f8"
+   ],
+   "qat_quantization_spec.json": [
+    4126,
+    "aac15dad631f6ffce224498f9621789baa22209c10be31049cac835bb39d32bf"
+   ],
+   "tokenizer.json": [
+    28129897,
+    "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
+   ],
+   "tokenizer_config.json": [
+    79967,
+    "69a5398d64dd4b539c8dda2cd66a36397950241d6846acd3e24c75ef3586137f"
+   ]
+  }
+ },
+ "drafter": {
+  "repo": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+  "revision": "29586efd3008f8df8f0c6fd573ec283e3cd85e43",
+  "files": {
+   ".gitattributes": [
+    1519,
+    "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361"
+   ],
+   "LICENSE": [
+    11358,
+    "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+   ],
+   "README.md": [
+    17584,
+    "98fd0b062bd5634243d4f2cdd85ef9665f120e8cccc30e0795f36114a1fedddd"
+   ],
+   "USAGE_POLICY.md": [
+    5238,
+    "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af"
+   ],
+   "config.json": [
+    1473,
+    "f9fc7c8777e92da5c9802b34b0940f57500080cb78f413ac59a867b2c6e45b53"
+   ],
+   "hf_quant_config.json": [
+    333,
+    "fcb7a7553b54ad019a26b22b97ec0adac44c7144d0504f1f1ff124e17acfb397"
+   ],
+   "model.safetensors": [
+    1870223840,
+    "afc273ea55477d3a64e32082ad3b06f4b55004146d4f7e96e4f990eef0a07cfe"
+   ],
+   "model.safetensors.index.json": [
+    9831,
+    "0d7703c703be551e4c570f26189fc97e44ab3d14f13a5d4ec10f80feb0c37bc2"
+   ]
+  }
+ }
+}

@@ -1,0 +1,605 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 15:53:23 +0800
+Subject: [PATCH 10/23] qwen4 metal: prompt routed units of 128 rows and leaner
+ prompt tiles
+
+Prompt forwards group each expert's pairs into units of up to 128 rows
+(was 64), halving trellis tile decodes; simdgroups past a unit's rows skip
+their tensor ops; and hyper-connection activations are computed once per
+row before the mix. Each row's sums keep their order, so outputs are
+unchanged. TF_QWEN4_INT8_DENSE=1 (default off) runs int8 prompt dense
+products on the tensor units.
+---
+ zig/kernels/metal/qwen4/exl3_prefill.metal    |   5 +-
+ zig/kernels/metal/qwen4/hc32_prefill.metal    |  46 +++---
+ zig/kernels/metal/qwen4/int8_dense.metal      | 138 ++++++++++++++++++
+ zig/src/families/qwen4/metal_gpu.zig          |  10 +-
+ zig/src/families/qwen4/metal_hc32_prefill.zig |  19 ++-
+ zig/src/families/qwen4/metal_int8_dense.zig   | 137 +++++++++++++++++
+ zig/src/families/qwen4/metal_prefill.zig      |  18 ++-
+ zig/src/platform/environment.zig              |   1 +
+ zig/src/platform/environment_valid_cases.zig  |   2 +
+ 9 files changed, 340 insertions(+), 36 deletions(-)
+ create mode 100644 zig/kernels/metal/qwen4/int8_dense.metal
+ create mode 100644 zig/src/families/qwen4/metal_int8_dense.zig
+
+diff --git a/zig/kernels/metal/qwen4/exl3_prefill.metal b/zig/kernels/metal/qwen4/exl3_prefill.metal
+index afe138fb0..0b352a6e4 100644
+--- a/zig/kernels/metal/qwen4/exl3_prefill.metal
++++ b/zig/kernels/metal/qwen4/exl3_prefill.metal
+@@ -28,6 +28,7 @@ inline void q4p_body(const device half* PLANE, const device TfExl3Expert& d, dev
+   const uint hx = uint(home.x), hy = uint(home.y);
+   const uint r0 = sm * 16u + hy, r1 = r0 + 8u;
+   const bool live0 = r0 < un.count, live1 = r1 < un.count;
++  const bool active = sm * 16u < un.count; // a simdgroup past the unit's rows only decodes its share of the tiles
+   device const half* x0 = PLANE + ulong(un.x_row + (live0 ? r0 : 0u)) * K + hx;
+   device const half* x1 = PLANE + ulong(un.x_row + (live1 ? r1 : 0u)) * K + hx;
+   const ulong ks = d.tile_k_stride, ns = d.tile_n_stride;
+@@ -73,7 +74,7 @@ inline void q4p_body(const device half* PLANE, const device TfExl3Expert& d, dev
+       wb = q4u_load<B>(reinterpret_cast<const device uint*>(t1), win);
+     }
+     TF_UNROLL
+-    for (uint kt = 0; kt < 4u; ++kt) {
++    for (uint kt = 0; kt < 4u && active; ++kt) {
+       const half4 l0 = live0 ? *(device const half4*)(x0 + c * 64u + kt * 16u) : z;
+       const half4 l1 = live1 ? *(device const half4*)(x1 + c * 64u + kt * 16u) : z;
+       TF_UNROLL
+@@ -184,7 +185,7 @@ inline void q4p_units(device Q4Unit* UNITS, constant Q4MArgs& a, uint cap, uint
+   UNITS[2 * a.pairs + 2 * cap + g] = u;
+ }
+ 
+-// q4m_group with units of up to a.pad rows (64), in three lists of cap = pairs / a.pad + e1 after the rot_in rows.
++// q4m_group with units of up to a.pad rows (128), in three lists of cap = pairs / a.pad + e1 after the rot_in rows.
+ [[kernel, max_total_threads_per_threadgroup(1024)]] void q4p_group(
+     const device uint* PICK [[buffer(0)]], device uint* ORDER [[buffer(1)]], device Q4Unit* UNITS [[buffer(2)]],
+     constant Q4MArgs& a [[buffer(3)]], uint t [[thread_index_in_threadgroup]]) {
+diff --git a/zig/kernels/metal/qwen4/hc32_prefill.metal b/zig/kernels/metal/qwen4/hc32_prefill.metal
+index fd9ce1c23..0abf61e70 100644
+--- a/zig/kernels/metal/qwen4/hc32_prefill.metal
++++ b/zig/kernels/metal/qwen4/hc32_prefill.metal
+@@ -67,35 +67,35 @@ inline float q4p_sum32(thread float (&v)[32], uint lane) {
+   if (r < a.rows && n < outs) PART[(ulong(tg.y) * a.rows + r) * outs + n] = v;
+ }
+ 
+-// Group (64 outputs, 8 rows), low 256: activations once in threadgroup memory; value r * 4 + s is row r's stream s.
++// Per (row, output): split sums in the single-row order; silu (low) or 2 sigmoid (inject), silu over split 0.
++[[kernel, max_total_threads_per_threadgroup(256)]] void q4p_hact(
++    device float* PART [[buffer(0)]], device float* INJ [[buffer(1)]], constant Q4HcArgs& a [[buffer(2)]],
++    uint i [[thread_position_in_grid]]) {
++  const uint outs = a.low + a.inject, r = i / outs, c = i % outs;
++  if (r >= a.rows) return;
++  const float scale = 1.0f / float(a.streams);
++  float v = 0.0f;
++  for (uint p = 0; p < a.splits; ++p) v += PART[(ulong(p) * a.rows + r) * outs + c];
++  if (c >= a.low) INJ[ulong(r) * a.inject + c - a.low] = 2.0f * q4h_sigmoid(v * scale);
++  else PART[ulong(r) * outs + c] = q4h_silu(v * scale);
++}
++
++// Group (64 outputs, 8 rows), low 256, after q4p_hact: activations from split 0; value r * 4 + s is row r's stream s.
+ [[kernel, max_total_threads_per_threadgroup(256)]] void q4p_hmix(
+-    const device float* PART [[buffer(0)]], const device half* UP [[buffer(1)]], const device float* NORMED [[buffer(2)]],
+-    device void* MIXED [[buffer(3)]], device float* INJ [[buffer(4)]], constant Q4HcArgs& a [[buffer(5)]],
+-    uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
++    const device float* ACT [[buffer(0)]], const device half* UP [[buffer(1)]], const device float* NORMED [[buffer(2)]],
++    device void* MIXED [[buffer(3)]], constant Q4HcArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+-  threadgroup float act[8 * 256];
+   const uint outs = a.low + a.inject, wide = a.streams * a.hidden, r0 = tg.y * 8;
+   const float scale = 1.0f / float(a.streams);
+-  if (tg.x == 0 && t < 8 * a.inject) {
+-    const uint r = r0 + t / a.inject, s = t % a.inject;
+-    if (r < a.rows) {
+-      float v = 0.0f;
+-      for (uint p = 0; p < a.splits; ++p) v += PART[(ulong(p) * a.rows + r) * outs + a.low + s];
+-      INJ[ulong(r) * a.inject + s] = 2.0f * q4h_sigmoid(v * scale);
+-    }
+-  }
+-  for (uint i = t; i < 8 * 256; i += 256) {
+-    const uint r = min(r0 + i / 256, a.rows - 1), c = i % 256;
+-    float v = 0.0f;
+-    for (uint p = 0; p < a.splits; ++p) v += PART[(ulong(p) * a.rows + r) * outs + c];
+-    act[i] = q4h_silu(v * scale);
+-  }
+-  threadgroup_barrier(mem_flags::mem_threadgroup);
+   float x[8][8];
+   Q4P_UNROLL
+-  for (uint r = 0; r < 8; ++r)
+-    Q4P_UNROLL
+-    for (uint e = 0; e < 8; ++e) x[r][e] = act[r * 256 + lane * 8 + e];
++  for (uint r = 0; r < 8; ++r) {
++    const device float* row = ACT + ulong(min(r0 + r, a.rows - 1)) * outs + lane * 8;
++    const float4 x0 = *reinterpret_cast<const device float4*>(row);
++    const float4 x1 = *reinterpret_cast<const device float4*>(row + 4);
++    x[r][0] = x0.x; x[r][1] = x0.y; x[r][2] = x0.z; x[r][3] = x0.w;
++    x[r][4] = x1.x; x[r][5] = x1.y; x[r][6] = x1.z; x[r][7] = x1.w;
++  }
+   const uint mr = lane / 4, ms = lane % 4, row = min(r0 + mr, a.rows - 1);
+   Q4P_UNROLL
+   for (uint j = 0; j < 8; ++j) {
+diff --git a/zig/kernels/metal/qwen4/int8_dense.metal b/zig/kernels/metal/qwen4/int8_dense.metal
+new file mode 100644
+index 000000000..09a4e3308
+--- /dev/null
++++ b/zig/kernels/metal/qwen4/int8_dense.metal
+@@ -0,0 +1,138 @@
++// Qwen4 int8 dense prompt products (after exl3_units.metal): weights and rotated inputs as int8 a 128-wide K group.
++
++constant constexpr uint Q4I_G = 128;
++struct Q4IArgs { uint k, n, rows, blocks, desc, pad0, pad1, pad2; };
++
++template <uint B>
++inline void q4i_decode(const device uchar* t, ushort lane, thread tfp::frag<half>& b) {
++  const Q4Lane<B> win = q4u_lane<B>(lane);
++  const Q4Words<B> w = q4u_load<B>(reinterpret_cast<const device uint*>(t), win);
++  q4u_decode<B>(w, win, b);
++}
++
++// Group (K group, 16 outputs), simdgroup s: tile s of the group; then each output's 128 values to int8 by their absmax.
++[[kernel, max_total_threads_per_threadgroup(256)]] void q4i_pack(
++    const device TfExl3Expert* D [[buffer(0)]], constant Q4IArgs& a [[buffer(1)]], device char* W8 [[buffer(2)]],
++    device float* WS [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup half w[16][Q4I_G];
++  const device TfExl3Expert& d = D[a.desc];
++  const device uchar* p = d.trellis + ulong(tg.x * 8u + sg) * d.tile_k_stride + ulong(tg.y) * d.tile_n_stride;
++  tfp::frag<half> b;
++  if (d.halves == 8u) q4i_decode<4u>(p, ushort(lane), b);
++  else if (d.halves == 12u) q4i_decode<6u>(p, ushort(lane), b);
++  else q4i_decode<8u>(p, ushort(lane), b);
++  const short2 home = tfp::frag_home(ushort(lane));
++  TF_UNROLL
++  for (short e = 0; e < 8; ++e) w[home.y + (e >> 2) * 8][sg * 16u + uint(home.x) + uint(e & 3)] = b[e];
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  const uint row = t / 16u, c0 = (t % 16u) * 8u;
++  float v[8], m = 0.0f;
++  TF_UNROLL
++  for (uint i = 0; i < 8; ++i) {
++    v[i] = float(w[row][c0 + i]);
++    m = max(m, abs(v[i]));
++  }
++  TF_UNROLL
++  for (ushort o = 8; o > 0; o >>= 1) m = max(m, simd_shuffle_xor(m, o));
++  const float s = m / 127.0f, inv = m > 0.0f ? 127.0f / m : 0.0f;
++  const uint n = tg.y * 16u + row;
++  device char* out = W8 + ulong(n) * a.k + tg.x * Q4I_G + c0;
++  TF_UNROLL
++  for (uint i = 0; i < 8; ++i) out[i] = char(rint(v[i] * inv));
++  if (t % 16u == 0u) WS[ulong(n) * (a.k / Q4I_G) + tg.x] = s;
++}
++
++// Group (K group, plane row): 128 values of the rotated input to int8 by their absmax.
++[[kernel, max_total_threads_per_threadgroup(32)]] void q4i_quant(
++    const device half* PLANE [[buffer(0)]], constant Q4IArgs& a [[buffer(1)]], device char* XQ [[buffer(2)]],
++    device float* XS [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
++  const ulong at = ulong(tg.y) * a.k + tg.x * Q4I_G + lane * 4u;
++  const float4 v = float4(*reinterpret_cast<const device half4*>(PLANE + at));
++  const float m = simd_max(max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w))));
++  const float inv = m > 0.0f ? 127.0f / m : 0.0f;
++  *reinterpret_cast<device char4*>(XQ + at) = char4(rint(v * inv));
++  if (lane == 0) XS[ulong(tg.y) * (a.k / Q4I_G) + tg.x] = m / 127.0f;
++}
++
++// Group (64 outputs, job * blocks + 128-row block), simdgroup s rows 16 s ..: int32 sums a K group, scaled into SUMS.
++[[kernel, max_total_threads_per_threadgroup(256)]] void q4i_mm(
++    const device char* XQ [[buffer(0)]], const device float* XS [[buffer(1)]], const device char* W8 [[buffer(2)]],
++    const device float* WS [[buffer(3)]], device float* SUMS [[buffer(4)]], constant Q4IArgs& a [[buffer(5)]],
++    constant Q4Job* jobs [[buffer(6)]], constant uint2* packs [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  const uint j = tg.y / a.blocks, blk = tg.y % a.blocks;
++  const Q4Job job = jobs[j];
++  const uint n0 = 64u * tg.x;
++  if (n0 >= job.n) return;
++  const uint base = blk * 128u + sg * 16u;
++  if (base >= a.rows) return;
++  const uint count = a.rows - base;
++  const short2 home = tfp::frag_home(ushort(lane));
++  const uint hx = uint(home.x), hy = uint(home.y);
++  const bool live0 = hy < count, live1 = hy + 8u < count;
++  const ulong xr0 = ulong(job.x_row + base + (live0 ? hy : 0u)), xr1 = ulong(job.x_row + base + (live1 ? hy + 8u : 0u));
++  const uint groups = a.k / Q4I_G;
++  const device char* w8 = W8 + packs[j].x;
++  const device float* ws = WS + packs[j].y;
++  const device char* x0 = XQ + xr0 * a.k + hx;
++  const device char* x1 = XQ + xr1 * a.k + hx;
++  const device char* wr[4];
++  TF_UNROLL
++  for (uint i = 0; i < 4; ++i) wr[i] = w8 + ulong(n0 + hy + 8u * (i & 1u) + 16u * (i >> 1)) * a.k + hx;
++  const device char* wq[4];
++  TF_UNROLL
++  for (uint i = 0; i < 4; ++i) wq[i] = wr[i] + 32ul * a.k;
++  using namespace mpp::tensor_ops;
++  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
++  matmul2d<shape, execution_simdgroup> op;
++  auto left = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
++  auto right = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int>();
++  auto acc0 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,
++                                                             metal::remove_addrspace_t<decltype(right)>, int>();
++  auto acc1 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,
++                                                             metal::remove_addrspace_t<decltype(right)>, int>();
++  float tot0[16], tot1[16];
++  TF_UNROLL
++  for (short e = 0; e < 16; ++e) tot0[e] = tot1[e] = 0.0f;
++  for (uint g = 0; g < groups; ++g) {
++    TF_UNROLL
++    for (short e = 0; e < 16; ++e) acc0[e] = acc1[e] = 0;
++    for (uint k = g * Q4I_G; k < (g + 1u) * Q4I_G; k += 16u) {
++      const char4 l0 = *reinterpret_cast<const device char4*>(x0 + k), l1 = *reinterpret_cast<const device char4*>(x1 + k);
++      TF_UNROLL
++      for (short e = 0; e < 4; ++e) {
++        left[e] = l0[e];
++        left[4 + e] = l1[e];
++      }
++      TF_UNROLL
++      for (short h = 0; h < 2; ++h) {
++        const device char* const* wp = h == 0 ? wr : wq;
++        TF_UNROLL
++        for (short i = 0; i < 4; ++i) {
++          const char4 c = *reinterpret_cast<const device char4*>(wp[i] + k);
++          TF_UNROLL
++          for (short e = 0; e < 4; ++e) right[4 * i + e] = c[e];
++        }
++        if (h == 0) op.run(left, right, acc0);
++        else op.run(left, right, acc1);
++      }
++    }
++    const float s0 = XS[xr0 * groups + g], s1 = XS[xr1 * groups + g];
++    TF_UNROLL
++    for (short e = 0; e < 16; ++e) {
++      const uint c = n0 + hx + uint(e & 3) + (e >= 8 ? 16u : 0u);
++      const float sx = (e & 4) ? s1 : s0;
++      tot0[e] += float(acc0[e]) * sx * ws[ulong(c) * groups + g];
++      tot1[e] += float(acc1[e]) * sx * ws[ulong(c + 32u) * groups + g];
++    }
++  }
++  device float* out = SUMS + job.sums_off + ulong(base) * job.n;
++  TF_UNROLL
++  for (short e = 0; e < 16; ++e) {
++    const uint r = hy + ((e & 4) ? 8u : 0u), c = n0 + hx + uint(e & 3) + (e >= 8 ? 16u : 0u);
++    if (r >= count) continue;
++    out[ulong(r) * job.n + c] = tot0[e];
++    out[ulong(r) * job.n + c + 32u] = tot1[e];
++  }
++}
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index cef5c033f..2c9020f4a 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -14,6 +14,7 @@ pub fn Gpu(comptime M: type) type {
+     const Hc32 = @import("metal_hc32.zig");
+     const Hc32Prefill = @import("metal_hc32_prefill.zig");
+     const Units = @import("metal_units.zig");
++    const Int8 = @import("metal_int8_dense.zig");
+     const Prefill = @import("metal_prefill.zig");
+     const Gdn = @import("metal_gdn.zig").Kernels(M);
+     const Attention = @import("metal_attention.zig").Kernels(M);
+@@ -33,6 +34,7 @@ pub fn Gpu(comptime M: type) type {
+         hcf: ?Hc32.Kernels(M) = null,
+         hcp: ?Hc32Prefill.Kernels(M) = null, // hcf's down and mix for prompt-width boundaries
+         units: ?Units.Kernels(M) = null,
++        int8: ?Int8.Kernels(M) = null, // TF_QWEN4_INT8_DENSE: int8 copies of the dense matrices for prompt forwards
+         prefill: ?Prefill.Kernels(M) = null, // the units' products for forwards of Prefill.min_rows rows or more
+         gdn: ?Gdn = null,
+         attention: ?Attention = null,
+@@ -65,6 +67,7 @@ pub fn Gpu(comptime M: type) type {
+             if (c.quant.mode == .exl3) out.hcp = try Hc32Prefill.Kernels(M).load(b.device);
+             if (Exl3 != void and c.quant.mode == .exl3) out.units = try Units.Kernels(M).load(a, b.device);
+             if (out.units != null) out.prefill = try Prefill.Kernels(M).load(b.device);
++            if (out.prefill != null and Int8.enabled()) out.int8 = try Int8.Kernels(M).load(a, b.device);
+             var linear = false;
+             var has_indexed = false;
+             for (c.kinds[0..c.layers]) |layer_kind| {
+@@ -91,7 +94,7 @@ pub fn Gpu(comptime M: type) type {
+         fn drop(g: *Self) void {
+             if (g.times) |*t| t.deinit();
+             if (Exl3 != void) if (g.exl3) |*k| k.deinit();
+-            inline for (.{ "lexical", "attention", "gdn", "prefill", "units", "hcp", "hcf", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
++            inline for (.{ "lexical", "attention", "gdn", "int8", "prefill", "units", "hcp", "hcf", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
+             if (g.rope) |b| g.backend.release(b);
+             if (g.tap) |p| {
+                 p.bf16.deinit();
+@@ -148,7 +151,10 @@ pub fn Gpu(comptime M: type) type {
+                 g.units = null;
+                 if (g.prefill) |*k| k.deinit();
+                 g.prefill = null;
++                if (g.int8) |*k| k.deinit();
++                g.int8 = null;
+             };
++            if (g.int8) |*k| if (g.units) |*u| try k.bind(u, model);
+         }
+         pub fn moe(g: *Self, layer: usize, m: Model.Moe, x: Tensor, logits: Tensor, picks: Tensor, weights: Tensor, gate: Tensor, up: Tensor, act: Tensor, down: Tensor, y: Tensor) !void {
+             if (Exl3 == void) return error.Qwen4Exl3Backend;
+@@ -231,7 +237,7 @@ pub fn Gpu(comptime M: type) type {
+             const st: Stage = .{ .g = g, .rows = x.rows };
+             const kk: usize = @intCast(mats[0].params.k);
+             if (g.prefill != null and Prefill.takes(x.rows, kk)) {
+-                try g.prefill.?.dense(&g.units.?, try g.encoder(), st, m[0..mats.len], kk, x, plane, sums, out, out.width, cols);
++                try g.prefill.?.dense(&g.units.?, try g.encoder(), st, if (g.int8) |*q| q else null, m[0..mats.len], kk, x, plane, sums, out, out.width, cols);
+                 if (wb) |w| try g.hcWriteback32(w[0], out, w[1]);
+             } else try g.units.?.dense(try g.encoder(), st, m[0..mats.len], kk, x, plane, sums, out, out.width, cols, try g.residualBack(x.rows, wb));
+             try g.lap("units_dense", x.rows, @intCast(mats[0].params.n), @intCast(mats[0].params.k));
+diff --git a/zig/src/families/qwen4/metal_hc32_prefill.zig b/zig/src/families/qwen4/metal_hc32_prefill.zig
+index 971c3598a..32b189e55 100644
+--- a/zig/src/families/qwen4/metal_hc32_prefill.zig
++++ b/zig/src/families/qwen4/metal_hc32_prefill.zig
+@@ -6,7 +6,7 @@ const source = @embedFile("../../../kernels/metal/qwen4/hc32.metal") ++ "\n" ++
+ /// Boundaries of at least this many rows take these kernels (with 4 streams and 256 low-rank rows).
+ pub const min_rows = 64;
+ pub fn takes(a: hc32.Args) bool {
+-    return a.rows >= min_rows and a.low == 256 and a.streams == 4;
++    return a.rows >= min_rows and a.low == 256 and a.streams == 4 and a.inject % 4 == 0;
+ }
+ 
+ pub fn Kernels(comptime M: type) type {
+@@ -14,17 +14,21 @@ pub fn Kernels(comptime M: type) type {
+         const Self = @This();
+         down_pipe: M.Pipeline,
+         mix_pipe: M.Pipeline,
++        act_pipe: M.Pipeline,
+ 
+         pub fn load(device: M.Device) !Self {
+             const lib = try M.Library.fromSource(device, source, M.CompileOptions.mlx());
+             defer lib.deinit();
+             const down_pipe = try M.Pipeline.init(device, lib, "q4p_hdown", false);
+             errdefer down_pipe.deinit();
+-            return .{ .down_pipe = down_pipe, .mix_pipe = try M.Pipeline.init(device, lib, "q4p_hmix", false) };
++            const mix_pipe = try M.Pipeline.init(device, lib, "q4p_hmix", false);
++            errdefer mix_pipe.deinit();
++            return .{ .down_pipe = down_pipe, .mix_pipe = mix_pipe, .act_pipe = try M.Pipeline.init(device, lib, "q4p_hact", false) };
+         }
+         pub fn deinit(k: *Self) void {
+             k.down_pipe.deinit();
+             k.mix_pipe.deinit();
++            k.act_pipe.deinit();
+         }
+         fn bind(e: M.ComputeEncoder, t: anytype, i: usize) void {
+             e.setBuffer(t.buffer, t.offset, i);
+@@ -40,15 +44,20 @@ pub fn Kernels(comptime M: type) type {
+             e.dispatchGroups(.{ .width = (a.low + a.inject + 31) / 32, .height = a.splits, .depth = (a.rows + 7) / 8 }, .{ .width = 256 });
+             e.barrier();
+         }
+-        /// As hc32 mix: mixed (rows, hidden) and inject (rows, streams).
++        /// As hc32 mix: mixed (rows, hidden) and inject (rows, streams); activations go over part's split 0 first.
+         pub fn mix(k: *const Self, e: M.ComputeEncoder, a: hc32.Args, part: anytype, uw: M.Buffer, normed: anytype, mixed: anytype, inject: anytype) void {
++            e.setPipeline(k.act_pipe);
++            bind(e, part, 0);
++            bind(e, inject, 1);
++            e.setValue(a, 2);
++            e.dispatchGroups(.{ .width = (a.rows * (a.low + a.inject) + 255) / 256 }, .{ .width = 256 });
++            e.barrier();
+             e.setPipeline(k.mix_pipe);
+             bind(e, part, 0);
+             e.setBuffer(uw, 0, 1);
+             bind(e, normed, 2);
+             bind(e, mixed, 3);
+-            bind(e, inject, 4);
+-            e.setValue(a, 5);
++            e.setValue(a, 4);
+             e.dispatchGroups(.{ .width = (a.hidden + 63) / 64, .height = (a.rows + 7) / 8 }, .{ .width = 256 });
+             e.barrier();
+         }
+diff --git a/zig/src/families/qwen4/metal_int8_dense.zig b/zig/src/families/qwen4/metal_int8_dense.zig
+new file mode 100644
+index 000000000..5476ba466
+--- /dev/null
++++ b/zig/src/families/qwen4/metal_int8_dense.zig
+@@ -0,0 +1,137 @@
++//! TF_QWEN4_INT8_DENSE=1: prompt dense products in int8 (a scale per output or row and 128-wide K group).
++const std = @import("std");
++const units = @import("metal_units.zig");
++pub const source = units.source ++ "\n" ++ @embedFile("../../../kernels/metal/qwen4/int8_dense.metal");
++pub const group = 128;
++pub const Args = extern struct { k: u32, n: u32, rows: u32, blocks: u32, desc: u32 = 0, pad: [3]u32 = @splat(0) };
++
++/// Whether the flag asks for the int8 products (off by default).
++pub fn enabled() bool {
++    return @import("sys").environment.read(bool, "TF_QWEN4_INT8_DENSE", false) catch false;
++}
++
++pub fn Kernels(comptime M: type) type {
++    return struct {
++        const Self = @This();
++        const names = [_][:0]const u8{ "q4i_pack", "q4i_quant", "q4i_mm" };
++        const Pack = struct { w: u32, s: u32, n: u32, k: u32, done: bool = false };
++        a: std.mem.Allocator,
++        device: M.Device,
++        pipes: [names.len]M.Pipeline = undefined,
++        count: usize = 0,
++        /// Every dense matrix's int8 values, then their scales; `packs` by the units' descriptor index.
++        weights: ?M.Buffer = null,
++        packs: []Pack = &.{},
++        /// The quantized input plane and its scales, grown to the widest forward (old buffers kept until deinit).
++        plane: ?M.Buffer = null,
++        plane_bytes: usize = 0,
++        old: std.ArrayList(M.Buffer) = .empty,
++
++        pub fn load(a: std.mem.Allocator, device: M.Device) !?Self {
++            if (!device.tensorUnits()) return null;
++            const lib = M.Library.fromSource(device, source, M.CompileOptions.mlx()) catch return null;
++            defer lib.deinit();
++            var out: Self = .{ .a = a, .device = device };
++            errdefer out.deinit();
++            for (names) |name| {
++                out.pipes[out.count] = try M.Pipeline.init(device, lib, name, false);
++                out.count += 1;
++            }
++            return out;
++        }
++        pub fn deinit(k: *Self) void {
++            for (k.pipes[0..k.count]) |p| p.deinit();
++            k.count = 0;
++            if (k.weights) |b| b.deinit();
++            if (k.plane) |b| b.deinit();
++            for (k.old.items) |b| b.deinit();
++            k.old.deinit(k.a);
++            if (k.packs.len > 0) k.a.free(k.packs);
++        }
++        /// Space for every dense matrix the units index (the head is decode-only and stays a trellis).
++        pub fn bind(k: *Self, u: anytype, model: anytype) !void {
++            k.packs = try k.a.alloc(Pack, u.index.count());
++            @memset(k.packs, .{ .w = 0, .s = 0, .n = 0, .k = 0 });
++            var bytes: usize = 0;
++            var scales: usize = 0;
++            for (model.layers) |layer| {
++                var list: [5]@TypeOf(model.head) = undefined;
++                const mats = switch (layer.mixer) {
++                    .linear => |w| blk: {
++                        list[0..3].* = .{ w.qkv, w.z, w.out };
++                        break :blk list[0..3];
++                    },
++                    .indexed => |w| blk: {
++                        list = .{ w.q, w.k, w.v, w.index, w.out };
++                        break :blk list[0..5];
++                    },
++                };
++                for (mats) |m| {
++                    const t = m.exl3 orelse continue;
++                    const i = u.index.get(t.trellis.gpuAddress()) orelse continue;
++                    const n: usize = @intCast(m.params.n);
++                    const kk: usize = @intCast(m.params.k);
++                    if (n % 64 != 0 or kk % group != 0) continue;
++                    k.packs[i] = .{ .w = @intCast(bytes), .s = @intCast(scales), .n = @intCast(n), .k = @intCast(kk) };
++                    bytes += n * kk;
++                    scales += n * (kk / group);
++                }
++            }
++            if (bytes == 0) return;
++            for (k.packs) |*p| p.s += @intCast(bytes / 4);
++            k.weights = try k.device.buffer(bytes + scales * 4, M.ResourceOptions.private);
++        }
++        /// Whether every one of `descs` has an int8 copy.
++        pub fn covers(k: *const Self, descs: []const u32) bool {
++            if (k.weights == null) return false;
++            for (descs) |d| if (d >= k.packs.len or k.packs[d].n == 0) return false;
++            return true;
++        }
++        fn grow(k: *Self, device: M.Device, bytes: usize) !void {
++            if (bytes <= k.plane_bytes) return;
++            if (k.plane) |b| try k.old.append(k.a, b);
++            k.plane = try device.buffer(bytes, M.ResourceOptions.private);
++            k.plane_bytes = bytes;
++        }
++        /// SUMS of each job as q4p_mm's, from the rotated input PLANE (`rows` rows a job).
++        pub fn product(k: *Self, device: M.Device, e: M.ComputeEncoder, table: M.Buffer, jobs: []const units.Job, kk: usize, rows: usize, widest: usize, plane: anytype, sums: anytype) !void {
++            const w = k.weights.?;
++            const prow = jobs.len * rows;
++            const q_bytes = std.mem.alignForward(usize, prow * kk, 16);
++            try k.grow(device, q_bytes + prow * (kk / group) * 4);
++            const q = k.plane.?;
++            var packs: [units.max_jobs][2]u32 = undefined;
++            for (jobs, 0..) |j, i| {
++                const p = &k.packs[j.desc];
++                packs[i] = .{ p.w, p.s };
++                if (p.done) continue;
++                e.setPipeline(k.pipes[0]);
++                e.setBuffer(table, 0, 0);
++                e.setValue(Args{ .k = p.k, .n = p.n, .rows = 0, .blocks = 0, .desc = j.desc }, 1);
++                e.setBuffer(w, p.w, 2);
++                e.setBuffer(w, @as(usize, p.s) * 4, 3);
++                e.dispatchGroups(.{ .width = p.k / group, .height = p.n / 16 }, .{ .width = 256 });
++                p.done = true;
++            }
++            e.setPipeline(k.pipes[1]);
++            e.setBuffer(plane.buffer, plane.offset, 0);
++            e.setValue(Args{ .k = @intCast(kk), .n = 0, .rows = @intCast(prow), .blocks = 0 }, 1);
++            e.setBuffer(q, 0, 2);
++            e.setBuffer(q, q_bytes, 3);
++            e.dispatchGroups(.{ .width = kk / group, .height = prow }, .{ .width = 32 });
++            e.barrier();
++            const blocks = (rows + 127) / 128;
++            e.setPipeline(k.pipes[2]);
++            e.setBuffer(q, 0, 0);
++            e.setBuffer(q, q_bytes, 1);
++            e.setBuffer(w, 0, 2);
++            e.setBuffer(w, 0, 3);
++            e.setBuffer(sums.buffer, sums.offset, 4);
++            e.setValue(Args{ .k = @intCast(kk), .n = 0, .rows = @intCast(rows), .blocks = @intCast(blocks) }, 5);
++            e.setBytes(std.mem.sliceAsBytes(jobs), 6);
++            e.setBytes(std.mem.sliceAsBytes(packs[0..jobs.len]), 7);
++            e.dispatchGroups(.{ .width = widest / 64, .height = jobs.len * blocks }, .{ .width = 256 });
++            e.barrier();
++        }
++    };
++}
+diff --git a/zig/src/families/qwen4/metal_prefill.zig b/zig/src/families/qwen4/metal_prefill.zig
+index 2d24633e6..395d79d7e 100644
+--- a/zig/src/families/qwen4/metal_prefill.zig
++++ b/zig/src/families/qwen4/metal_prefill.zig
+@@ -5,7 +5,7 @@ pub const source = units.source ++ "\n" ++ @embedFile("../../../kernels/metal/qw
+ 
+ /// Forwards of at least this many rows take these products; routed units hold up to `moe_rows` sorted pairs.
+ pub const min_rows = 64;
+-pub const moe_rows = 64;
++pub const moe_rows = 128;
+ /// Rows and K these products take: K in eight slices of whole 64-wide chunks, as the unit kernels slice it.
+ pub fn takes(rows: usize, k: usize) bool {
+     return rows >= min_rows and k % 512 == 0;
+@@ -56,8 +56,8 @@ pub fn Kernels(comptime M: type) type {
+             e.setPipeline(k.pipe(if (bm == 128) .mm128 else .mm64));
+         }
+ 
+-        /// units.dense for wide row counts: the same rot_in, plane, sums and rot_out around the shared-tile product.
+-        pub fn dense(k: *const Self, u: *U, e0: M.ComputeEncoder, stage: anytype, mats: []const units.Mat, kk: usize, x: anytype, plane: anytype, sums: anytype, out: anytype, out_stride: usize, cols: []const usize) !void {
++        /// units.dense for wide row counts: shared-tile products, or q8 (int8) when it holds every matrix.
++        pub fn dense(k: *const Self, u: *U, e0: M.ComputeEncoder, stage: anytype, q8: anytype, mats: []const units.Mat, kk: usize, x: anytype, plane: anytype, sums: anytype, out: anytype, out_stride: usize, cols: []const usize) !void {
+             if (mats.len == 0 or mats.len > units.max_jobs or mats.len != cols.len or kk % 128 != 0 or x.width != kk) return error.Qwen4UnitsShape;
+             var e = e0;
+             const rows = x.rows;
+@@ -87,6 +87,13 @@ pub fn Kernels(comptime M: type) type {
+             e.barrier();
+             e = try stage.next(e, "dense_rot_in");
+             declare(u, e);
++            var descs: [units.max_jobs]u32 = undefined;
++            for (jobs[0..mats.len], 0..) |j, i| descs[i] = j.desc;
++            if (q8) |q| if (q.covers(descs[0..mats.len])) {
++                try q.product(q.device, e, u.dense_table.?, jobs[0..mats.len], kk, rows, widest, plane, sums);
++                e = try stage.next(e, "dense_mm");
++                return k.rotOut(u, e, a, job_bytes, sums, out, plane, widest, height, mats.len * blocks);
++            };
+             const bm: usize = if (rows >= 128) 128 else 64;
+             const wide_blocks = (rows + bm - 1) / bm;
+             const p: Args = .{ .k = @intCast(kk), .mode = 0, .rows = @intCast(rows), .blocks = @intCast(wide_blocks), .units = @intCast(mats.len * wide_blocks), .unit_rows = @intCast(bm) };
+@@ -100,6 +107,9 @@ pub fn Kernels(comptime M: type) type {
+             e.dispatchGroups(.{ .width = widest / 64, .height = mats.len * wide_blocks }, .{ .width = 256 });
+             e.barrier();
+             e = try stage.next(e, "dense_mm");
++            k.rotOut(u, e, a, job_bytes, sums, out, plane, widest, height, mats.len * blocks);
++        }
++        fn rotOut(k: *const Self, u: *U, e: M.ComputeEncoder, a: units.Args, job_bytes: []const u8, sums: anytype, out: anytype, plane: anytype, widest: usize, height: usize, depth: usize) void {
+             declare(u, e);
+             e.setPipeline(k.pipe(.rot_out));
+             bind1(e, sums, 0);
+@@ -108,7 +118,7 @@ pub fn Kernels(comptime M: type) type {
+             e.setValue(a, 3);
+             e.setBytes(job_bytes, 4);
+             bind1(e, plane, 5);
+-            e.dispatchGroups(.{ .width = widest / 128, .height = height, .depth = mats.len * blocks }, .{ .width = 32 });
++            e.dispatchGroups(.{ .width = widest / 128, .height = height, .depth = depth }, .{ .width = 32 });
+             e.barrier();
+         }
+ 
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 3a8fa078f..17cd6c7aa 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -301,6 +301,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_PROFILE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_QWEN4_LOGITS", .scope = .metal, .kind = .path, .forms = "a file path without control characters, or blank for none (each Qwen4 Metal forward appends every row's eight best log-probabilities to it, or every row whole as f32 after its log-sum-exp when the path ends in .bin; diagnostic, waits on each forward)" },
+     .{ .name = "TF_QWEN4_MTP_PROBE", .scope = .metal, .kind = .path, .forms = "a file path without control characters, or blank for none (each Qwen4 Metal forward also runs the loaded MTP head's four-draft chains on its rows and appends one line a row; diagnostic, waits on each step)" },
++    .{ .name = "TF_QWEN4_INT8_DENSE", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 keeps an int8 copy of each Qwen4 EXL3 dense matrix, a scale per output and 128 inputs, and runs prompt forwards of 64 or more rows through int8 tensor-unit products on the rotated input quantized the same way)" },
+     .{ .name = "TF_QWEN4_OP_TIME", .scope = .metal, .kind = .u32, .forms = "a whole number from 0 to 4294967295 (0, the default, times nothing; 1 waits on each Qwen4 Metal forward and logs its encode and GPU time; 2 waits on every op and logs GPU time by op; 3 gives each op its own encoder with GPU timestamps; 4 counts each op's dispatches)" },
+     .{ .name = "TF_QWEN4_FUSE", .scope = .metal, .kind = .u32, .forms = "a whole number from 0 to 4294967295 (bits of the one-row Qwen4 unit launches that finish their follower's work: 1 dense rot_out, 2 router select, 4 down combine, 8 dense with its fp16 pair, 16 the HC boundary in one launch, 32 the mlp boundary with its router and picks, 64 attention parts with their merge, 128 index scores with their select; all but 16 and 32, the default)" },
+     .{ .name = "TF_FLASHNEXT_VERIFY_HOST_LOGITS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index e14245392..1230bb876 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -298,6 +298,8 @@ pub const valid = [_]Case{
+     .{ .name = "TF_SLIDE_POCKET_DUMP", .raw = "/tmp/pocket rows", .n = 0 },
+     .{ .name = "TENSORFOLD_CUDA_KERNELS", .raw = "/tmp/captured set", .n = 0 },
+     .{ .name = "TF_QWEN4_LOGITS", .raw = "/tmp/qwen4 logits", .n = 0 },
++    .{ .name = "TF_QWEN4_INT8_DENSE", .raw = "0", .n = 0 },
++    .{ .name = "TF_QWEN4_INT8_DENSE", .raw = "1", .n = 1 },
+     .{ .name = "TF_QWEN4_OP_TIME", .raw = "3", .n = 3 },
+     .{ .name = "TF_QWEN4_FUSE", .raw = "5", .n = 5 },
+     .{ .name = "TF_QWEN4_MTP_PROBE", .raw = "/tmp/qwen4 mtp rows", .n = 0 },

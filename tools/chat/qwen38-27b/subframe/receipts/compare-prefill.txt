@@ -1,0 +1,8 @@
+# BetterBench prefill compare (greedy, cold nonce prompts, max_tokens 16)
+
+| target depth | baseline prompt tok | baseline TTFT p50 ms | baseline PP tok/s | candidate prompt tok | candidate TTFT p50 ms | candidate PP tok/s | delta |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 2000 | 1524 | 1144.7 | 1330.6 | 1516 | 998.6 | 1515.6 | +13.9% |
+| 8000 | 5909 | 4448.4 | 1328.6 | 5924 | 4000.0 | 1479.4 | +11.4% |
+| 16000 | 11776 | 9082.5 | 1296.5 | 11760 | 8175.6 | 1438.4 | +10.9% |
+| 32000 | 23564 | 18986.5 | 1239.7 | 23572 | 17251.3 | 1366.7 | +10.2% |

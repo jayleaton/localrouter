@@ -1,0 +1,43 @@
+{
+  "abi_version": "1.0",
+  "backend": "metal",
+  "capabilities": {
+    "architecture": "inkling2_loop",
+    "backend": "metal",
+    "capabilities": [
+      "slot_cow",
+      "logits_topk",
+      "batched_prefill",
+      "deterministic",
+      "external_drafter",
+      "vision_encode"
+    ],
+    "execution_steps": 48,
+    "extensions": [
+      "subframe.warmup.v1"
+    ],
+    "hidden_size": 2304,
+    "lang": "zig",
+    "model_id": "inkling-2-mini",
+    "physical_layers": 24,
+    "vocab_size": 200058
+  },
+  "checks": [
+    "vtable",
+    "probe_caps",
+    "create_and_load",
+    "describe_and_json",
+    "slot_lifecycle",
+    "prefill_decode_verify",
+    "slot_cow",
+    "step_buffer_and_geometry",
+    "unknown_step_flag_rejection",
+    "batch_commit_preflight_atomicity",
+    "logits_topk"
+  ],
+  "core": "zig-out/lib/libinkling2_core.dylib",
+  "max_batch_slots": 4,
+  "model_id": "inkling-2-mini",
+  "status": "ok",
+  "vocab_size": 200058
+}

@@ -1,0 +1,1209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:30:21 +0800
+Subject: [PATCH 08/23] qwen4 metal: decode and verify-window fusions
+
+One-row launches: the mixer's output rot_out writes the block back into the
+residual, a pair of fp16 matrices of one input run in one launch, and the
+down products build their SwiGLU input themselves. Draft-verify windows drop
+their blits and launch-bound groups, verify attention parts read each key
+once for two query heads, and forwards copy no base frame (a keep of no rows
+copies nothing). All bit-exact with the unfused kernels.
+---
+ zig/kernels/metal/qwen4/attn_verify.metal     |  77 +++++++++
+ zig/kernels/metal/qwen4/exl3_units.metal      |  45 ++++-
+ zig/kernels/metal/qwen4/exl3_units_moe.metal  | 157 +++++++++++++++---
+ zig/src/core/contract/qwen4_units_records.zig |   2 +
+ zig/src/families/flashnext/forward_graph.zig  |  15 +-
+ zig/src/families/qwen4/gpu_ops.zig            |  58 +++++--
+ zig/src/families/qwen4/metal_attention.zig    |  43 +++--
+ .../families/qwen4/metal_attention_verify.zig |  42 +++++
+ zig/src/families/qwen4/metal_gpu.zig          |  29 +++-
+ zig/src/families/qwen4/metal_hc32.zig         |  10 +-
+ zig/src/families/qwen4/metal_prefill.zig      |   1 +
+ zig/src/families/qwen4/metal_units.zig        | 121 +++++++++-----
+ zig/src/families/qwen4/source_test.zig        |   2 +-
+ zig/src/families/qwen4/state.zig              |  24 +--
+ zig/src/families/qwen4/state_layout.zig       |   4 +-
+ zig/src/families/qwen4/state_layout_test.zig  |   2 +-
+ zig/src/families/qwen4/state_test.zig         |  11 +-
+ zig/src/native/qwen4_dflash2.zig              |   2 +-
+ .../qwen4/metal_attention_launch_test.zig     |   1 +
+ zig/tests/qwen4/numeric_mixers.zig            |   5 +-
+ zig/tests/qwen4/numeric_ple.zig               |   2 +-
+ 21 files changed, 509 insertions(+), 144 deletions(-)
+ create mode 100644 zig/kernels/metal/qwen4/attn_verify.metal
+ create mode 100644 zig/src/families/qwen4/metal_attention_verify.zig
+
+diff --git a/zig/kernels/metal/qwen4/attn_verify.metal b/zig/kernels/metal/qwen4/attn_verify.metal
+new file mode 100644
+index 000000000..c02d81ff9
+--- /dev/null
++++ b/zig/kernels/metal/qwen4/attn_verify.metal
+@@ -0,0 +1,77 @@
++// q4_attn_parts for HG query heads of one KV head a group (each key and value row read once): the same bits.
++[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_attn_parts_heads(
++    const device bfloat* Q [[buffer(0)]], const device bfloat* Kc [[buffer(1)]], const device bfloat* Vc [[buffer(3)]],
++    const device int32_t* IDS [[buffer(4)]], const constant int* IDS_shape [[buffer(5)]], const device int32_t* NK [[buffer(6)]],
++    const device int32_t* SPARSE [[buffer(7)]], const constant float* SCALE [[buffer(8)]], device float* PO [[buffer(9)]],
++    device float* PM [[buffer(10)]], uint g [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
++    uint t [[thread_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
++  constexpr int D = 256;
++  constexpr int P = 16;
++  constexpr int PER = D / 32;
++  constexpr int GROUPS = H / KVH / HG;
++  const int kvh = int(tg.x) / GROUPS;
++  const int h0 = kvh * (H / KVH) + (int(tg.x) % GROUPS) * HG;
++  const int r = int(tg.y);
++  const int part = int(tg.z);
++  const int n = NK[r];
++  const int lo = int((long(part) * n) / P), hi = int((long(part + 1) * n) / P);
++  const bool sparse = SPARSE[r] != 0;
++  const device bfloat* kb = Kc + size_t(kvh) * D + lane * PER;
++  const device bfloat* vb = Vc + size_t(kvh) * D + lane * PER;
++  const device int32_t* ids = IDS + size_t(r) * IDS_shape[1];
++  float q[HG][PER], o[HG][PER], m[HG], l[HG];
++  for (int hh = 0; hh < HG; hh++) {
++    const device bfloat* qp = Q + (size_t(r) * H + h0 + hh) * D + lane * PER;
++    for (int i = 0; i < PER; i++) {
++      q[hh][i] = SCALE[0] * float(qp[i]);
++      o[hh][i] = 0.0f;
++    }
++    m[hh] = -INFINITY;
++    l[hh] = 0.0f;
++  }
++  for (int j = lo + int(g); j < hi; j += 8) {
++    const size_t key = size_t(sparse ? ids[j] : j) * KVH * D;
++    float k[PER], v[PER];
++    for (int i = 0; i < PER; i++) {
++      k[i] = float(kb[key + i]);
++      v[i] = float(vb[key + i]);
++    }
++    for (int hh = 0; hh < HG; hh++) {
++      float sc = 0.0f;
++      for (int i = 0; i < PER; i++) sc = fma(q[hh][i], k[i], sc);
++      sc = simd_sum(sc);
++      const float mn = metal::max(m[hh], sc);
++      const float f = metal::exp(m[hh] - mn), e = metal::exp(sc - mn);
++      l[hh] = fma(l[hh], f, e);
++      for (int i = 0; i < PER; i++) o[hh][i] = fma(e, v[i], o[hh][i] * f);
++      m[hh] = mn;
++    }
++  }
++  threadgroup float ms[HG][8], ls[HG][8];
++  threadgroup float tile[8][D];
++  if (lane == 0)
++    for (int hh = 0; hh < HG; hh++) {
++      ms[hh][g] = m[hh];
++      ls[hh][g] = l[hh];
++    }
++  for (int hh = 0; hh < HG; hh++) {
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float top = -INFINITY;
++    for (int k = 0; k < 8; k++) top = metal::max(top, ms[hh][k]);
++    const float mine = m[hh] == -INFINITY ? 0.0f : metal::exp(m[hh] - top);
++    for (int i = 0; i < PER; i++) tile[g][lane * PER + i] = o[hh][i] * mine;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    const size_t at = (size_t(r) * H + h0 + hh) * P + part;
++    for (int d = int(t); d < D; d += 256) {
++      float acc = 0.0f;
++      for (int k = 0; k < 8; k++) acc += tile[k][d];
++      PO[at * D + d] = acc;
++    }
++    if (t == 0) {
++      float total = 0.0f;
++      for (int k = 0; k < 8; k++) total += ms[hh][k] == -INFINITY ? 0.0f : ls[hh][k] * metal::exp(ms[hh][k] - top);
++      PM[at * 2] = top;
++      PM[at * 2 + 1] = total;
++    }
++  }
++}
+diff --git a/zig/kernels/metal/qwen4/exl3_units.metal b/zig/kernels/metal/qwen4/exl3_units.metal
+index 4fd86cb8b..b5dd53315 100644
+--- a/zig/kernels/metal/qwen4/exl3_units.metal
++++ b/zig/kernels/metal/qwen4/exl3_units.metal
+@@ -48,11 +48,24 @@ inline Q4Unit q4u_unit(constant Q4UArgs& a, constant Q4Job* jobs, const device Q
+   for (uint j = 0; j < 4; ++j) PLANE[ulong(un.x_row + tg.y) * a.k + tg.x * 128 + lane + 32 * j] = h[j];
+ }
+ 
+-// Group (block, row, unit): one 128-wide block of a unit row's sums rotated out, scaled by svh, into OUT's columns.
+-[[kernel, max_total_threads_per_threadgroup(32)]] void q4u_rot_out(
+-    const device float* SUMS [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]], device void* OUT [[buffer(2)]],
+-    constant Q4UArgs& a [[buffer(3)]], constant Q4Job* jobs [[buffer(4)]], const device Q4Unit* list [[buffer(5)]],
+-    uint lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
++// A residual's writeback after a block's output: h[r, s] += y[r] inject[r, s] per stream, y as stored.
++struct Q4MWb { uint streams, h_f32; };
++inline void q4_writeback(device void* H, const device float* INJ, constant Q4MWb* w, uint row, uint hidden, uint n,
++                         float y) {
++  for (uint k = 0; k < w->streams; ++k) {
++    const ulong i = (ulong(row) * w->streams + k) * hidden + n;
++    const float h = w->h_f32 ? reinterpret_cast<device float*>(H)[i] : float(reinterpret_cast<device bfloat*>(H)[i]);
++    const float v = fma(y, INJ[row * w->streams + k], h);
++    if (w->h_f32) reinterpret_cast<device float*>(H)[i] = v;
++    else reinterpret_cast<device bfloat*>(H)[i] = bfloat(v);
++  }
++}
++
++// Group (block, row, unit): a 128 block of a unit row's sums rotated out, svh scaled, into OUT; WB: written back too.
++template <bool WB>
++inline void q4u_rot_out_body(const device float* SUMS, const device TfExl3Expert* D, device void* OUT,
++                             constant Q4UArgs& a, constant Q4Job* jobs, const device Q4Unit* list, device void* H,
++                             const device float* INJ, constant Q4MWb* w, uint lane, uint3 tg) {
+   const Q4Unit un = q4u_unit(a, jobs, list, tg.z);
+   if (tg.y >= un.count || tg.x * 128 >= un.n) return;
+   const device TfExl3Expert& d = D[un.desc];
+@@ -66,8 +79,22 @@ inline Q4Unit q4u_unit(constant Q4UArgs& a, constant Q4Job* jobs, const device Q
+     if (d.has_bias) o += float(d.bias[n]);
+     if (a.out_f32) reinterpret_cast<device float*>(OUT)[row + n] = o;
+     else reinterpret_cast<device bfloat*>(OUT)[row + n] = bfloat(o);
++    if (WB) q4_writeback(H, INJ, w, un.src_row + tg.y, a.out_stride, n, a.out_f32 ? o : float(bfloat(o)));
+   }
+ }
++[[kernel, max_total_threads_per_threadgroup(32)]] void q4u_rot_out(
++    const device float* SUMS [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]], device void* OUT [[buffer(2)]],
++    constant Q4UArgs& a [[buffer(3)]], constant Q4Job* jobs [[buffer(4)]], const device Q4Unit* list [[buffer(5)]],
++    uint lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
++  q4u_rot_out_body<false>(SUMS, D, OUT, a, jobs, list, nullptr, nullptr, nullptr, lane, tg);
++}
++[[kernel, max_total_threads_per_threadgroup(32)]] void q4u_rot_out_wb(
++    const device float* SUMS [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]], device void* OUT [[buffer(2)]],
++    constant Q4UArgs& a [[buffer(3)]], constant Q4Job* jobs [[buffer(4)]], const device Q4Unit* list [[buffer(5)]],
++    device void* H [[buffer(6)]], const device float* INJ [[buffer(7)]], constant Q4MWb& w [[buffer(8)]],
++    uint lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
++  q4u_rot_out_body<true>(SUMS, D, OUT, a, jobs, list, H, INJ, &w, lane, tg);
++}
+ 
+ // A lane's eight tile states from NW stream words, shifted left by `rem` once: then each sits at bit rel * B.
+ template <uint B>
+@@ -266,15 +293,15 @@ Q4U_MM(q4u_mm4, 4u)
+ Q4U_MM(q4u_mm8, 8u)
+ Q4U_MM(q4u_mm16, 16u)
+ 
+-// y[r, out_col + n] = x[r] . W[n] for fp16 W (n, k): group (n block, row), a simdgroup an output, k in order.
+-struct Q4VArgs { uint k, n, rows, x_f32, out_f32, out_stride, out_col, pad; };
++// y[r, out_col + n] = x[r] . W[n] for fp16 W (n, k), W2 from n = split > 0 on; a simdgroup an output, k in order.
++struct Q4VArgs { uint k, n, rows, x_f32, out_f32, out_stride, out_col, split; };
+ [[kernel, max_total_threads_per_threadgroup(256)]] void q4u_f16mv(
+     const device void* X [[buffer(0)]], const device half* W [[buffer(1)]], device void* OUT [[buffer(2)]],
+-    constant Q4VArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
++    constant Q4VArgs& a [[buffer(3)]], const device half* W2 [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+   const uint n = tg.x * 8 + sg, r = tg.y;
+   if (n >= a.n) return;
+-  const device half* w = W + ulong(n) * a.k;
++  const device half* w = a.split > 0 && n >= a.split ? W2 + ulong(n - a.split) * a.k : W + ulong(n) * a.k;
+   {
+     float acc = 0.0f;
+     for (uint k = lane * 8; k < a.k; k += 256) {
+diff --git a/zig/kernels/metal/qwen4/exl3_units_moe.metal b/zig/kernels/metal/qwen4/exl3_units_moe.metal
+index 448914120..0f5c01589 100644
+--- a/zig/kernels/metal/qwen4/exl3_units_moe.metal
++++ b/zig/kernels/metal/qwen4/exl3_units_moe.metal
+@@ -127,19 +127,16 @@ inline void q4m_units(device Q4Unit* UNITS, constant Q4MArgs& a, uint e, uint sr
+   for (uint g = first[a.e1] + t; g < a.pairs; g += 1024) q4m_units(UNITS, a, 0, 0, 0, 0, g);
+ }
+ 
+-// Group (block, sorted row): gate and up sums rotated out (svh), silu(g) u in fp32, down's suh and rotation to fp16.
+-[[kernel, max_total_threads_per_threadgroup(32)]] void q4m_swiglu_rot(
+-    const device float* SUMS [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]], const device uint* PICK [[buffer(2)]],
+-    device half* PLANE [[buffer(3)]], constant Q4MArgs& a [[buffer(4)]], const device uint* ORDER [[buffer(5)]],
+-    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+-  const uint pair = tg.y, e = PICK[ORDER[pair]], base = tg.x * 128;
++// Sorted row s's 128 block at base: gate and up sums out (svh), silu(g) u in fp32, down's suh and rotation to fp16.
++inline void q4m_glu_block(const device float* SUMS, const device TfExl3Expert* D, constant Q4MArgs& a, uint s, uint e,
++                          uint base, uint lane, thread half (&out)[4]) {
+   const device TfExl3Expert& dg = D[e];
+   const device TfExl3Expert& du = D[a.e1 + e];
+   const device TfExl3Expert& dd = D[2 * a.e1 + e];
+   float g[4], u[4];
+   for (uint j = 0; j < 4; ++j) {
+-    g[j] = SUMS[ulong(pair) * a.inter + base + lane + 32 * j];
+-    u[j] = SUMS[ulong(a.pairs + pair) * a.inter + base + lane + 32 * j];
++    g[j] = SUMS[ulong(s) * a.inter + base + lane + 32 * j];
++    u[j] = SUMS[ulong(a.pairs + s) * a.inter + base + lane + 32 * j];
+   }
+   tf_exl3_hadamard(g, lane);
+   tf_exl3_hadamard(u, lane);
+@@ -155,11 +152,43 @@ inline void q4m_units(device Q4Unit* UNITS, constant Q4MArgs& a, uint e, uint sr
+     x[j] = act * tf_exl3_scale(dd.su, n, dd.su_signs);
+   }
+   tf_exl3_hadamard(x, lane);
+-  for (uint j = 0; j < 4; ++j) PLANE[ulong(pair) * a.inter + base + lane + 32 * j] = half(x[j] * 0.08838834764831845f);
++  for (uint j = 0; j < 4; ++j) out[j] = half(x[j] * 0.08838834764831845f);
++}
++
++// Group (block, sorted row): q4m_glu_block into the down plane.
++[[kernel, max_total_threads_per_threadgroup(32)]] void q4m_swiglu_rot(
++    const device float* SUMS [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]], const device uint* PICK [[buffer(2)]],
++    device half* PLANE [[buffer(3)]], constant Q4MArgs& a [[buffer(4)]], const device uint* ORDER [[buffer(5)]],
++    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
++  const uint s = tg.y, base = tg.x * 128;
++  half h[4];
++  q4m_glu_block(SUMS, D, a, s, PICK[ORDER[s]], base, lane, h);
++  for (uint j = 0; j < 4; ++j) PLANE[ulong(s) * a.inter + base + lane + 32 * j] = h[j];
++}
++
++// One-row down units, SwiGLU folded in: a group builds its unit's input (q4m_glu_block) in threadgroup memory first.
++[[kernel, max_total_threads_per_threadgroup(256)]] void q4m_down_glu(
++    const device float* SUMS_GU [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]], device float* SUMS [[buffer(2)]],
++    constant Q4UArgs& a [[buffer(3)]], constant Q4MArgs& m [[buffer(4)]], const device Q4Unit* list [[buffer(5)]],
++    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float part[8 * 32];
++  threadgroup half xs[2048];
++  const Q4Unit un = list[tg.y];
++  const uint w0 = 32u * tg.x;
++  if (un.count == 0 || w0 >= un.n) return;
++  for (uint b = sg; b < m.inter / 128u; b += 8u) {
++    half h[4];
++    q4m_glu_block(SUMS_GU, D, m, un.x_row, un.desc - 2 * m.e1, b * 128u, lane, h);
++    for (uint j = 0; j < 4; ++j) xs[b * 128u + lane + 32 * j] = h[j];
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  const short2 home = tfp::frag_home(ushort(lane));
++  threadgroup const half* x0 = xs + uint(home.x) + 2u * sg * (a.k / 16u);
++  q4u_mm_width<1u>(x0, x0, D[un.desc], SUMS, a, un, w0, sg, lane, part);
+ }
+ 
+ // Group (block, row), a simdgroup a slot: down sums out (svh), weighted, added in slot order; WB: h[s] += y inject[s].
+-struct Q4MWb { uint streams, h_f32; };
+ template <bool WB>
+ inline void q4m_combine_body(const device float* SUMS, const device TfExl3Expert* D, const device uint* PICK,
+                              const device float* WEIGHT, device void* OUT, constant Q4MArgs& a, const device uint* ORDER,
+@@ -188,16 +217,7 @@ inline void q4m_combine_body(const device float* SUMS, const device TfExl3Expert
+   const ulong at = ulong(row) * a.hidden + base + t;
+   if (a.out_f32) reinterpret_cast<device float*>(OUT)[at] = total;
+   else reinterpret_cast<device bfloat*>(OUT)[at] = bfloat(total);
+-  if (WB) {
+-    const float b = a.out_f32 ? total : float(bfloat(total));
+-    for (uint k = 0; k < w->streams; ++k) {
+-      const ulong i = (ulong(row) * w->streams + k) * a.hidden + base + t;
+-      const float h = w->h_f32 ? reinterpret_cast<device float*>(H)[i] : float(reinterpret_cast<device bfloat*>(H)[i]);
+-      const float v = fma(b, INJ[row * w->streams + k], h);
+-      if (w->h_f32) reinterpret_cast<device float*>(H)[i] = v;
+-      else reinterpret_cast<device bfloat*>(H)[i] = bfloat(v);
+-    }
+-  }
++  if (WB) q4_writeback(H, INJ, w, row, a.hidden, base + t, a.out_f32 ? total : float(bfloat(total)));
+ }
+ [[kernel, max_total_threads_per_threadgroup(512)]] void q4m_combine(
+     const device float* SUMS [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]], const device uint* PICK [[buffer(2)]],
+@@ -216,3 +236,100 @@ inline void q4m_combine_body(const device float* SUMS, const device TfExl3Expert
+   threadgroup float part[16 * 128];
+   q4m_combine_body<true>(SUMS, D, PICK, WEIGHT, OUT, a, ORDER, H, INJ, &w, lane, s, t, tg, part);
+ }
++
++// q4m_select (a simdgroup a row, its arithmetic) then q4m_group's sort in one launch: up to 8 rows, 256 experts.
++[[kernel, max_total_threads_per_threadgroup(1024)]] void q4m_select_group(
++    const device float* LOGITS [[buffer(0)]], device uint* PICK [[buffer(1)]], device float* WEIGHT [[buffer(2)]],
++    device Q4Unit* UNITS [[buffer(3)]], constant Q4MArgs& a [[buffer(4)]], device uint* ORDER [[buffer(5)]],
++    uint t [[thread_index_in_threadgroup]], uint row [[simdgroup_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float v[8 * 256];
++  threadgroup float ex[8 * 16];
++  threadgroup uint id[8 * 16];
++  threadgroup uint pk[8 * 16];
++  threadgroup atomic_uint fill[257];
++  threadgroup uint start[257], first[258];
++  const uint slots = a.topk + 1, rows = a.pairs / slots;
++  for (uint e = t; e < a.e1; e += 1024) atomic_store_explicit(&fill[e], 0u, memory_order_relaxed);
++  if (row < rows) {
++    threadgroup float* vr = v + row * 256;
++    const device float* l = LOGITS + ulong(row) * (a.experts + 1);
++    for (uint i = lane; i < a.experts; i += 32) vr[i] = float(bfloat(l[i]));
++    simdgroup_barrier(mem_flags::mem_threadgroup);
++    float top = 0.0f, total = 0.0f;
++    for (uint k = 0; k < a.topk; k++) {
++      float best = -INFINITY;
++      uint idx = 0xffffffffu;
++      for (uint i = lane; i < a.experts; i += 32)
++        if (vr[i] > best || (vr[i] == best && i < idx)) {
++          best = vr[i];
++          idx = i;
++        }
++      for (ushort m = 16; m > 0; m >>= 1) {
++        const float other = simd_shuffle_xor(best, m);
++        const uint at = simd_shuffle_xor(idx, m);
++        if (other > best || (other == best && at < idx)) {
++          best = other;
++          idx = at;
++        }
++      }
++      if (k == 0) top = best;
++      const float e = precise::exp(best - top);
++      total += e;
++      if (lane == 0) {
++        id[row * 16 + k] = idx;
++        ex[row * 16 + k] = e;
++        vr[idx] = -INFINITY;
++      }
++      simdgroup_barrier(mem_flags::mem_threadgroup);
++    }
++    if (lane < slots) {
++      const uint k = lane, pair = row * slots + k;
++      const uint e = k < a.topk ? id[row * 16 + k] : a.experts;
++      PICK[pair] = e;
++      pk[pair] = e;
++      if (k < a.topk) WEIGHT[pair] = float(bfloat(ex[row * 16 + k] / total));
++      else WEIGHT[pair] = float(bfloat(1.0f / (1.0f + precise::exp(-float(bfloat(l[a.experts]))))));
++    }
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  for (uint p = t; p < a.pairs; p += 1024) atomic_fetch_add_explicit(&fill[pk[p]], 1u, memory_order_relaxed);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (t == 0) {
++    uint s = 0, g = 0;
++    for (uint e = 0; e < a.e1; ++e) {
++      const uint n = atomic_load_explicit(&fill[e], memory_order_relaxed);
++      start[e] = s;
++      first[e] = g;
++      s += n;
++      g += (n + 15u) / 16u;
++      atomic_store_explicit(&fill[e], 0u, memory_order_relaxed);
++    }
++    first[a.e1] = g;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  for (uint p = t; p < a.pairs; p += 1024) {
++    const uint e = pk[p], s = start[e] + atomic_fetch_add_explicit(&fill[e], 1u, memory_order_relaxed);
++    ORDER[s] = p;
++    ORDER[a.pairs + p] = s;
++    Q4Unit u;
++    u.desc = e;
++    u.count = 1;
++    u.src_row = p / slots;
++    u.x_row = s;
++    u.sums_off = 0;
++    u.n = a.inter;
++    u.out_col = 0;
++    u.pad = 0;
++    UNITS[s] = u;
++    u.desc = a.e1 + e;
++    u.x_row = a.pairs + s;
++    UNITS[a.pairs + s] = u;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  for (uint e = t; e < a.e1; e += 1024) {
++    const uint n = atomic_load_explicit(&fill[e], memory_order_relaxed);
++    for (uint c = 0; 16u * c < n; ++c) q4m_units(UNITS, a, e, 0, start[e] + 16u * c, min(16u, n - 16u * c), first[e] + c);
++  }
++  for (uint g = first[a.e1] + t; g < a.pairs; g += 1024) q4m_units(UNITS, a, 0, 0, 0, 0, g);
++}
+diff --git a/zig/src/core/contract/qwen4_units_records.zig b/zig/src/core/contract/qwen4_units_records.zig
+index 33f46044f..82d44e3c3 100644
+--- a/zig/src/core/contract/qwen4_units_records.zig
++++ b/zig/src/core/contract/qwen4_units_records.zig
+@@ -13,6 +13,7 @@ const hc32 = [_]limits.MetalLaunch{
+ const units = [_]limits.MetalLaunch{
+     .{ .name = "qwen4-units q4u_rot_in", .threads = 32, .reserved = 32, .tg_memory = 0, .offline = false },
+     .{ .name = "qwen4-units q4u_rot_out", .threads = 32, .reserved = 32, .tg_memory = 0, .offline = false },
++    .{ .name = "qwen4-units q4u_rot_out_wb", .threads = 32, .reserved = 32, .tg_memory = 0, .offline = false },
+     .{ .name = "qwen4-units q4u_mm1", .threads = 256, .reserved = 256, .tg_memory = 8 * 1 * 32 * 4, .offline = false },
+     .{ .name = "qwen4-units q4u_mm4", .threads = 256, .reserved = 256, .tg_memory = 8 * 4 * 32 * 4, .offline = false },
+     .{ .name = "qwen4-units q4u_mm8", .threads = 256, .reserved = 256, .tg_memory = 8 * 8 * 32 * 4, .offline = false },
+@@ -22,6 +23,7 @@ const units = [_]limits.MetalLaunch{
+     .{ .name = "qwen4-units q4m_select", .threads = 32, .tg_memory = 1024 * 4 + 16 * 4 + 16 * 4, .offline = false },
+     .{ .name = "qwen4-units q4m_group", .threads = 1024, .reserved = 1024, .tg_memory = 3 * 1025 * 4, .offline = false },
+     .{ .name = "qwen4-units q4m_swiglu_rot", .threads = 32, .reserved = 32, .tg_memory = 0, .offline = false },
++    .{ .name = "qwen4-units q4m_down_glu", .threads = 256, .reserved = 256, .tg_memory = 8 * 32 * 4 + 2048 * 2, .offline = false },
+     .{ .name = "qwen4-units q4m_combine", .threads = 512, .reserved = 512, .tg_memory = 16 * 128 * 4, .offline = false },
+     .{ .name = "qwen4-units q4m_combine_wb", .threads = 512, .reserved = 512, .tg_memory = 16 * 128 * 4, .offline = false },
+ };
+diff --git a/zig/src/families/flashnext/forward_graph.zig b/zig/src/families/flashnext/forward_graph.zig
+index 62dcb99a0..4a5366ec9 100644
+--- a/zig/src/families/flashnext/forward_graph.zig
++++ b/zig/src/families/flashnext/forward_graph.zig
+@@ -26,11 +26,16 @@ pub fn forward(o: anytype, g: Geometry, state: anytype, tokens: []const u32) !@T
+     for (g.layers, 0..) |layer, i| {
+         if (layer.ple) h = try o.ple(i, state, tokens, h);
+         const attention = try hyper(o, g, i, .attention, h, true);
+-        const branch = switch (layer.kind) {
+-            .linear_attention => try o.delta(i, state, attention.mixed),
+-            .indexed_attention => try o.indexed(i, state, attention.mixed),
+-        };
+-        h = try o.writeback(h, branch, attention.injection.?);
++        // A backend may write the mixer's output back into the residual in the same launch as its last projection.
++        if (@hasDecl(@TypeOf(o.*), "mixerWriteback")) {
++            h = try o.mixerWriteback(i, layer.kind, state, attention.mixed, h, attention.injection.?);
++        } else {
++            const branch = switch (layer.kind) {
++                .linear_attention => try o.delta(i, state, attention.mixed),
++                .indexed_attention => try o.indexed(i, state, attention.mixed),
++            };
++            h = try o.writeback(h, branch, attention.injection.?);
++        }
+         const mlp = try hyper(o, g, i, .mlp, h, true);
+         // A backend may write a routed block's output back into the residual in the same launch as its combine.
+         if (layer.feed_forward == .routed and @hasDecl(@TypeOf(o.*), "routedWriteback")) {
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index 51a446778..d724b293f 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -160,9 +160,13 @@ pub fn Ops(comptime G: type) type {
+         }
+         /// x through `mats` (one input, trellis matrices) and `plain` fp16 matrices, packed in order into one tensor.
+         fn packUnits(o: *Self, x: Tensor, mats: []const Model.Matrix, plain: []const Model.Matrix, kind: arena_.Kind) !Tensor {
+-            if (comptime !@hasDecl(G, "hasUnits")) return error.Qwen4UnitsBackend else return o.packUnitsOn(x, mats, plain, kind);
++            if (comptime !@hasDecl(G, "hasUnits")) return error.Qwen4UnitsBackend else return o.packUnitsOn(x, mats, plain, kind, null);
+         }
+-        fn packUnitsOn(o: *Self, x: Tensor, mats: []const Model.Matrix, plain: []const Model.Matrix, kind: arena_.Kind) !Tensor {
++        /// x through one trellis matrix whose rot_out also writes `back`'s residual back.
++        fn packBack(o: *Self, x: Tensor, m: Model.Matrix, back: Back) !Tensor {
++            if (comptime !@hasDecl(G, "hasUnits")) return error.Qwen4UnitsBackend else return o.packUnitsOn(x, &.{m}, &.{}, .f32, back);
++        }
++        fn packUnitsOn(o: *Self, x: Tensor, mats: []const Model.Matrix, plain: []const Model.Matrix, kind: arena_.Kind, wb: ?Back) !Tensor {
+             var width: usize = 0;
+             var cols: [4]usize = undefined;
+             for (mats, 0..) |m, i| {
+@@ -178,10 +182,12 @@ pub fn Ops(comptime G: type) type {
+                 for (mats) |m| sums += @intCast(m.params.n);
+                 const plane = try o.scratch.take(x.rows * mats.len, x.width / 2, .f32);
+                 const part = try o.scratch.take(x.rows, sums, .f32);
+-                try o.gpu.unitsDense(mats, x, plane, part, out, cols[0..mats.len]);
++                try o.gpu.unitsDense(mats, x, plane, part, out, cols[0..mats.len], if (wb) |w| .{ w.h, w.injection } else null);
+             }
+             var col = plain_at;
+-            for (plain) |m| {
++            if (plain.len == 2 and plain[0].params.k == plain[1].params.k) {
++                try o.gpu.unitsF16Pair(plain[0], plain[1], x, out, col);
++            } else for (plain) |m| {
+                 try o.gpu.unitsF16(m, x, out, col);
+                 col += @intCast(m.params.n);
+             }
+@@ -240,6 +246,9 @@ pub fn Ops(comptime G: type) type {
+             return out;
+         }
+         pub fn delta(o: *Self, layer: usize, state: anytype, x: Tensor) !Tensor {
++            return o.deltaOn(layer, state, x, null);
++        }
++        fn deltaOn(o: *Self, layer: usize, state: anytype, x: Tensor, back: ?Back) !Tensor {
+             const w = switch (o.model.layers[layer].mixer) {
+                 .linear => |w| w,
+                 else => return error.Qwen4LayerKind,
+@@ -258,11 +267,14 @@ pub fn Ops(comptime G: type) type {
+             } else try o.gpu.delta(w, state, layer, input, out, sums);
+             try state.captured(layer);
+             try o.note(layer, "linear_attn", "gated", out);
+-            const y = if (o.units()) try o.packUnits(out, &.{w.out}, &.{}, .f32) else try o.project(w.out, out);
++            const y = if (back) |b| try o.packBack(out, w.out, b) else if (o.units()) try o.packUnits(out, &.{w.out}, &.{}, .f32) else try o.project(w.out, out);
+             try o.note(layer, "linear_attn", "output", y);
+             return y;
+         }
+         pub fn indexed(o: *Self, layer: usize, state: anytype, x: Tensor) !Tensor {
++            return o.indexedOn(layer, state, x, null);
++        }
++        fn indexedOn(o: *Self, layer: usize, state: anytype, x: Tensor, back: ?Back) !Tensor {
+             const w = switch (o.model.layers[layer].mixer) {
+                 .indexed => |w| w,
+                 else => return error.Qwen4LayerKind,
+@@ -280,7 +292,7 @@ pub fn Ops(comptime G: type) type {
+             } else try o.gpu.indexed(o.scratch, w, state, layer, input, out);
+             try state.captured(layer);
+             try o.note(layer, "self_attn", "gated", out);
+-            const y = if (o.units()) try o.packUnits(out, &.{w.out}, &.{}, .f32) else try o.project(w.out, out);
++            const y = if (back) |b| try o.packBack(out, w.out, b) else if (o.units()) try o.packUnits(out, &.{w.out}, &.{}, .f32) else try o.project(w.out, out);
+             try o.note(layer, "self_attn", "output", y);
+             return y;
+         }
+@@ -329,15 +341,14 @@ pub fn Ops(comptime G: type) type {
+             @memset(tail, @intCast(c.ple_eos));
+             const kept = @min(tail.len, history.len);
+             @memcpy(tail[tail.len - kept ..], history[history.len - kept ..]);
+-            const row = try o.host.alloc(u16, width);
+-            defer o.host.free(row);
++            // Every row's lookups staged on the host, then one write (one staging buffer and copy) for the segment.
++            const rows = try o.host.alloc(u16, tokens.len * c.ple_dim);
++            defer o.host.free(rows);
+             for (tokens, 0..) |token, r| {
+                 try w.policy.step(tail, token, ids);
+-                for (ids, 0..) |id, j| {
+-                    try o.model.weights.lookup(w.table, id, row, o.problem);
+-                    try o.scratch.backend.write(embedding.buffer, embedding.offset + ((r + offset) * c.ple_dim + j * width) * 2, std.mem.sliceAsBytes(row));
+-                }
++                for (ids, 0..) |id, j| try o.model.weights.lookup(w.table, id, rows[r * c.ple_dim + j * width ..][0..width], o.problem);
+             }
++            try o.scratch.backend.write(embedding.buffer, embedding.offset + offset * c.ple_dim * 2, std.mem.sliceAsBytes(rows));
+         }
+         /// The residual rows `readout` names, in order, as a tensor of their own (all rows when it is empty).
+         pub fn readoutRows(o: *Self, h: Tensor) !Tensor {
+@@ -372,14 +383,29 @@ pub fn Ops(comptime G: type) type {
+         pub fn routed(o: *Self, layer: usize, x: Tensor) !Tensor {
+             return o.routedOn(layer, x, null);
+         }
+-        /// routed then writeback; the units fold the residual's writeback into the combine (not while tracing).
++        /// A residual and its injection gates for a block whose last launch writes it back.
++        const Back = struct { h: Tensor, injection: Tensor };
++        /// Whether the units can write a block back in its last launch (never while tracing: the nodes stay separate).
++        fn foldsBack(o: *Self, injection: Tensor) bool {
++            if (comptime !(@hasDecl(G, "hasUnits") and @hasDecl(G, "hc32"))) return false;
++            return o.trace == null and o.units() and injection.kind == .f32;
++        }
++        /// routed then writeback; the units fold the residual's writeback into the combine.
+         pub fn routedWriteback(o: *Self, layer: usize, x: Tensor, h: Tensor, injection: Tensor) !Tensor {
+-            const fold = comptime @hasDecl(G, "hasUnits") and @hasDecl(G, "hc32");
+-            if (!fold or o.trace != null or !o.units() or injection.kind != .f32) return o.writeback(h, try o.routed(layer, x), injection);
++            if (!o.foldsBack(injection)) return o.writeback(h, try o.routed(layer, x), injection);
+             _ = try o.routedOn(layer, x, .{ .h = h, .injection = injection });
+             return h;
+         }
+-        fn routedOn(o: *Self, layer: usize, x: Tensor, wb: ?struct { h: Tensor, injection: Tensor }) !Tensor {
++        /// The layer's mixer (delta or indexed) then writeback; the units fold the writeback into its output's rot_out.
++        pub fn mixerWriteback(o: *Self, layer: usize, kind: graph.Kind, state: anytype, x: Tensor, h: Tensor, injection: Tensor) !Tensor {
++            const back: ?Back = if (o.foldsBack(injection)) .{ .h = h, .injection = injection } else null;
++            const y = switch (kind) {
++                .linear_attention => try o.deltaOn(layer, state, x, back),
++                .indexed_attention => try o.indexedOn(layer, state, x, back),
++            };
++            return if (back == null) o.writeback(h, y, injection) else h;
++        }
++        fn routedOn(o: *Self, layer: usize, x: Tensor, wb: ?Back) !Tensor {
+             if (!@hasDecl(G, "moe")) return error.Qwen4RoutedLayer;
+             const m = o.model.layers[layer].moe orelse return error.Qwen4RoutedLayer;
+             const c = o.model.c;
+diff --git a/zig/src/families/qwen4/metal_attention.zig b/zig/src/families/qwen4/metal_attention.zig
+index 2a13c15e9..7ef4b53ac 100644
+--- a/zig/src/families/qwen4/metal_attention.zig
++++ b/zig/src/families/qwen4/metal_attention.zig
+@@ -25,6 +25,7 @@ const copy_rows =
+ ;
+ /// Pieces of more rows than this copy their cache rows with q4_copy_rows instead of a blit a row.
+ const copy_min_rows = 8;
++const Verify = @import("metal_attention_verify.zig");
+ pub fn Kernels(comptime metal: type) type {
+     return struct {
+         const Self = @This();
+@@ -35,6 +36,7 @@ pub fn Kernels(comptime metal: type) type {
+         pipes: [6]metal.Pipeline = undefined,
+         count: usize = 0,
+         copy: ?metal.Pipeline = null,
++        verify: ?metal.Pipeline = null,
+         pub fn load(a: std.mem.Allocator, device: metal.Device, g: qsa.Geometry) !Self {
+             const generated = try source(a, g);
+             defer a.free(generated);
+@@ -51,12 +53,14 @@ pub fn Kernels(comptime metal: type) type {
+                 if (out.pipes[i].maxThreads() < n or out.pipes[i].simdWidth() != 32) return error.Qwen4AttentionThreads;
+             }
+             out.copy = metal.Pipeline.init(device, lib, "q4_copy_rows", false) catch null; // blits a row without it
++            out.verify = Verify.load(metal, a, device, g) catch null; // likewise
+             return out;
+         }
+         /// The owner drains its inference session before releasing pipelines referenced by earlier encoders.
+         pub fn deinit(k: *Self) void {
+             for (k.pipes[0..k.count]) |pipe| pipe.deinit();
+             if (k.copy) |pipe| pipe.deinit();
++            if (k.verify) |pipe| pipe.deinit();
+             k.* = undefined;
+         }
+         fn bind(e: metal.ComputeEncoder, views: []const View, indices: []const usize) void {
+@@ -93,6 +97,13 @@ pub fn Kernels(comptime metal: type) type {
+             if (plan.pool_count > pool.len / 3) return error.Qwen4AttentionShape;
+             pool[0] = @intCast(plan.first_pool);
+             for (0..plan.pool_count) |j| @memcpy(pool[1 + 3 * j ..][0..3], &rope.position((plan.first_pool + j) * g.ratio));
++            const kv_row = g.kv * 256 * 2;
++            const value_at = (2 * g.heads + g.kv) * 256 * 2;
++            const index_at = (2 * (g.heads + g.kv) * 256 + g.index_heads * g.index_dim) * 2;
++            const pack = g.projectionWidth() * 2;
++            const words = (v[0].offset + value_at) % 16 == 0 and (v[0].offset + index_at) % 16 == 0 and v[9].offset % 16 == 0 and v[11].offset % 16 == 0 and pack % 16 == 0 and kv_row <= 16 * 1024;
++            // A verify window (2 .. copy_min_rows rows) writes its key rows with q4_copy_rows too: no blit at all.
++            const window = p.rows >= 2 and p.rows <= copy_min_rows and words and kv_row % 16 == 0 and k.copy != null;
+             var e = try session.encoder();
+             e.setPipeline(k.pipes[0]);
+             bind(e, &.{ v[0], v[1], v[2], v[3], v[5], v[6], v[7], v[10] }, &.{ 0, 2, 3, 4, 6, 7, 8, 9 });
+@@ -100,23 +111,20 @@ pub fn Kernels(comptime metal: type) type {
+             e.setBytes(std.mem.asBytes(&p.eps), 5);
+             e.dispatchGroups(metal.Size.of(1, g.heads + g.kv + g.index_heads, p.rows), metal.Size.of(256, 1, 1));
+             e.barrier();
+-            const kv_row = g.kv * 256 * 2;
+-            try session.copy(v[8].buffer, v[8].offset + p.start * kv_row, v[7].buffer, v[7].offset, p.rows * kv_row);
+-            const value_at = (2 * g.heads + g.kv) * 256 * 2;
+-            const index_at = (2 * (g.heads + g.kv) * 256 + g.index_heads * g.index_dim) * 2;
+-            const pack = g.projectionWidth() * 2;
+-            const words = (v[0].offset + value_at) % 16 == 0 and (v[0].offset + index_at) % 16 == 0 and v[9].offset % 16 == 0 and v[11].offset % 16 == 0 and pack % 16 == 0 and kv_row <= 16 * 1024;
+-            if (p.rows > copy_min_rows and words and k.copy != null) {
+-                e = try session.encoder();
++            if (!window) try session.copy(v[8].buffer, v[8].offset + p.start * kv_row, v[7].buffer, v[7].offset, p.rows * kv_row);
++            if ((p.rows > copy_min_rows or window) and words and k.copy != null) {
++                if (!window) e = try session.encoder();
+                 e.setPipeline(k.copy.?);
+-                const Rows = struct { from: metal.Buffer, from_at: usize, to: metal.Buffer, to_at: usize, row: usize };
+-                for ([_]Rows{
+-                    .{ .from = v[0].buffer, .from_at = v[0].offset + value_at, .to = v[9].buffer, .to_at = v[9].offset + p.start * kv_row, .row = kv_row },
+-                    .{ .from = v[0].buffer, .from_at = v[0].offset + index_at, .to = v[11].buffer, .to_at = v[11].offset + p.start * g.index_dim * 2, .row = g.index_dim * 2 },
+-                }) |c| {
++                const Rows = struct { from: metal.Buffer, from_at: usize, stride: usize, to: metal.Buffer, to_at: usize, row: usize };
++                const all = [_]Rows{
++                    .{ .from = v[0].buffer, .from_at = v[0].offset + value_at, .stride = pack, .to = v[9].buffer, .to_at = v[9].offset + p.start * kv_row, .row = kv_row },
++                    .{ .from = v[0].buffer, .from_at = v[0].offset + index_at, .stride = pack, .to = v[11].buffer, .to_at = v[11].offset + p.start * g.index_dim * 2, .row = g.index_dim * 2 },
++                    .{ .from = v[7].buffer, .from_at = v[7].offset, .stride = kv_row, .to = v[8].buffer, .to_at = v[8].offset + p.start * kv_row, .row = kv_row },
++                };
++                for (all[0..if (window) 3 else 2]) |c| {
+                     e.setBuffer(c.from, c.from_at, 0);
+                     e.setBuffer(c.to, c.to_at, 1);
+-                    const shape = [4]u32{ @intCast(pack / 16), @intCast(c.row / 16), @intCast(c.row / 16), @intCast(p.rows) };
++                    const shape = [4]u32{ @intCast(c.stride / 16), @intCast(c.row / 16), @intCast(c.row / 16), @intCast(p.rows) };
+                     e.setBytes(std.mem.asBytes(&shape), 2);
+                     e.dispatchGroups(metal.Size.of(1, p.rows, 1), metal.Size.of(c.row / 16, 1, 1));
+                 }
+@@ -153,7 +161,8 @@ pub fn Kernels(comptime metal: type) type {
+             ints(e, plan.ends[0..p.rows], 3);
+             e.dispatchGroups(metal.Size.of(p.rows, 1, 1), metal.Size.of(1024, 1, 1));
+             e.barrier();
+-            e.setPipeline(k.pipes[4]);
++            const grouped = if (Verify.takes(g, p.rows)) k.verify else null;
++            e.setPipeline(grouped orelse k.pipes[4]);
+             bind(e, &.{ v[6], v[8], v[9], v[14], v[15], v[16] }, &.{ 0, 1, 3, 4, 9, 10 });
+             ints(e, &.{ 1, @intCast(g.kv), @intCast(p.capacity), 256 }, 2);
+             ints(e, &.{ @intCast(p.rows), @intCast(try g.ids()) }, 5);
+@@ -161,7 +170,9 @@ pub fn Kernels(comptime metal: type) type {
+             ints(e, plan.sparse[0..p.rows], 7);
+             const scale: f32 = 0.0625;
+             e.setBytes(std.mem.asBytes(&scale), 8);
+-            e.dispatchGroups(metal.Size.of(g.heads, p.rows, generation.parts), metal.Size.of(256, 1, 1));
++            if (grouped != null) {
++                e.dispatchGroups(metal.Size.of(Verify.groups(g), p.rows, generation.parts), metal.Size.of(256, 1, 1));
++            } else e.dispatchGroups(metal.Size.of(g.heads, p.rows, generation.parts), metal.Size.of(256, 1, 1));
+             e.barrier();
+             e.setPipeline(k.pipes[5]);
+             bind(e, &.{ v[15], v[16], v[0], v[17] }, &.{ 0, 1, 2, 3 });
+diff --git a/zig/src/families/qwen4/metal_attention_verify.zig b/zig/src/families/qwen4/metal_attention_verify.zig
+new file mode 100644
+index 000000000..8d8218c3f
+--- /dev/null
++++ b/zig/src/families/qwen4/metal_attention_verify.zig
+@@ -0,0 +1,42 @@
++//! QSA attention parts for verify windows: each key and value row is read once for a group of a KV head's query heads.
++const std = @import("std");
++const qsa = @import("cuda_attention.zig");
++const body = @embedFile("../../../kernels/metal/qwen4/attn_verify.metal");
++
++/// Windows of this many rows take these parts (bit for bit the vector kernel's); one row keeps the vector kernel.
++pub const min_rows = 2;
++pub const max_rows = 16;
++/// Query heads a threadgroup serves.
++pub const heads = 2;
++
++pub fn source(a: std.mem.Allocator, g: qsa.Geometry) ![]u8 {
++    return std.fmt.allocPrint(a, "#include <metal_stdlib>\nusing namespace metal;\nconstant constexpr int H = {d}, KVH = {d}, HG = {d};\n{s}", .{ g.heads, g.kv, heads, body });
++}
++
++pub fn takes(g: qsa.Geometry, rows: usize) bool {
++    return rows >= min_rows and rows <= max_rows and g.kv > 0 and g.heads % g.kv == 0 and (g.heads / g.kv) % heads == 0;
++}
++
++/// Threadgroups along x: a KV head's query heads in groups of `heads`.
++pub fn groups(g: qsa.Geometry) usize {
++    return g.heads / heads;
++}
++
++/// Null when the library fails to build (the vector parts serve every row then).
++pub fn load(comptime M: type, a: std.mem.Allocator, device: M.Device, g: qsa.Geometry) !?M.Pipeline {
++    if (g.kv == 0 or g.heads % g.kv != 0 or (g.heads / g.kv) % heads != 0) return null;
++    const text = try source(a, g);
++    defer a.free(text);
++    const lib = M.Library.fromSource(device, text, M.CompileOptions.mlx()) catch return null;
++    defer lib.deinit();
++    return M.Pipeline.init(device, lib, "qwen4_attn_parts_heads", false) catch null;
++}
++
++test "verify attention parts carry the geometry and group the heads" {
++    const g: qsa.Geometry = .{ .heads = 16, .kv = 2, .index_heads = 4, .index_dim = 128, .rotary = 64, .ratio = 4, .top = 512 };
++    const text = try source(std.testing.allocator, g);
++    defer std.testing.allocator.free(text);
++    try std.testing.expect(std.mem.indexOf(u8, text, "H = 16, KVH = 2, HG = 2;") != null);
++    try std.testing.expect(takes(g, 2) and takes(g, 8) and !takes(g, 1) and !takes(g, 17));
++    try std.testing.expectEqual(@as(usize, 8), groups(g));
++}
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index 79585e7f0..dcac3ba94 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -183,8 +183,8 @@ pub fn Gpu(comptime M: type) type {
+             var a = try Hc32.Kernels(M).args(h.rows, g.c.streams, g.c.hidden, g.c.lowrank, if (inject != null) g.c.streams else 0, eps);
+             a.h_f32 = @intFromBool(h.kind == .f32);
+             a.x_f32 = @intFromBool(mixed.kind == .f32);
+-            // One row only: at four rows the norms each group redoes cost more than the launch they save.
+-            if (!keep_normed and h.rows == 1 and Hc32.Kernels(M).foldable(a)) {
++            // One or two rows: from three the norms each group redoes cost more than the launch they save.
++            if (!keep_normed and h.rows <= Hc32.fold_rows and Hc32.Kernels(M).foldable(a)) {
+                 k.downNormed(try g.encoder(), a, h, n.buffer, down.weight, if (inject) |i| i.weight else null, part, normed);
+                 try g.lap("hc32_down", h.rows, 0, 0);
+                 k.mixNormed(try g.encoder(), a, part, up.weight, h, n.buffer, normed, mixed, injection orelse part);
+@@ -214,8 +214,8 @@ pub fn Gpu(comptime M: type) type {
+         fn mat(m: Model.Matrix) Units.Mat {
+             return .{ .trellis = m.exl3.?.trellis.gpuAddress(), .n = @intCast(m.params.n), .k = @intCast(m.params.k) };
+         }
+-        /// out[:, cols[i] ..] = x through trellis mats[i], every matrix of one input in one fused launch sequence.
+-        pub fn unitsDense(g: *Self, mats: []const Model.Matrix, x: Tensor, plane: Tensor, sums: Tensor, out: Tensor, cols: []const usize) !void {
++        /// out[:, cols[i] ..] = x through trellis mats[i] in one launch sequence; `wb`: rot_out writes the block back.
++        pub fn unitsDense(g: *Self, mats: []const Model.Matrix, x: Tensor, plane: Tensor, sums: Tensor, out: Tensor, cols: []const usize, wb: ?Back) !void {
+             var m: [Units.max_jobs]Units.Mat = undefined;
+             if (mats.len > m.len) return error.Qwen4UnitsShape;
+             for (mats, 0..) |w, i| {
+@@ -226,9 +226,17 @@ pub fn Gpu(comptime M: type) type {
+             const kk: usize = @intCast(mats[0].params.k);
+             if (g.prefill != null and Prefill.takes(x.rows, kk)) {
+                 try g.prefill.?.dense(&g.units.?, try g.encoder(), st, m[0..mats.len], kk, x, plane, sums, out, out.width, cols);
+-            } else try g.units.?.dense(try g.encoder(), st, m[0..mats.len], kk, x, plane, sums, out, out.width, cols);
++                if (wb) |w| try g.hcWriteback32(w[0], out, w[1]);
++            } else try g.units.?.dense(try g.encoder(), st, m[0..mats.len], kk, x, plane, sums, out, out.width, cols, try g.residualBack(x.rows, wb));
+             try g.lap("units_dense", x.rows, @intCast(mats[0].params.n), @intCast(mats[0].params.k));
+         }
++        /// A residual (rows, streams x hidden) and its fp32 injection gates, written back by a block's last launch.
++        pub const Back = struct { Tensor, Tensor };
++        fn residualBack(g: *const Self, rows: usize, wb: ?Back) !?Units.Kernels(M).Wb {
++            const w = wb orelse return null;
++            if (w[0].rows != rows or w[0].width != g.c.streams * g.c.hidden or w[1].kind != .f32) return error.Qwen4HcGeometry;
++            return .{ .h = .{ .buffer = w[0].buffer, .offset = w[0].offset }, .injection = .{ .buffer = w[1].buffer, .offset = w[1].offset }, .args = .{ .streams = @intCast(g.c.streams), .h_f32 = @intFromBool(w[0].kind == .f32) } };
++        }
+         pub fn unitsF16(g: *Self, w: Model.Matrix, x: Tensor, out: Tensor, col: usize) !void {
+             if (w.params.format != .f16) return error.Qwen4UnitsMatrix;
+             try g.units.?.plain(try g.encoder(), w.weight, @intCast(w.params.n), @intCast(w.params.k), x, out, col);
+@@ -248,19 +256,24 @@ pub fn Gpu(comptime M: type) type {
+             try g.units.?.gather(try g.encoder(), table, table_rows, ids, ids_offset, y);
+             try g.lap("mtp_gather", y.rows, 0, 0);
+         }
++        /// Two fp16 matrices of one input (x through a, then b, packed from out's column col) in one launch.
++        pub fn unitsF16Pair(g: *Self, a: Model.Matrix, b: Model.Matrix, x: Tensor, out: Tensor, col: usize) !void {
++            if (a.params.format != .f16 or b.params.format != .f16 or a.params.k != b.params.k) return error.Qwen4UnitsMatrix;
++            try g.units.?.plainPair(try g.encoder(), a.weight, @intCast(a.params.n), b.weight, @intCast(b.params.n), @intCast(a.params.k), x, out, col);
++            try g.lap("units_f16", x.rows, @intCast(a.params.n + b.params.n), @intCast(a.params.k));
++        }
+         pub const UnitsMoe = Units.Kernels(M).Moe;
+         pub const moe_units = Units.moe_units;
+         pub const UnitsView = Units.Kernels(M).T;
+         /// With `wb` (residual, fp32 injection) the combine also writes the block back: h += y injection per stream.
+-        pub fn unitsMoe(g: *Self, layer: usize, m: Model.Moe, x: Tensor, t: UnitsMoe, y: Tensor, wb: ?struct { Tensor, Tensor }) !void {
++        pub fn unitsMoe(g: *Self, layer: usize, m: Model.Moe, x: Tensor, t: UnitsMoe, y: Tensor, wb: ?Back) !void {
+             const st: Stage = .{ .g = g, .rows = x.rows };
+-            if (wb) |w| if (w[0].rows != x.rows or w[0].width != g.c.streams * g.c.hidden or w[1].kind != .f32) return error.Qwen4HcGeometry;
++            const back = try g.residualBack(x.rows, wb);
+             if (g.prefill != null and Prefill.takes(x.rows, g.c.hidden) and Prefill.takes(x.rows, g.c.intermediate)) {
+                 try g.prefill.?.moe(&g.units.?, try g.encoder(), st, layer, m.router.weight, g.c.experts, g.c.top_k, g.c.hidden, g.c.intermediate, x, t, y);
+                 if (wb) |w| try g.hcWriteback32(w[0], y, w[1]);
+                 return;
+             }
+-            const back: ?Units.Kernels(M).Wb = if (wb) |w| .{ .h = .{ .buffer = w[0].buffer, .offset = w[0].offset }, .injection = .{ .buffer = w[1].buffer, .offset = w[1].offset }, .args = .{ .streams = @intCast(g.c.streams), .h_f32 = @intFromBool(w[0].kind == .f32) } } else null;
+             try g.units.?.moe(try g.encoder(), st, layer, m.router.weight, g.c.experts, g.c.top_k, g.c.hidden, g.c.intermediate, x, t, y, back);
+         }
+         pub fn hcWriteback32(g: *Self, h: Tensor, branch: Tensor, injection: Tensor) !void {
+diff --git a/zig/src/families/qwen4/metal_hc32.zig b/zig/src/families/qwen4/metal_hc32.zig
+index 9452ca5d7..3d3438add 100644
+--- a/zig/src/families/qwen4/metal_hc32.zig
++++ b/zig/src/families/qwen4/metal_hc32.zig
+@@ -5,8 +5,12 @@ const source = @embedFile("../../../kernels/metal/qwen4/hc32.metal");
+ pub const Args = extern struct { rows: u32, streams: u32, hidden: u32, low: u32, inject: u32, splits: u32, h_f32: u32, x_f32: u32, eps: f32, per: u32 };
+ /// K slices of the down product; its partial sums are added in slice order.
+ pub const splits = 8;
+-/// Mix outputs a simdgroup from this many rows (one below), so a threadgroup's activations serve 64 outputs.
+-pub const mix_rows = 8;
++/// Mix outputs a simdgroup by rows, the fastest at 80 timed boundaries; the bits never depend on it.
++pub fn mixPer(rows: usize) u32 {
++    return if (rows <= 2) 1 else if (rows <= 5) 2 else if (rows <= 16) 4 else 8;
++}
++/// Boundaries of up to this many rows fold the norm into down and mix (bit for bit the unfolded launches).
++pub const fold_rows = 2;
+ 
+ pub fn Kernels(comptime M: type) type {
+     return struct {
+@@ -35,7 +39,7 @@ pub fn Kernels(comptime M: type) type {
+             const wide = streams * hidden;
+             if (rows == 0 or streams == 0 or streams > 8 or hidden == 0 or hidden > 4096 or hidden % 8 != 0 or low == 0 or low > 512 or low % 256 != 0 or
+                 inject > streams or wide % (splits * 256) != 0) return error.Qwen4HcGeometry;
+-            return .{ .rows = @intCast(rows), .streams = @intCast(streams), .hidden = @intCast(hidden), .low = @intCast(low), .inject = @intCast(inject), .splits = splits, .h_f32 = 0, .x_f32 = 0, .eps = eps, .per = if (rows >= mix_rows) 8 else 1 };
++            return .{ .rows = @intCast(rows), .streams = @intCast(streams), .hidden = @intCast(hidden), .low = @intCast(low), .inject = @intCast(inject), .splits = splits, .h_f32 = 0, .x_f32 = 0, .eps = eps, .per = mixPer(rows) };
+         }
+         fn bind(e: M.ComputeEncoder, t: anytype, i: usize) void {
+             e.setBuffer(t.buffer, t.offset, i);
+diff --git a/zig/src/families/qwen4/metal_prefill.zig b/zig/src/families/qwen4/metal_prefill.zig
+index b372157b8..2d24633e6 100644
+--- a/zig/src/families/qwen4/metal_prefill.zig
++++ b/zig/src/families/qwen4/metal_prefill.zig
+@@ -125,6 +125,7 @@ pub fn Kernels(comptime M: type) type {
+             e.setPipeline(k.pipe(.f16mv));
+             bind1(e, x, 0);
+             e.setBuffer(router, 0, 1);
++            e.setBuffer(router, 0, 4); // q4u_f16mv's second matrix, unread at split 0
+             bind1(e, t.logits, 2);
+             e.setValue(units.VArgs{ .k = @intCast(hidden), .n = @intCast(e1), .rows = @intCast(rows), .x_f32 = f32of(x), .out_f32 = 1, .out_stride = @intCast(e1), .out_col = 0 }, 3);
+             e.dispatchGroups(.{ .width = (e1 + 7) / 8, .height = rows }, .{ .width = 256 });
+diff --git a/zig/src/families/qwen4/metal_units.zig b/zig/src/families/qwen4/metal_units.zig
+index 23712cbf6..377c568b3 100644
+--- a/zig/src/families/qwen4/metal_units.zig
++++ b/zig/src/families/qwen4/metal_units.zig
+@@ -9,7 +9,7 @@ pub const source = @embedFile("../../../kernels/metal/core/exl3_projection.metal
+ pub const Args = extern struct { k: u32, mode: u32, rows: u32, blocks: u32, x_f32: u32, out_f32: u32, out_stride: u32, units: u32 };
+ pub const Job = extern struct { desc: u32, n: u32, x_row: u32, sums_off: u32, out_col: u32, pad: [3]u32 = @splat(0) };
+ pub const Unit = extern struct { desc: u32, count: u32, src_row: u32, x_row: u32, sums_off: u32, n: u32, out_col: u32, pad: u32 };
+-pub const VArgs = extern struct { k: u32, n: u32, rows: u32, x_f32: u32, out_f32: u32, out_stride: u32, out_col: u32, pad: u32 = 0 };
++pub const VArgs = extern struct { k: u32, n: u32, rows: u32, x_f32: u32, out_f32: u32, out_stride: u32, out_col: u32, split: u32 = 0 };
+ pub const TArgs = extern struct { rows: u32, width: u32, x_f32: u32, y_f32: u32, streams: u32 = 1, pad: [3]u32 = @splat(0), eps: f32 = 0 };
+ pub const MArgs = extern struct { experts: u32, topk: u32, pairs: u32, e1: u32, inter: u32, hidden: u32, out_f32: u32, pad: u32 = 0 };
+ pub const WbArgs = extern struct { streams: u32, h_f32: u32 };
+@@ -17,14 +17,21 @@ pub const WbArgs = extern struct { streams: u32, h_f32: u32 };
+ pub const unit_rows = 16;
+ pub const max_jobs = 4;
+ /// Routed layers group their pairs by expert from this many rows a forward; fewer rows keep a unit a pair.
+-pub const group_rows = 2;
++pub const group_rows = 3;
++/// Grouped forwards up to this many rows pick and sort in one launch (q4m_select_group).
++pub const window_rows = 8;
+ /// Entries of a routed layer's unit list a pair: gate and up rot_in, gate, up and down products.
+ pub const moe_units = 5;
+ 
+ pub fn Kernels(comptime M: type) type {
+     return struct {
+         const Self = @This();
+-        const names = [_][:0]const u8{ "q4u_rot_in", "q4u_rot_out", "q4u_mm1", "q4u_mm4", "q4u_mm8", "q4u_mm16", "q4u_f16mv", "q4m_select", "q4m_swiglu_rot", "q4m_combine", "q4u_mm1r", "q4m_group", "q4m_combine_wb", "q4t_rms", "q4t_add", "q4t_gather" };
++        const names = [_][:0]const u8{ "q4u_rot_in", "q4u_rot_out", "q4u_mm1", "q4u_mm4", "q4u_mm8", "q4u_mm16", "q4u_f16mv", "q4m_select", "q4m_swiglu_rot", "q4m_combine", "q4u_mm1r", "q4m_group", "q4m_combine_wb", "q4t_rms", "q4t_add", "q4t_gather", "q4u_rot_out_wb", "q4m_down_glu", "q4m_select_group" };
++        /// A kernel's pipeline index, by name.
++        fn pipe(comptime name: []const u8) usize {
++            for (names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
++            @compileError("no qwen4 units kernel " ++ name);
++        }
+         a: std.mem.Allocator,
+         pipes: [names.len]M.Pipeline = undefined,
+         count: usize = 0,
+@@ -142,8 +149,9 @@ pub fn Kernels(comptime M: type) type {
+             return @intFromBool(t.kind == .f32);
+         }
+ 
+-        /// out[:, cols[i] ..][rows] = x (rows, kk) through trellis mats[i] (n[i] columns); plane and sums are scratch.
+-        pub fn dense(k: *Self, e0: M.ComputeEncoder, stage: anytype, mats: []const Mat, kk: usize, x: anytype, plane: anytype, sums: anytype, out: anytype, out_stride: usize, cols: []const usize) !void {
++        /// out[:, cols[i] ..] = x (rows, kk) through trellis mats[i]; plane, sums scratch; `wb`: rot_out writes back.
++        pub fn dense(k: *Self, e0: M.ComputeEncoder, stage: anytype, mats: []const Mat, kk: usize, x: anytype, plane: anytype, sums: anytype, out: anytype, out_stride: usize, cols: []const usize, wb: ?Wb) !void {
++            if (wb != null and (mats.len != 1 or cols[0] != 0 or mats[0].n != out_stride)) return error.Qwen4UnitsShape;
+             if (mats.len == 0 or mats.len > max_jobs or mats.len != cols.len or kk % 128 != 0 or x.width != kk) return error.Qwen4UnitsShape;
+             var e = e0;
+             const rows = x.rows;
+@@ -188,26 +196,37 @@ pub fn Kernels(comptime M: type) type {
+             e.barrier();
+             e = try stage.next(e, "dense_mm");
+             k.declare(e);
+-            e.setPipeline(k.pipes[1]);
++            e.setPipeline(k.pipes[if (wb != null) 16 else 1]);
+             bind1(e, sums, 0);
+             e.setBuffer(k.dense_table.?, 0, 1);
+             bind1(e, out, 2);
+             e.setValue(a, 3);
+             e.setBytes(job_bytes, 4);
+             bind1(e, plane, 5);
++            if (wb) |w| {
++                bind1(e, w.h, 6);
++                bind1(e, w.injection, 7);
++                e.setValue(w.args, 8);
++            }
+             e.dispatchGroups(.{ .width = widest / 128, .height = height, .depth = units }, .{ .width = 32 });
+             e.barrier();
+         }
+ 
+         /// out[:, col .. col + n] = x . W for a plain fp16 W (n, k).
+         pub fn plain(k: *Self, e: M.ComputeEncoder, w: M.Buffer, n: usize, kk: usize, x: anytype, out: anytype, col: usize) !void {
+-            if (x.width != kk or kk % 256 != 0 or out.rows != x.rows or col + n > out.width) return error.Qwen4UnitsShape;
++            return k.plainPair(e, w, n, null, 0, kk, x, out, col);
++        }
++        /// x through fp16 w (n rows) and, when given, w2 (n2 rows) packed after it, in one launch.
++        pub fn plainPair(k: *Self, e: M.ComputeEncoder, w: M.Buffer, n: usize, w2: ?M.Buffer, n2: usize, kk: usize, x: anytype, out: anytype, col: usize) !void {
++            const all = n + n2;
++            if (x.width != kk or kk % 256 != 0 or out.rows != x.rows or col + all > out.width) return error.Qwen4UnitsShape;
+             e.setPipeline(k.pipes[6]);
+             bind1(e, x, 0);
+             e.setBuffer(w, 0, 1);
+             bind1(e, out, 2);
+-            e.setValue(VArgs{ .k = @intCast(kk), .n = @intCast(n), .rows = @intCast(x.rows), .x_f32 = f32of(x), .out_f32 = f32of(out), .out_stride = @intCast(out.width), .out_col = @intCast(col) }, 3);
+-            e.dispatchGroups(.{ .width = (n + 7) / 8, .height = x.rows }, .{ .width = 256 });
++            e.setValue(VArgs{ .k = @intCast(kk), .n = @intCast(all), .rows = @intCast(x.rows), .x_f32 = f32of(x), .out_f32 = f32of(out), .out_stride = @intCast(out.width), .out_col = @intCast(col), .split = if (w2 != null) @intCast(n) else 0 }, 3);
++            e.setBuffer(w2 orelse w, 0, 4);
++            e.dispatchGroups(.{ .width = (all + 7) / 8, .height = x.rows }, .{ .width = 256 });
+             e.barrier();
+         }
+ 
+@@ -266,19 +285,35 @@ pub fn Kernels(comptime M: type) type {
+             e = try stage.next(e, "moe_router");
+             k.declare(e);
+             const ma: MArgs = .{ .experts = @intCast(experts), .topk = @intCast(topk), .pairs = @intCast(pairs), .e1 = @intCast(e1), .inter = @intCast(inter), .hidden = @intCast(hidden), .out_f32 = f32of(y) };
+-            e.setPipeline(k.pipes[7]);
+-            bind1(e, t.logits, 0);
+-            bind1(e, t.picks, 1);
+-            bind1(e, t.weights, 2);
+-            bind1(e, t.units, 3);
+-            e.setValue(ma, 4);
+-            bind1(e, t.order, 5);
+-            e.dispatchGroups(.{ .width = rows }, .{ .width = 32 });
+-            e.barrier();
+-            e = try stage.next(e, "moe_select");
+-            k.declare(e);
+             const grouped = rows >= group_rows;
+-            if (grouped) {
++            // A verify window picks and sorts in one launch.
++            const window = grouped and rows <= window_rows and experts <= 256 and topk < 16;
++            if (window) {
++                e.setPipeline(k.pipes[comptime pipe("q4m_select_group")]);
++                bind1(e, t.logits, 0);
++                bind1(e, t.picks, 1);
++                bind1(e, t.weights, 2);
++                bind1(e, t.units, 3);
++                e.setValue(ma, 4);
++                bind1(e, t.order, 5);
++                e.dispatchGroups(.{ .width = 1 }, .{ .width = 1024 });
++                e.barrier();
++                e = try stage.next(e, "moe_select");
++                k.declare(e);
++            } else {
++                e.setPipeline(k.pipes[7]);
++                bind1(e, t.logits, 0);
++                bind1(e, t.picks, 1);
++                bind1(e, t.weights, 2);
++                bind1(e, t.units, 3);
++                e.setValue(ma, 4);
++                bind1(e, t.order, 5);
++                e.dispatchGroups(.{ .width = rows }, .{ .width = 32 });
++                e.barrier();
++                e = try stage.next(e, "moe_select");
++                k.declare(e);
++            }
++            if (grouped and !window) {
+                 e.setPipeline(k.pipes[11]);
+                 bind1(e, t.picks, 0);
+                 bind1(e, t.order, 1);
+@@ -323,25 +358,35 @@ pub fn Kernels(comptime M: type) type {
+             e.barrier();
+             e = try stage.next(e, "moe_gate_up");
+             k.declare(e);
+-            e.setPipeline(k.pipes[8]);
+-            bind1(e, t.sums_gu, 0);
+-            e.setBuffer(table, 0, 1);
+-            bind1(e, t.picks, 2);
+-            bind1(e, t.plane_d, 3);
+-            e.setValue(ma, 4);
+-            bind1(e, t.order, 5);
+-            e.dispatchGroups(.{ .width = inter / 128, .height = pairs }, .{ .width = 32 });
+-            e.barrier();
+-            e = try stage.next(e, "moe_swiglu");
+-            k.declare(e);
+             a.k = @intCast(inter);
+             a.units = @intCast(pairs);
+-            e.setPipeline(k.pipes[mm(width)]);
+-            bind1(e, t.plane_d, 0);
+-            e.setBuffer(table, 0, 1);
+-            bind1(e, t.sums_d, 2);
+-            e.setValue(a, 3);
+-            e.setBytes(std.mem.asBytes(&none), 4);
++            // Single pairs build the down input inside the down product (q4m_down_glu); grouped rows take the plane.
++            if (grouped or inter > 2048) {
++                e.setPipeline(k.pipes[8]);
++                bind1(e, t.sums_gu, 0);
++                e.setBuffer(table, 0, 1);
++                bind1(e, t.picks, 2);
++                bind1(e, t.plane_d, 3);
++                e.setValue(ma, 4);
++                bind1(e, t.order, 5);
++                e.dispatchGroups(.{ .width = inter / 128, .height = pairs }, .{ .width = 32 });
++                e.barrier();
++                e = try stage.next(e, "moe_swiglu");
++                k.declare(e);
++                e.setPipeline(k.pipes[mm(width)]);
++                bind1(e, t.plane_d, 0);
++                e.setBuffer(table, 0, 1);
++                bind1(e, t.sums_d, 2);
++                e.setValue(a, 3);
++                e.setBytes(std.mem.asBytes(&none), 4);
++            } else {
++                e.setPipeline(k.pipes[17]);
++                bind1(e, t.sums_gu, 0);
++                e.setBuffer(table, 0, 1);
++                bind1(e, t.sums_d, 2);
++                e.setValue(a, 3);
++                e.setValue(ma, 4);
++            }
+             bind1(e, list(t.units, 4 * pairs), 5);
+             e.dispatchGroups(.{ .width = hidden / 32, .height = pairs }, .{ .width = 256 });
+             e.barrier();
+diff --git a/zig/src/families/qwen4/source_test.zig b/zig/src/families/qwen4/source_test.zig
+index 567f548b7..79c32e056 100644
+--- a/zig/src/families/qwen4/source_test.zig
++++ b/zig/src/families/qwen4/source_test.zig
+@@ -286,5 +286,5 @@ test "Qwen4 EXL3 resource sources: every registered hc32 and unit launch names a
+         if (record.reserved > 0) try std.testing.expect(std.mem.indexOf(u8, text, try std.fmt.bufPrint(&buf, "max_total_threads_per_threadgroup({d})", .{record.reserved})) != null);
+         seen += 1;
+     };
+-    try std.testing.expectEqual(@as(usize, 19), seen);
++    try std.testing.expectEqual(@as(usize, 21), seen);
+ }
+diff --git a/zig/src/families/qwen4/state.zig b/zig/src/families/qwen4/state.zig
+index bcda9cc6c..0df2c6367 100644
+--- a/zig/src/families/qwen4/state.zig
++++ b/zig/src/families/qwen4/state.zig
+@@ -1,4 +1,4 @@
+-//! One stream owns its KV prefix and recurrent frames; queue-ordered copies commit exactly the accepted row.
++//! One stream owns its KV prefix and recurrent frames; forwards only read the current one, a copy commits the kept row.
+ const std = @import("std");
+ const cfg = @import("config.zig");
+ const layout_ = @import("state_layout.zig");
+@@ -64,18 +64,15 @@ pub fn State(comptime B: type) type {
+             return s.tokens[0..s.pos];
+         }
+         fn frame(s: *const Self, slot: usize, range: layout_.Range) !View {
+-            if (slot > s.window + 1 or range.offset > s.layout.state_bytes or range.bytes > s.layout.state_bytes - range.offset) return error.Qwen4StateRange;
++            if (slot > s.window or range.offset > s.layout.state_bytes or range.bytes > s.layout.state_bytes - range.offset) return error.Qwen4StateRange;
+             return .{ .buffer = s.buffer, .offset = s.layout.kv_bytes + slot * s.layout.state_bytes + range.offset, .len = range.bytes };
+         }
+         pub fn current(s: *const Self, range: layout_.Range) !View {
+             return s.frame(0, range);
+         }
+-        pub fn base(s: *const Self, range: layout_.Range) !View {
+-            return s.frame(1, range);
+-        }
+         /// Row r's frame; a forward past the window reuses frames, so only its last half-window piece pair is whole.
+         fn rowFrame(s: *const Self, index: usize) usize {
+-            return 2 + index % s.window;
++            return 1 + index % s.window;
+         }
+         pub fn row(s: *const Self, index: usize, range: layout_.Range) !View {
+             if ((s.phase != .working and s.phase != .verified) or index >= s.rows) return error.Qwen4StateRow;
+@@ -107,9 +104,6 @@ pub fn State(comptime B: type) type {
+         }
+         pub fn begin(s: *Self, rows: usize) !void {
+             try s.canBegin(rows);
+-            s.base_valid = false;
+-            s.poison();
+-            try s.backend.copy(s.buffer, s.layout.kv_bytes + s.layout.state_bytes, s.buffer, s.layout.kv_bytes, s.layout.state_bytes);
+             s.base_pos = s.pos;
+             s.rows = rows;
+             s.base_valid = true;
+@@ -134,22 +128,22 @@ pub fn State(comptime B: type) type {
+             s.pos = s.base_pos + tokens.len;
+             s.phase = .verified;
+         }
+-        /// The shared lane verifier passes a prefix count; no discarded row's recurrent state is replayed or reused.
++        /// The lane verifier passes a prefix count; no discarded row's state is replayed or reused.
+         pub fn keep(s: *Self, count: usize) !void {
+             if (s.phase != .verified or count > s.rows or (s.rows > s.window and count != 0 and count != s.rows)) return error.Qwen4StatePhase;
+-            const source = if (count == 0) @as(usize, 1) else s.rowFrame(count - 1);
+             s.poison();
+-            try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + source * s.layout.state_bytes, s.layout.state_bytes);
++            if (count > 0) {
++                s.base_valid = false; // a failed copy may leave the current frame half written
++                try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + s.rowFrame(count - 1) * s.layout.state_bytes, s.layout.state_bytes);
++            }
+             s.pos = s.base_pos + count;
+             s.rows = 0;
+             s.base_valid = false;
+             s.phase = .ready;
+         }
+-        /// An interrupted forward rolls back to its untouched base; a failed base copy requires reset instead.
++        /// An interrupted forward leaves the current frame as it was; a failed keep copy requires reset instead.
+         pub fn abort(s: *Self) !void {
+             if (!s.base_valid) return error.Qwen4StateMissingBase;
+-            s.poison();
+-            try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + s.layout.state_bytes, s.layout.state_bytes);
+             s.pos = s.base_pos;
+             s.rows = 0;
+             s.base_valid = false;
+diff --git a/zig/src/families/qwen4/state_layout.zig b/zig/src/families/qwen4/state_layout.zig
+index 1a2d9a8a2..607ce0668 100644
+--- a/zig/src/families/qwen4/state_layout.zig
++++ b/zig/src/families/qwen4/state_layout.zig
+@@ -81,7 +81,7 @@ pub const Layout = struct {
+     }
+     pub fn deviceBytes(l: Layout, window: usize) !usize {
+         if (window == 0 or window > 128) return error.Qwen4Window;
+-        // One mutable frame and base/row snapshots. KV storage is shared only inside this stream.
+-        return std.math.add(usize, l.kv_bytes, try std.math.mul(usize, window + 2, l.state_bytes));
++        // One current frame and row snapshots. KV storage is shared only inside this stream.
++        return std.math.add(usize, l.kv_bytes, try std.math.mul(usize, window + 1, l.state_bytes));
+     }
+ };
+diff --git a/zig/src/families/qwen4/state_layout_test.zig b/zig/src/families/qwen4/state_layout_test.zig
+index 13d16fbde..2e832045a 100644
+--- a/zig/src/families/qwen4/state_layout_test.zig
++++ b/zig/src/families/qwen4/state_layout_test.zig
+@@ -13,7 +13,7 @@ test "Qwen4 state layout: every persistent component and speculative row is coun
+     try std.testing.expectEqual(@as(usize, 0), l.layers[0].key.bytes);
+     try std.testing.expectEqual(@as(usize, 0), l.layers[1].conv.bytes);
+     try std.testing.expectEqual(@as(usize, 512), l.layers[1].key.bytes);
+-    try std.testing.expectEqual(l.kv_bytes + 6 * l.state_bytes, try l.deviceBytes(4));
++    try std.testing.expectEqual(l.kv_bytes + 5 * l.state_bytes, try l.deviceBytes(4));
+     for (0..32) |at| {
+         const before = try l.savedBytes(&c, at);
+         const after = try l.savedBytes(&c, at + 1);
+diff --git a/zig/src/families/qwen4/state_test.zig b/zig/src/families/qwen4/state_test.zig
+index 5dd49875d..d4519ac2c 100644
+--- a/zig/src/families/qwen4/state_test.zig
++++ b/zig/src/families/qwen4/state_test.zig
+@@ -96,17 +96,16 @@ test "Qwen4 frames: missing rows, cancellation, phase, capacity and failed drain
+     try s.abort();
+     try stateIs(&s, 0);
+     b.fail_copy = true;
+-    try std.testing.expectError(error.PlantedCopy, s.begin(1));
+-    try std.testing.expectError(error.Qwen4StateMissingBase, s.abort());
+-    b.fail_copy = false;
+-    try s.reset();
++    try s.begin(1); // a forward copies no frame, nor does keeping none of its rows
++    try complete(&s, &.{7});
++    try s.keep(0);
+     try s.begin(1);
+     try complete(&s, &.{7});
+-    b.fail_copy = true;
+     try std.testing.expectError(error.PlantedCopy, s.keep(1));
+     try std.testing.expectError(error.Qwen4StatePhase, s.begin(1));
++    try std.testing.expectError(error.Qwen4StateMissingBase, s.abort());
+     b.fail_copy = false;
+-    try s.abort();
++    try s.reset();
+     try stateIs(&s, 0);
+     b.fail_drain = true;
+     try std.testing.expectError(error.PlantedDrain, s.close());
+diff --git a/zig/src/native/qwen4_dflash2.zig b/zig/src/native/qwen4_dflash2.zig
+index 25a109148..25ca16cbd 100644
+--- a/zig/src/native/qwen4_dflash2.zig
++++ b/zig/src/native/qwen4_dflash2.zig
+@@ -46,7 +46,7 @@ const Units = struct {
+                 const yv: View = .{ .buffer = y, .offset = y_off, .rows = rows, .width = n, .kind = .bf16 };
+                 const pv: View = .{ .buffer = u.plane, .rows = rows, .width = k / 2, .kind = .f32 };
+                 const sv: View = .{ .buffer = u.sums, .rows = rows, .width = n, .kind = .f32 };
+-                try ks.dense(e, Stage{}, &mats, k, xv, pv, sv, yv, n, &.{0});
++                try ks.dense(e, Stage{}, &mats, k, xv, pv, sv, yv, n, &.{0}, null);
+             }
+         };
+         return .{ .ptr = kernels, .trellis = trellis, .plane = plane, .sums = sums, .run = Run.run };
+diff --git a/zig/tests/qwen4/metal_attention_launch_test.zig b/zig/tests/qwen4/metal_attention_launch_test.zig
+index a3c1b27e0..2b54afe96 100644
+--- a/zig/tests/qwen4/metal_attention_launch_test.zig
++++ b/zig/tests/qwen4/metal_attention_launch_test.zig
+@@ -51,6 +51,7 @@ const R = struct {
+     pub var saw_parts = false;
+     pub const Library = struct {
+         pub fn fromSource(_: Device, text: []const u8, _: CompileOptions) !Library {
++            if (std.mem.indexOf(u8, text, "qwen4_attn_parts_heads") != null) return error.Unsupported; // verify parts stay off here
+             std.debug.assert(std.mem.indexOf(u8, text, "constexpr int NKV = 4;") != null);
+             return .{};
+         }
+diff --git a/zig/tests/qwen4/numeric_mixers.zig b/zig/tests/qwen4/numeric_mixers.zig
+index 334212664..96ea12e62 100644
+--- a/zig/tests/qwen4/numeric_mixers.zig
++++ b/zig/tests/qwen4/numeric_mixers.zig
+@@ -8,8 +8,9 @@ extern fn tf_q4_node_attention([*]const u16, [*]const u16, [*]const u16, [*]cons
+ pub fn delta(g: *n.G, w: n.Model.Linear, state: anytype, layer: usize, x: n.Tensor, y: n.Tensor) !void {
+     const c = g.c;
+     const l = state.layout.layers[layer];
+-    const conv = n.view(u16, try state.current(l.conv));
+-    const recurrent = n.view(f32, try state.current(l.recurrent));
++    // a forward only reads the current frame: the rows advance copies of it
++    const conv = try g.a.dupe(u16, n.view(u16, try state.current(l.conv)));
++    const recurrent = try g.a.dupe(f32, n.view(f32, try state.current(l.recurrent)));
+     const cw = n.vector(w.conv);
+     const nw = n.vector(w.norm.buffer);
+     const alog = n.vector(w.alog);
+diff --git a/zig/tests/qwen4/numeric_ple.zig b/zig/tests/qwen4/numeric_ple.zig
+index a8696567c..86963a245 100644
+--- a/zig/tests/qwen4/numeric_ple.zig
++++ b/zig/tests/qwen4/numeric_ple.zig
+@@ -5,7 +5,7 @@ const m = @import("math.zig");
+ pub fn apply(g: *n.G, w: n.Model.Ple, state: anytype, layer: usize, projections: n.Tensor, h: n.Tensor, gated: n.Tensor, normed: n.Tensor) !void {
+     const c = g.c;
+     const range = state.layout.layers[layer].ple;
+-    const tail = n.view(u16, try state.current(range));
++    const tail = try g.a.dupe(u16, n.view(u16, try state.current(range))); // the current frame is only read
+     for (0..h.rows) |r| {
+         const p = n.row(projections, r);
+         const key = try n.norm(g, w.key_norm, p[0..c.wide()], c.hidden, c.eps);

@@ -365,7 +365,7 @@ def finish(args, tool, report, w, bench=None):
     doc = {"passed": report.passed(), "steps": report.steps, "bench": bench, "chip": chip, "memory_bytes": memsize,
            "macos": platform.mac_ver()[0], "pins_sha256": sha256(mac.PINS),
            "native_sha256": sha256(w.opts.native_bin) if os.path.isfile(w.opts.native_bin) else None,
-           "upstream_commit": pins["upstream"]["commit"], "patched_head": pins["tensorfold"]["patched_head"],
+           "upstream_commit": pins["upstream"]["commit"], "patched_head": pins.get("engine_patches", {}).get("head", pins["tensorfold"]["patched_head"]),
            "checkpoint_revision": pins["checkpoint"]["revision"],
            "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     with open(os.path.join(args.out, "report.json"), "w") as f:

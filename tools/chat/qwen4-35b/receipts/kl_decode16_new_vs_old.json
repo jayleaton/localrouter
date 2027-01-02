@@ -1,0 +1,19 @@
+{
+  "backend": "metal",
+  "estimator": "topk_truncated_kl_approx",
+  "eval_start": 0,
+  "fallback_policy": "cand_min_log_prob_minus_2",
+  "mean_kl": 5.969223805975328e-10,
+  "missing_support_count": 0,
+  "missing_support_rows": 0,
+  "mode": "decode16",
+  "model_id": "qwen4-35b-a3b-metal",
+  "p95_kl": 0.0,
+  "p99_kl": 1.054993584946216e-8,
+  "peak_kl": 6.43086371332629e-8,
+  "prompt_tokens": 128,
+  "ref_support_entries": 8192,
+  "tokens_compared": 128,
+  "top1_match_rate": 1.0,
+  "top_k": 64
+}

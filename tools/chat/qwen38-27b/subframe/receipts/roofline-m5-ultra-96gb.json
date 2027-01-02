@@ -1,0 +1,29 @@
+{
+ "kind": "roofline",
+ "mock": false,
+ "measured_at": "2027-01-01",
+ "ceilings": {
+  "dram_gbps": 1043.3,
+  "bf16_tflops": 98.8,
+  "fp4_tflops": 98.3,
+  "fp8_tflops": 103.5
+ },
+ "probe": {
+  "backend": "metal",
+  "device": 0,
+  "gpu_sku": "Apple M5 Ultra",
+  "method": "Metal 4 MPP matmul2d (4096^3, median of 12 timed runs) + stream_read_wide 512 MiB",
+  "dram_read_gbps": 1043.3,
+  "dram_copy_gbps": 1095.7,
+  "fp16_tflops": 100.4,
+  "bf16_tflops": 98.8,
+  "int8_tflops": 186.4,
+  "fp4_tflops": 98.3,
+  "fp4_float_tflops": 92.8,
+  "fp4w_tflops": 99.5,
+  "fp8_tflops": 103.5,
+  "simdgroup_mma_bf16_tflops": 16.8,
+  "recommended_max_working_set_bytes": 83494174720,
+  "unified_memory_bytes": 103079215104
+ }
+}

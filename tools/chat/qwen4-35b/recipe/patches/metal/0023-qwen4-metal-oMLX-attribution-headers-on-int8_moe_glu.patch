@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:00:00 +0700
+Subject: [PATCH 23/23] qwen4 metal: oMLX attribution headers on int8_moe_glue
+ and exl3_units_fused
+
+Comment-only Apache-2.0 headers matching the existing oMLX headers in
+int8_dense, int8_moe and attn_tile. No code changes.
+---
+ zig/kernels/metal/qwen4/exl3_units_fused.metal | 2 ++
+ zig/kernels/metal/qwen4/int8_moe_glue.metal    | 2 ++
+ 2 files changed, 4 insertions(+)
+
+diff --git a/zig/kernels/metal/qwen4/exl3_units_fused.metal b/zig/kernels/metal/qwen4/exl3_units_fused.metal
+index e2d9abac4..ca8208da6 100644
+--- a/zig/kernels/metal/qwen4/exl3_units_fused.metal
++++ b/zig/kernels/metal/qwen4/exl3_units_fused.metal
+@@ -1,5 +1,7 @@
+ // One-row launches whose last group (device fence, counter) runs the follower launch's own body on their output.
+ 
++// Adapted from oMLX (jundot/omlx@318f6c6), Copyright oMLX contributors, Apache-2.0; modified.
++
+ // True in the last of `expect` groups to arrive at counter c (every thread of the group alike).
+ inline bool q4f_last(device atomic_uint* c, uint expect, uint t, threadgroup uint* flag) {
+   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+diff --git a/zig/kernels/metal/qwen4/int8_moe_glue.metal b/zig/kernels/metal/qwen4/int8_moe_glue.metal
+index c9526c572..f29bf1316 100644
+--- a/zig/kernels/metal/qwen4/int8_moe_glue.metal
++++ b/zig/kernels/metal/qwen4/int8_moe_glue.metal
+@@ -1,5 +1,7 @@
+ // Qwen4 Metal 4 NAX int8 MoE glue (after int8_moe.metal): select, LPT group, contiguous-H128 rot_gu, swiglu, combine.
+ 
++// Adapted from oMLX (jundot/omlx@318f6c6), Copyright oMLX contributors, Apache-2.0; modified.
++
+ // Bit-exact contiguous 4-element Walsh-Hadamard H_128 (lane l holds [4l..4l+3], b0..b6 order == tf_exl3_hadamard).
+ inline void q4im_had128(thread float (&v)[4], uint lane) {
+   const float a = v[0], b = v[1], c = v[2], d = v[3];

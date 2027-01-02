@@ -4,10 +4,10 @@
     {
       "id": "knowline-4b",
       "kind": "decision",
-      "name": "KnowLine-4B Gen5.5 (typed decisions, System One shape; bf16, MLX on Metal)",
+      "name": "KnowLine-4B Gen5.5 (typed decisions, System One shape; bf16, SubFrame Metal Zig core)",
       "engine": "openai_server",
-      "weights": "/Users/me/jarvis/models/decide/knowline-4b-gen5.5",
-      "resident_bytes": 10724056240,
+      "weights": "/path/to/models/decide/knowline-4b-gen5.5",
+      "resident_bytes": 10151058272,
       "working_bytes": 0,
       "keep_loaded": false,
       "spare_room_only": true,
@@ -17,12 +17,13 @@
       "generate_timeout_s": 60,
       "license": {"name": "Apache-2.0", "url": "https://huggingface.co/PelaAI/KnowLine-4B-Gen5.5", "commercial": true},
       "options": {
-        "server": ["/Users/me/jarvis/venvs/decide-mlx/bin/python", "-I",
-                   "/Users/me/localrouter/tools/decide/knowline/macos/serve_mlx.py", "{weights}",
+        "server": ["/path/to/venv/bin/python", "-I",
+                   "/path/to/localrouter/tools/decide/knowline/macos/subframe/serve_systemone.py", "{weights}",
+                   "--core", "/path/to/localrouter/tools/decide/knowline/macos/subframe/zig-out/lib/libknowline_core.dylib",
                    "--port", "{port}", "--served-model-name", "{id}"],
         "env": {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
         "health": "/health",
-        "memory": "measured on an M5 Ultra (96 GiB), ../README.md#macos: 8.45 GiB loaded, 9.74 GiB peak over the corpus, 9.70 GiB on the longest prompt (5,990 tokens); booked peak + 256 MiB"
+        "memory": "measured on an M5 Ultra (96 GiB), subframe/README.md: 9.10 GiB loaded, 9.20 GiB peak over the corpus; booked peak + 256 MiB"
       }
     }
   ]

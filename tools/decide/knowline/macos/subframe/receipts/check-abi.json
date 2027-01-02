@@ -1,0 +1,41 @@
+{
+  "abi_version": "1.0",
+  "backend": "metal",
+  "capabilities": {
+    "architecture": "qwen3_5",
+    "backend": "metal",
+    "capabilities": [
+      "logits_topk",
+      "batched_prefill",
+      "deterministic",
+      "recurrent_ssm",
+      "conv_ring"
+    ],
+    "extensions": [
+      "subframe.warmup.v1",
+      "knowline.systemone.v1"
+    ],
+    "hidden_size": 2560,
+    "lang": "zig",
+    "layers": 32,
+    "model_id": "knowline-4b",
+    "vocab_size": 248320
+  },
+  "checks": [
+    "vtable",
+    "probe_caps",
+    "create_and_load",
+    "describe_and_json",
+    "slot_lifecycle",
+    "prefill_decode_verify",
+    "step_buffer_and_geometry",
+    "unknown_step_flag_rejection",
+    "batch_commit_preflight_atomicity",
+    "logits_topk"
+  ],
+  "core": "zig-out/lib/libknowline_core.dylib",
+  "max_batch_slots": 4,
+  "model_id": "knowline-4b",
+  "status": "ok",
+  "vocab_size": 248320
+}

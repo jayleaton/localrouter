@@ -1,0 +1,20 @@
+[project]
+name = "muse-glimmer-30b-metal"
+language = "zig"
+backend = "metal"
+
+[core]
+library = "zig-out/lib/libmuse_glimmer_30b_metal.dylib"
+model = "mock/weights"
+model_name = "muse-glimmer-1.5-30b-nvfp4-metal"
+device = 0
+spec_mode = "off"
+drafter = "none"
+
+[serve]
+host = "127.0.0.1"
+port = 19180
+max_batch_size = 8
+max_context_tokens = 65536
+allow_reload = false
+prefill_chunk_cold = 2048

@@ -1,0 +1,40 @@
+diff --git a/zig/src/families/inkling2/metal/dflash2.zig b/zig/src/families/inkling2/metal/dflash2.zig
+index 66d1b5d..9ef5706 100644
+--- a/zig/src/families/inkling2/metal/dflash2.zig
++++ b/zig/src/families/inkling2/metal/dflash2.zig
+@@ -228,6 +228,35 @@ pub const Drafter = struct {
+         return .{ .kind = "DFlash2", .ptr = d, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn } };
+     }
+ 
++    /// Copy a stream's drafter KV state into another stream (prefix-cache clone).
++    pub fn cloneStream(d: *Drafter, src: *Stream, dst: *Stream, prefix_tokens: u32) !void {
++        try d.settle();
++        if (d.contexts.getPtr(dst) == null) {
++            var lane = try Lane.init(d.target.device);
++            errdefer lane.deinit();
++            try d.contexts.put(d.gpa, dst, lane);
++        }
++        const src_lane = d.contexts.getPtr(src) orelse return error.DraftStreamUnknown;
++        const dst_lane = d.contexts.getPtr(dst).?;
++        if (src_lane.end < prefix_tokens) return error.DraftContextGap;
++        const pool = mtl.objc.Pool.push();
++        defer pool.pop();
++        const cb = d.target.queue.commandBuffer();
++        const e = cb.blit();
++        const bytes = w.ring_size * w.kv_width * 2;
++        for (0..w.layers_n) |i| {
++            e.copy(src_lane.k[i], 0, dst_lane.k[i], 0, bytes);
++            e.copy(src_lane.v[i], 0, dst_lane.v[i], 0, bytes);
++        }
++        e.end();
++        cb.commit();
++        try failed(cb, "clone");
++        dst_lane.from = src_lane.from;
++        dst_lane.end = src_lane.end;
++        dst_lane.held = src_lane.held;
++        dst_lane.held_len = src_lane.held_len;
++    }
++
+     fn cast(ptr: *anyopaque) *Drafter {
+         return @ptrCast(@alignCast(ptr));
+     }

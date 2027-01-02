@@ -1,0 +1,8 @@
+{
+ "device": "Apple M5 Ultra",
+ "dram_gbps": 373.6,
+ "l2_gbps": 46854.1,
+ "dram_gpu_ms": 2.874,
+ "l2_gpu_ms": 0.023,
+ "max_working_set": 83494174720
+}

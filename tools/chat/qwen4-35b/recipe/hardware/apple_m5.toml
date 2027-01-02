@@ -1,0 +1,18 @@
+# Apple M5 family (Metal, unified memory): single rank.
+[chip]
+arch = "apple"
+gpu = "apple_m5"
+ranks = 1
+sku = "Apple M5"
+unified = true
+
+[comm]
+transport = "none"
+
+[memory]
+floor_gib = 4.0
+gate_gib = "by-recipe"
+drop_caches = false
+
+[bench]
+note = "unified memory size and bandwidth tier vary across base, Pro, Max, and Ultra: measure each chip directly"

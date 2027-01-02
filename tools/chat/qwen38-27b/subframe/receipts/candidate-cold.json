@@ -1,0 +1,24 @@
+{
+ "label": "candidate-cold",
+ "cmd": [
+  "$HOME/subframe-localrouter/subframe/target/release/subframe",
+  "serve",
+  "--manifest",
+  "$LANE/memsweep/b8c56.toml",
+  "--host",
+  "127.0.0.1",
+  "--port",
+  "19130"
+ ],
+ "error": null,
+ "load_s": 5.222,
+ "footprint_loaded": 18505431056,
+ "prompt_tokens": 40,
+ "completion_tokens": 1,
+ "wall_s": 0.419,
+ "footprint_end": 37526108416,
+ "footprint_peak_sampled": 18505431056,
+ "footprint_peak": 37526108416,
+ "footprint_loaded_gib": 17.23,
+ "footprint_peak_gib": 34.95
+}

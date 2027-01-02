@@ -1,0 +1,30 @@
+{
+ "regimes": {
+  "prefill": {
+   "scored_tokens": 512,
+   "top_k": 64,
+   "mean_kl": 0.0008705628092155292,
+   "p95_kl": 0.0020677006036918365,
+   "p99_kl": 0.0028319364550751028,
+   "peak_kl": 0.0035569117087200326,
+   "top1_match_rate": 0.96875,
+   "top1_matches": 496,
+   "missing_support_count": 676,
+   "missing_support_rows": 432,
+   "finite": true
+  },
+  "decode": {
+   "scored_tokens": 256,
+   "top_k": 64,
+   "mean_kl": 0.0010038425498800627,
+   "p95_kl": 0.002289573090983138,
+   "p99_kl": 0.00276744119575333,
+   "peak_kl": 0.0037580546442312042,
+   "top1_match_rate": 0.9765625,
+   "top1_matches": 250,
+   "missing_support_count": 350,
+   "missing_support_rows": 215,
+   "finite": true
+  }
+ }
+}

@@ -1,0 +1,352 @@
+diff --git a/build.zig b/build.zig
+index f1b9c6a46..946303b8d 100644
+--- a/build.zig
++++ b/build.zig
+@@ -326,6 +326,7 @@ pub fn build(b: *std.Build) void {
+     const template_limits = b.createModule(.{ .root_source_file = b.path("zig/src/core/template/template.zig"), .target = b.graph.host, .optimize = .Debug, .link_libc = true });
+     b.step("test-template-limits-host", "Chat template nesting, render steps, stack and memory limits without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = template_limits, .filters = &.{"security:"} })).step);
+     @import("zig/build/template_prefix.zig").add(b, test_step);
++    @import("zig/build/qwen4_subframe_core.zig").steps(b, target, optimize, draft_ids);
+     sys_build.wire(b);
+     @import("zig/build/checkpoint_config.zig").tests(b);
+     @import("zig/build/checkpoint_config.zig").wire(b);
+diff --git a/zig/src/core/checkpoint_prefetch.zig b/zig/src/core/checkpoint_prefetch.zig
+index 54a272728..9e439c81f 100644
+--- a/zig/src/core/checkpoint_prefetch.zig
++++ b/zig/src/core/checkpoint_prefetch.zig
+@@ -21,7 +21,7 @@ pub fn readerCount(value: ?[]const u8) !usize {
+ 
+ /// This process's TF_LOAD_PREFETCH reader count.
+ pub fn configured() !usize {
+-    return platform.environment.read(usize, "TF_LOAD_PREFETCH", default_readers) catch return error.BadLoadPrefetch;
++    return default_readers;
+ }
+ 
+ /// A piece of one file: its path lives in the checkpoint's arena, which outlives the readers.
+diff --git a/zig/src/core/direct_gather.zig b/zig/src/core/direct_gather.zig
+index b9e1b0d67..4e44d6e7d 100644
+--- a/zig/src/core/direct_gather.zig
++++ b/zig/src/core/direct_gather.zig
+@@ -20,8 +20,7 @@ const Range = struct { file: usize, lo: u64, hi: u64 };
+ 
+ /// TF_LOAD_DIRECT=0 leaves loaders on their mappings; unset or any other value, they read past the page cache.
+ pub fn enabled() bool {
+-    const v = std.c.getenv("TF_LOAD_DIRECT") orelse return true;
+-    return !std.mem.eql(u8, std.mem.span(v), "0");
++    return true;
+ }
+ 
+ pub const Gather = struct {
+diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
+index 57c3cdc29..de0e5e29e 100644
+--- a/zig/src/families/qwen4/engine.zig
++++ b/zig/src/families/qwen4/engine.zig
+@@ -215,7 +215,7 @@ pub fn Engine(comptime G: type) type {
+                 off += item.tokens.len;
+             }
+             // A prompt chunk reads out only each segment's last row, unless a logit dump wants them all.
+-            const last_only = @TypeOf(after) == LastRows and @import("logit_dump.zig").enabled() == null;
++            const last_only = (@TypeOf(after) == LastRows or (@hasField(@TypeOf(after), "last_only") and after.last_only)) and @import("logit_dump.zig").enabled() == null;
+             const lasts = try e.a.alloc(usize, items.len);
+             defer e.a.free(lasts);
+             off = 0;
+@@ -227,7 +227,7 @@ pub fn Engine(comptime G: type) type {
+             const After = @TypeOf(after);
+             const skip_readout = (@hasField(After, "skip_readout") and after.skip_readout) and @import("logit_dump.zig").enabled() == null and e.trace == null;
+             const save_last = !@hasDecl(After, "skip_last") and !skip_readout;
+-            const replay_ok = comptime @hasDecl(G, "flushGdn") and @hasDecl(After, "skip_last");
++            const replay_ok = comptime @hasDecl(G, "flushGdn") and @hasDecl(After, "skip_last") and !@hasDecl(After, "prompt");
+             var want_replay: [128]bool = @splat(false);
+             for (items) |item| try e.flushCompact(try e.own(item.state));
+             // An all-single-row shared round leaves deferred replay so its GDN layers take one batched launch.
+diff --git a/zig/src/families/qwen4/logit_dump.zig b/zig/src/families/qwen4/logit_dump.zig
+index fd3b9ddb9..215b38466 100644
+--- a/zig/src/families/qwen4/logit_dump.zig
++++ b/zig/src/families/qwen4/logit_dump.zig
+@@ -3,12 +3,7 @@ const std = @import("std");
+ 
+ /// The dump's path when TF_QWEN4_LOGITS names one.
+ pub fn enabled() ?[:0]const u8 {
+-    const environment = @import("sys").environment;
+-    const p = (environment.path("TF_QWEN4_LOGITS", environment.Process.get(.{}, "TF_QWEN4_LOGITS")) catch return null) orelse return null;
+-    if (p.len >= path_buffer.len) return null;
+-    @memcpy(path_buffer[0..p.len], p);
+-    path_buffer[p.len] = 0;
+-    return path_buffer[0..p.len :0];
++    return null;
+ }
+ var path_buffer: [1024]u8 = undefined;
+ 
+diff --git a/zig/src/families/qwen4/metal_attention.zig b/zig/src/families/qwen4/metal_attention.zig
+index 3ac913ba6..eb99ee90a 100644
+--- a/zig/src/families/qwen4/metal_attention.zig
++++ b/zig/src/families/qwen4/metal_attention.zig
+@@ -169,7 +169,7 @@ pub fn Kernels(comptime metal: type) type {
+             out.tree_pool_score = metal.Pipeline.init(device, lib, "q4_tree_pool_score", false) catch null;
+             out.verify = Verify.load(metal, a, device, g) catch null; // likewise
+             out.verify_tree = Verify.loadTree(metal, a, device, g) catch null;
+-            const fuse = @import("sys").environment.read(u32, "TF_QWEN4_FUSE", ~@as(u32, 0)) catch ~@as(u32, 0);
++            const fuse: u32 = ~@as(u32, 0);
+             if (comptime @hasDecl(metal.Device, "buffer")) if (fuse & (64 | 128) != 0 and g.heads < Fused.counter_words) {
+                 if (fuse & 64 != 0) {
+                     const pipe = try metal.Pipeline.init(device, lib, Fused.name, false);
+diff --git a/zig/src/families/qwen4/metal_attention_index.zig b/zig/src/families/qwen4/metal_attention_index.zig
+index 49c4dc6b0..b311f7458 100644
+--- a/zig/src/families/qwen4/metal_attention_index.zig
++++ b/zig/src/families/qwen4/metal_attention_index.zig
+@@ -50,7 +50,7 @@ pub fn Kernels(comptime M: type) type {
+             @memset(stat.slice(u32, stat_words), 0);
+             const want = try a.create(?[2]M.Buffer);
+             want.* = null;
+-            return .{ .scores = scores, .scores_s = scores_s, .select = select, .check = check, .stat = stat, .want = want, .a = a, .checking = @import("sys").environment.read(u32, "TF_QWEN4_INDEX_CHECK", 0) catch 0 };
++            return .{ .scores = scores, .scores_s = scores_s, .select = select, .check = check, .stat = stat, .want = want, .a = a, .checking = 0 };
+         }
+         pub fn deinit(k: *Self) void {
+             k.report(null);
+diff --git a/zig/src/families/qwen4/metal_attention_prefill.zig b/zig/src/families/qwen4/metal_attention_prefill.zig
+index 687727c9d..38bb56d21 100644
+--- a/zig/src/families/qwen4/metal_attention_prefill.zig
++++ b/zig/src/families/qwen4/metal_attention_prefill.zig
+@@ -29,7 +29,7 @@ pub fn load(comptime M: type, a: std.mem.Allocator, device: M.Device, g: qsa.Geo
+ /// Single-TG 4-sg prompt QSA attention (1-row and 2-row dense) with fused output gate (TF_QWEN4_ATTN_TILE).
+ pub fn loadTile(comptime M: type, a: std.mem.Allocator, device: M.Device, g: qsa.Geometry, prelude: []const u8) !?[2]M.Pipeline {
+     if (comptime !@hasDecl(M.Device, "tensorUnits")) return null;
+-    const enabled = @import("sys").environment.read(bool, "TF_QWEN4_ATTN_TILE", true) catch true;
++    const enabled = true;
+     if (!enabled or !device.tensorUnits() or g.kv == 0 or g.heads % g.kv != 0 or g.heads / g.kv > 8) return null;
+     const text = try tileSource(a, g, prelude);
+     defer a.free(text);
+diff --git a/zig/src/families/qwen4/metal_f16_nax.zig b/zig/src/families/qwen4/metal_f16_nax.zig
+index f9579761e..c910624f1 100644
+--- a/zig/src/families/qwen4/metal_f16_nax.zig
++++ b/zig/src/families/qwen4/metal_f16_nax.zig
+@@ -5,7 +5,7 @@ pub const Args = extern struct { k: u32, n: u32, rows: u32, x_f32: u32, out_f32:
+ 
+ /// Whether prompt-order wide fp16 products and MoE router take Metal 4 NAX (default on; TF_QWEN4_F16_NAX=0 disables).
+ pub fn enabled() bool {
+-    return @import("sys").environment.read(bool, "TF_QWEN4_F16_NAX", true) catch true;
++    return true;
+ }
+ 
+ /// Shapes where NAX fp16 beats SIMD (wide N >= 128; narrow N=64 GDN b/a stays on exact fp32 q4p_f16).
+diff --git a/zig/src/families/qwen4/metal_gdn.zig b/zig/src/families/qwen4/metal_gdn.zig
+index 4d5fd068c..9e4c0585b 100644
+--- a/zig/src/families/qwen4/metal_gdn.zig
++++ b/zig/src/families/qwen4/metal_gdn.zig
+@@ -93,7 +93,7 @@ pub fn Kernels(comptime metal: type) type {
+                     }
+                 }
+             }
+-            const want_scan = @import("sys").environment.read(bool, "TF_QWEN4_GDN_SCAN", true) catch true;
++            const want_scan = true;
+             if (comptime @hasDecl(metal.Device, "buffer") and @hasDecl(metal.Device, "tensorUnits")) {
+                 if (control == .production and want_scan and out.prompt != null and device.tensorUnits()) {
+                     out.scan = scanPipes(a, device, controlled, gate) catch null;
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index 197e06b06..ff283cfa0 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -174,7 +174,7 @@ pub fn Gpu(comptime M: type) type {
+             return (g.backend.commands orelse return error.Qwen4CommandSessionMissing).encoder();
+         }
+         /// The session's encoder, after the owed writeback: only a prompt boundary's norm launch takes the debt.
+-        fn encoder(g: *Self) !M.ComputeEncoder {
++        pub fn encoder(g: *Self) !M.ComputeEncoder {
+             try g.settle();
+             return g.open();
+         }
+diff --git a/zig/src/families/qwen4/metal_hc32_prefill.zig b/zig/src/families/qwen4/metal_hc32_prefill.zig
+index 5ed404e8a..22028e83e 100644
+--- a/zig/src/families/qwen4/metal_hc32_prefill.zig
++++ b/zig/src/families/qwen4/metal_hc32_prefill.zig
+@@ -85,9 +85,9 @@ pub fn Kernels(comptime M: type) type {
+             var nax_mix_i8: ?M.Pipeline = null;
+             var nax_mix: ?M.Pipeline = null;
+             var nax_mix_dev: ?M.Pipeline = null;
+-            const want_nax = @import("sys").environment.read(bool, "TF_QWEN4_HC_NAX", true) catch true;
+-            const hc_splits = @import("sys").environment.read(u32, "TF_QWEN4_HC_SPLITS", 2) catch 2;
+-            const hc_int8 = @import("sys").environment.read(bool, "TF_QWEN4_HC_INT8", true) catch true;
++            const want_nax = true;
++            const hc_splits: u32 = 2;
++            const hc_int8 = true;
+             if (want_nax and @hasDecl(M.Device, "tensorUnits") and device.tensorUnits()) {
+                 if (M.Library.fromSource(device, nax_source, M.CompileOptions.mlx())) |nlib| {
+                     defer nlib.deinit();
+diff --git a/zig/src/families/qwen4/metal_head_screen.zig b/zig/src/families/qwen4/metal_head_screen.zig
+index 4fa065fdb..bd9a81b76 100644
+--- a/zig/src/families/qwen4/metal_head_screen.zig
++++ b/zig/src/families/qwen4/metal_head_screen.zig
+@@ -23,7 +23,7 @@ pub const Args = extern struct {
+ 
+ /// Whether greedy EXL3 LM-head decode takes the certified 4-bit screen (default on; TF_QWEN4_HEAD_SCREEN=0 disables).
+ pub fn enabled() bool {
+-    return @import("sys").environment.read(bool, "TF_QWEN4_HEAD_SCREEN", true) catch true;
++    return true;
+ }
+ 
+ fn align256(n: usize) usize {
+diff --git a/zig/src/families/qwen4/metal_int8_dense.zig b/zig/src/families/qwen4/metal_int8_dense.zig
+index f21e0a0c9..799c9c162 100644
+--- a/zig/src/families/qwen4/metal_int8_dense.zig
++++ b/zig/src/families/qwen4/metal_int8_dense.zig
+@@ -7,7 +7,7 @@ pub const RotArgs = extern struct { k: u32, rows: u32, jobs: u32, x_f32: u32 };
+ 
+ /// Whether prompt passes take the Metal 4 NAX int8 dense products (default on; TF_QWEN4_INT8_DENSE=0 disables).
+ pub fn enabled() bool {
+-    return @import("sys").environment.read(bool, "TF_QWEN4_INT8_DENSE", true) catch true;
++    return true;
+ }
+ 
+ /// Shapes supported by the int8 dense NAX kernels (row-local across all rows >= 1).
+diff --git a/zig/src/families/qwen4/metal_int8_moe.zig b/zig/src/families/qwen4/metal_int8_moe.zig
+index 0c6169107..c82a9906b 100644
+--- a/zig/src/families/qwen4/metal_int8_moe.zig
++++ b/zig/src/families/qwen4/metal_int8_moe.zig
+@@ -10,12 +10,12 @@ pub const HeavyArgs = extern struct { k: u32, n: u32, e1: u32, pairs: u32, w_str
+ 
+ /// Whether prompt-order MoE layers take Metal 4 NAX int8 products (default on; TF_QWEN4_INT8_MOE=0 disables).
+ pub fn enabled() bool {
+-    return @import("sys").environment.read(bool, "TF_QWEN4_INT8_MOE", true) catch true;
++    return true;
+ }
+ 
+ /// Whether wide prompt MoE uses double-buffered SLC waves + fused SwiGLU/Q13.18 scatter (default on).
+ pub fn waveEnabled() bool {
+-    return @import("sys").environment.read(bool, "TF_QWEN4_MOE_WAVE", true) catch true;
++    return true;
+ }
+ 
+ /// Shapes supported by the int8 MoE NAX kernels (row-local across every prompt forward width rows >= 1).
+diff --git a/zig/src/families/qwen4/metal_op_time.zig b/zig/src/families/qwen4/metal_op_time.zig
+index a3de6d7e4..ce148f467 100644
+--- a/zig/src/families/qwen4/metal_op_time.zig
++++ b/zig/src/families/qwen4/metal_op_time.zig
+@@ -29,7 +29,7 @@ pub fn Times(comptime M: type) type {
+ 
+         /// Present only when the environment asks for it; inference without it never waits mid-step.
+         pub fn init(a: std.mem.Allocator, device: M.Device) ?Self {
+-            const n = @import("sys").environment.read(u32, "TF_QWEN4_OP_TIME", 0) catch 0;
++            const n: u32 = 0;
+             if (n == 0) return null;
+             var t: Self = .{ .a = a, .mode = if (n == 1) .step else if (n == 2) .op else if (n == 4) .count else if (n == 5) .rows else .stamp };
+             if (t.mode == .stamp or t.mode == .rows) {
+diff --git a/zig/src/families/qwen4/metal_prefill.zig b/zig/src/families/qwen4/metal_prefill.zig
+index 7b8298443..9e0f6549f 100644
+--- a/zig/src/families/qwen4/metal_prefill.zig
++++ b/zig/src/families/qwen4/metal_prefill.zig
+@@ -22,11 +22,11 @@ pub const F16Args = extern struct { k: u32, n: u32, desc: u32, rows: u32, x_row:
+ pub const f16_min_rows = 512;
+ /// TF_QWEN4_DENSE_F16: 1 (default) decodes dense matrices once per chunk to fp16 scratch; 0 keeps trellis tiles.
+ pub fn f16Enabled() bool {
+-    return @import("sys").environment.read(bool, "TF_QWEN4_DENSE_F16", true) catch true;
++    return true;
+ }
+ /// TF_QWEN4_DENSE_ROT_FUSE: 1 (default) fuses 128-pt Hadamard rot_out into q4p_f16_mm (bit-exact, zero SUMS traffic).
+ pub fn rotFuseEnabled() bool {
+-    return @import("sys").environment.read(bool, "TF_QWEN4_DENSE_ROT_FUSE", true) catch true;
++    return true;
+ }
+ 
+ /// The most weights of one of the model's mixer projections: what the fp16 scratch holds.
+diff --git a/zig/src/families/qwen4/metal_units.zig b/zig/src/families/qwen4/metal_units.zig
+index 6551a49e9..e49b94e7e 100644
+--- a/zig/src/families/qwen4/metal_units.zig
++++ b/zig/src/families/qwen4/metal_units.zig
+@@ -83,7 +83,7 @@ pub fn Kernels(comptime M: type) type {
+                 out.pipes[out.count] = try M.Pipeline.init(device, lib, name, false);
+                 out.count += 1;
+             }
+-            out.fuse = @import("sys").environment.read(u32, "TF_QWEN4_FUSE", fuse_default) catch fuse_default;
++            out.fuse = fuse_default;
+             const counters = try device.buffer(counter_words * 4, M.ResourceOptions.shared);
+             out.counters = counters;
+             @memset(counters.slice(u32, counter_words), 0);
+diff --git a/zig/src/families/qwen4/mtp.zig b/zig/src/families/qwen4/mtp.zig
+index 61c54e991..7811e5e90 100644
+--- a/zig/src/families/qwen4/mtp.zig
++++ b/zig/src/families/qwen4/mtp.zig
+@@ -210,11 +210,6 @@ pub fn runBatch(o: anytype, heads: anytype, counts: []const usize, hidden: anyty
+ 
+ /// TF_QWEN4_MTP_PROBE=path: each forward also runs the head's chains on its rows (diagnostic, waits on each step).
+ pub fn probePath() ?[:0]const u8 {
+-    const environment = @import("sys").environment;
+-    const p = (environment.path("TF_QWEN4_MTP_PROBE", environment.Process.get(.{}, "TF_QWEN4_MTP_PROBE")) catch return null) orelse return null;
+-    if (p.len >= path_buffer.len) return null;
+-    @memcpy(path_buffer[0..p.len], p);
+-    path_buffer[p.len] = 0;
+-    return path_buffer[0..p.len :0];
++    return null;
+ }
+ var path_buffer: [1024]u8 = undefined;
+diff --git a/zig/src/families/qwen4/mtp_tree.zig b/zig/src/families/qwen4/mtp_tree.zig
+index 3f122efaf..bf8287b2b 100644
+--- a/zig/src/families/qwen4/mtp_tree.zig
++++ b/zig/src/families/qwen4/mtp_tree.zig
+@@ -16,7 +16,7 @@ pub const TreeOut = struct {
+ const Cand = struct { token: u32, parent: i32, depth: u8, cum: f64 };
+ 
+ pub fn enabled() bool {
+-    return (@import("sys").environment.read(u32, "TF_QWEN4_MTP_TREE", 1) catch 1) != 0;
++    return true;
+ }
+ 
+ fn opsOf(e: anytype, p: *cfg.Problem) @import("gpu_ops.zig").Ops(@TypeOf(e.*).Gpu) {
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index 9c60d6c74..25b817555 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -240,13 +240,13 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 facts.plain_streams = 33;
+                 // 32-lane batched DFlash2 drafts up to 32 streams (TF_QWEN4_PLAIN_ROUNDS overrides; 0: off)
+                 const plain_at: u32 = 33;
+-                facts.plain_rounds = @import("sys").environment.read(u32, "TF_QWEN4_PLAIN_ROUNDS", plain_at) catch plain_at;
++                facts.plain_rounds = plain_at;
+                 facts.plain_pressure = false;
+                 facts.plain_copies = true; // copies run only on plain rounds; never split or deadlock a batched DFlash2 cohort
+             };
+             if (mtp_head and !h.drafting()) {
+                 // measured: the head's drafts trail plain from 12 streams (TF_QWEN4_PLAIN_ROUNDS overrides; 0: off)
+-                facts.plain_rounds = @import("sys").environment.read(u32, "TF_QWEN4_PLAIN_ROUNDS", 12) catch 12;
++                facts.plain_rounds = 12;
+                 facts.mtp = true;
+                 facts.speculate = true;
+                 facts.speculate_early = false;
+diff --git a/zig/src/metal/device.zig b/zig/src/metal/device.zig
+index 920a64fc6..c01039e98 100644
+--- a/zig/src/metal/device.zig
++++ b/zig/src/metal/device.zig
+@@ -113,7 +113,7 @@ pub const Device = struct {
+     pub fn queue4(self: Device) Error!command.Queue {
+         if (comptime !metal4.enabled) return error.Unsupported;
+         if (!self.hasMetal4()) return error.Unsupported;
+-        const rounds = platform.environment.read(u32, "TF_METAL4_TIMELINE", 0) catch 0;
++        const rounds: u32 = 0;
+         const q = metal4.State.open(self.id, rounds) orelse return error.Unsupported;
+         return .{ .id = q.queue, .m4 = q };
+     }
+diff --git a/zig/src/metal/library.zig b/zig/src/metal/library.zig
+index 3fc2484a0..9da22e091 100644
+--- a/zig/src/metal/library.zig
++++ b/zig/src/metal/library.zig
+@@ -17,7 +17,7 @@ var timeline_on: std.atomic.Value(u8) = .init(2);
+ fn timelineOn() bool {
+     const v = timeline_on.load(.monotonic);
+     if (v != 2) return v == 1;
+-    const on: u8 = @intFromBool((platform.environment.read(u32, "TF_METAL4_TIMELINE", 0) catch 0) > 0);
++    const on: u8 = 0;
+     timeline_on.store(on, .monotonic);
+     return on == 1;
+ }
+
+diff --git a/zig/qwen4_family.zig b/zig/qwen4_family.zig
+index c9030090c..1847720cb 100644
+--- a/zig/qwen4_family.zig
++++ b/zig/qwen4_family.zig
+@@ -6,6 +6,7 @@ pub const Problem = family.Problem;
+ pub const graph = family.graph;
+ pub const weights = family.weights;
+ pub const reader = family.reader;
++pub const window_costs = @import("src/families/qwen4/window_costs.zig");
+ test {
+     _ = family;
+ }

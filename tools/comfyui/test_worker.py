@@ -114,10 +114,19 @@ class Proc:
 def alive(pid):
     """Running (not a zombie: a killed server is reaped by init, or shows Z until it is)."""
     try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
         with open(f"/proc/{pid}/stat") as f:
             return f.read().rsplit(")", 1)[1].split()[0] != "Z"
     except OSError:
-        return False
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+        return out.returncode == 0 and not out.stdout.strip().startswith("Z")
+    except (OSError, subprocess.SubprocessError):
+        return True
 
 
 def main():

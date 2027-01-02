@@ -571,7 +571,7 @@ daemon ── guard ── drama3_worker_macos.py ── HTTP on 127.0.0.1:port 
 | What | Pin |
 | --- | --- |
 | Upstream | plotarmordev/drama-tensorfold @ `db6ba7da314b24b42b02978ba4401f54f6738311`; sha256 of `recipe/pilot_macos.py`, `recipe/weight_selection.py`, `scripts/build-engine.sh`, `engine/nvfp4/macos/UPSTREAM` and its `patches/SHA256SUMS`, `recipe/checksums/nvfp4.sha256`, `recipe/sources.json`, `recipe/README-macos.md`, `results/macos-nvfp4.json`, `LICENSE`, `NOTICE` |
-| Engine | ashhart/TensorFold @ `3d219d2156d4c25dcfb74370c8703cd89e58aa49` (the 1.1.4 line, Metal) plus the five patches in `engine/nvfp4/macos/patches/` (Metal NVFP4 and CFG, a test fixture, the CLI extension point, sampling controls), each by sha256, applied by upstream's `scripts/build-engine.sh --weights nvfp4` with its fixed committer: HEAD `a2b8f03e2330e2eb974cfcaa15827a239dc6bef7`. No LocalRouter engine patch: the Metal base already keeps one reference-prefix snapshot (below) |
+| Engine | ashhart/TensorFold @ `3d219d2156d4c25dcfb74370c8703cd89e58aa49` (the 1.1.4 line, Metal) plus the five patches in `engine/nvfp4/macos/patches/` (Metal NVFP4 and CFG, a test fixture, the CLI extension point, sampling controls), each by sha256, applied by upstream's `scripts/build-engine.sh --weights nvfp4` with its fixed committer: HEAD `1553cc4eb4a11c2499c372c490530c8711b8b52c`. No LocalRouter engine patch: the Metal base already keeps one reference-prefix snapshot (below) |
 | Launcher | upstream's `recipe/pilot_macos.py` with `patches/pilot-macos-external-admission.patch` (sha256 `a4e701a1…`), written to `ROOT/launcher/pilot_macos.py` (sha256 `24e617ab…`) beside the module it imports |
 | Voices | the six `voices/*.json` converted by `voices_macos.py` to `ROOT/voices-macos/`, each output by sha256 |
 | Checkpoint | plotarmordev/drama-3-NVFP4-Pruned @ `494db08481db952f834b2241bce63fb3dfa72554`: the same 17 files, sizes and sha256 as `pins-nvfp4.json` (upstream's `recipe/checksums/nvfp4.sha256` at the pinned commit, plus LICENSE and NOTICE) |
@@ -674,7 +674,7 @@ listening comparison against guided). It is an option to evaluate, not a configu
 ### Measured on the Mac Studio (M5 Ultra)
 
 Apple M5 Ultra, 96 GiB (103,079,215,104 bytes), macOS 27.2, Xcode 27.2 Metal Toolchain, Zig 0.17.0; 2026-10-30;
-engine `tensorfold-native` 1.1.4 sha256 `fd3618ed…` (HEAD `a2b8f03e`); checkpoint in the page cache. Five lines of
+engine `tensorfold-native` 1.1.4 sha256 `fd3618ed…` (HEAD `1553cc4e`); checkpoint in the page cache. Five lines of
 `compare-texts.txt` per voice, streamed (the first fills the voice; warm figures are the other four); every reply
 44.1 kHz mono, `stop`, -14 to -27 dBFS. Each run held the development machine's GPU lock alone.
 
@@ -696,15 +696,16 @@ The same figures came out of four guided runs within 0.02 s and 0.02 RTF.
   weights and 13.04 GB of packed experts read in place); 12.8 s for the first load after setup.
 - **A change of voice** prefills the new voice's references (280 to 431 frames): 4.3 to 5.9 s to first audio, against
   0.7 to 1.0 s on the GB10. One snapshot is kept, so a call that stays in one voice pays it once; alternating voices
-  pays it every time.
+  pays it every time. The optimized engine keeps six entries (below).
 - **Memory.** The server keeps 27.5 GiB wired between requests (its log), its `phys_footprint` peak is 9.75 GB (the
   packed experts are file-backed and not counted there), its resident size 17.7 GB. What the machine loses is what
   the scheduler must book: free+inactive fell by 31.15 to 32.76 GB (29.0 to 30.5 GiB) across three guided runs with the
   server alone, and wired memory rose by 30.80 GB through the daemon (unguided: 31.72 GB). That drop overstates it:
   measured under load in the integration daemon with the full Mac set loaded (2026-10-31), Drama 3 held a 9.1 GiB
   footprint plus 19.1 GiB of weights wired while speaking, a 28.2 GiB peak. `resident_bytes` (and the profile's
-  `DRAMA_RESIDENT` and `memory_bytes`) is therefore 30,870,077,440 (28.75 GiB: about 0.55 GiB above that peak; it was
-  33,285,996,544, 31.0 GiB, from the drop). After unload, wired memory was back within 0.7 GB.
+  `DRAMA_RESIDENT` and `memory_bytes`) is therefore 31,406,948,352 (29.25 GiB: the 28.75 GiB baseline peak plus
+  0.5 GiB for the six-entry voice prefix cache, whose host copies add 0.45 GB to the measured footprint peak; it was
+  30,870,077,440, 28.75 GiB, before the cache). After unload, wired memory was back within 0.7 GB.
 - **Clone encode:** 3.43 s for one 11.4 s reference through the worker; `drama3-generate --encode` peaks at 3.29 GB
   footprint (3.10 GB resident), so `clone_working_bytes` is 3,758,096,384 (3.5 GiB).
 - **Through the daemon** (`localrouter serve` from `feat/mac-foundation`, the tool from `config.example-macos.json`):
@@ -713,6 +714,49 @@ The same figures came out of four guided runs within 0.02 s and 0.02 RTF.
   0.51 to 0.53 s, a voice's first request 4.5 to 5.9 s; `instructions` spoken as a bracketed direction; an unknown
   voice and request references refused with 400. SIGKILL of the daemon took the worker, launcher and server down
   within 1 s (the launcher's `--parent-pid`, its completion record `group_settled: true`).
+
+### Optimized on the M5 Ultra (2027-01-01)
+
+Engine `tensorfold-native` built from TensorFold `3d219d2` + drama-tensorfold's Mac NVFP4 patches (`1553cc4e`) +
+LocalRouter's `patches/engine-macos/0001-drama-metal-voice-prefix-cache-frame-bursts-and-slot-release.patch`
+(HEAD `6291a758…`): a six-entry voice prefix cache (KV rows and recurrent state, LRU, `--prefix-cache 6
+--prefix-cache-gib 0.75`), frame bursts with batched codec decode, and the speech lane slot released before the reply
+is written. Measured through `qualify_macos.py` (five lines per voice, streamed) and `switch_macos.py` (round-robin
+switches between cached voices), under the GPU lock alone.
+
+| | Baseline (2026-10-30) | Optimized (2027-01-01) |
+| --- | ---: | ---: |
+| Load to ready (page cache warm) | 5.72 s | 4.96 s |
+| Warm first audio p50 | 0.520 s | 0.519 s |
+| Warm RTF p50 | 0.763 | 0.602 |
+| Voice switch, first audio p50 (round-robin, cached) | 4.3–5.9 s (every switch) | 0.551 s (max 0.574 s) |
+| Clone encode (11.4 s reference) | 3.61 s | 3.45 s |
+| Server `phys_footprint` peak | 9.75 GB | 10.20 GB |
+| `resident_bytes` booked | 30,870,077,440 (28.75 GiB) | 31,406,948,352 (29.25 GiB) |
+| Sequential soak (30 requests) | 30/30 | 30/30, 0 errors |
+| PCM parity, miss vs hit (same text/voice) | — | identical on all six voices |
+
+- **Voice prefix cache.** The Metal host copies the KV rows of every full-attention backbone and tower layer and the
+  recurrent state after the reference rows, keyed by the prompt rows through the tower's lookahead row. A hit restores
+  them into the lane and resumes at the same chunk boundary an uncached pass uses, so cached and uncached PCM are
+  byte-identical. Six entries (the named voices) fit in the 768 MiB host budget; the least recently used entry is
+  dropped when the budget or entry count is reached. A miss still prefills the whole prompt and stores the entry.
+- **Frame bursts and codec decode.** The host generates the first frame alone (first audio stays immediate), then
+  bursts of 4, 8 and 16 frames, downloads each burst once and decodes it through the codec in chunks of up to 16
+  frames. Warm RTF p50 fell from 0.763 to 0.602 (per voice 0.550 to 0.656); first audio stayed 0.519 s.
+- **Speech lane slot.** The server released its `speech_inflight` slot after writing the reply, so a client that sent
+  the next request as soon as it read the last chunk could race the release and get `503 speech output capacity is
+  full` (seen in the baseline switch probe at request 14). The slot is now released as soon as the engine work is
+  done, before the reply is written; the 30-request soak and the 24-request switch probe both passed with 0 errors.
+- **Unification evaluation.** Drama 3 already runs on TensorFold's native Zig/Metal engine. SubFrame's serving shell is
+  token-model oriented: it has no audio ingress or egress, and its audio-encoder and TTS-codec execution kinds are
+  extension tables rather than `step()` execution, so moving speech onto SubFrame is not a clean fit today. TensorFold
+  main has the single-snapshot Metal cache (#1237) but not the multi-entry cache, frame bursts or slot release; this
+  patch is the clean upstream path.
+- **Commands.** `tools/speech/drama3/setup-macos.sh ROOT` builds the pinned engine and applies the patch;
+  `python3 -I tools/speech/drama3/qualify_macos.py CONFIG OUT --accept-native-numerics --first-audio-gate 0.55`
+  writes the marker; `tools/speech/drama3/switch_macos.py CONFIG OUT` measures miss/hit parity and cached switches.
+  Receipts: `tools/speech/drama3/receipts/macos-opt.json`.
 
 **Not verified on the Mac:** cloning through `POST /v1/voices` (needs the transcription model); a real person's
 clips; long inputs past 1024 frames; the silence guard on the real model; speaker similarity (only pitch and

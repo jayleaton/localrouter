@@ -1,0 +1,170 @@
+{
+  "schema": 2,
+  "betterbench_version": "26.12.1.1",
+  "corpus_version": "1.0",
+  "config": {
+    "temperature": 0.7,
+    "top_p": 0.95,
+    "top_k": 20,
+    "seed": null,
+    "greedy": false,
+    "warmup": 1,
+    "runs_per_category": 5,
+    "unique_nonce": true,
+    "run_single_stream": false,
+    "concurrency_levels": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "concurrency_requests": 8,
+    "run_concurrency": false,
+    "run_prefill": true,
+    "prefill_depths": [
+      2000,
+      8000,
+      16000
+    ],
+    "prefill_runs": 2,
+    "prefill_warmup": 1,
+    "prefill_max_tokens": 16,
+    "prefill_ctx_margin": 256,
+    "max_model_len": null,
+    "weights": {
+      "code": 0.3,
+      "reasoning": 0.2,
+      "prose": 0.15,
+      "json": 0.15,
+      "file_edit": 0.1,
+      "summarization": 0.1
+    },
+    "conf": 0.95,
+    "target_mde_pct": 1.0,
+    "ab_max_pairs": 200,
+    "ab_min_pairs": 12,
+    "timeout_s": 600.0
+  },
+  "env": {
+    "timestamp": "2027-01-01T18:48:03+0800",
+    "host": "Studio-01",
+    "os": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+    "python": "3.15.2",
+    "endpoint": "http://127.0.0.1:19142/v1",
+    "model": "inkling-2-mini",
+    "cpu": {
+      "model": "Apple M5 Ultra",
+      "logical_cpus": 30
+    },
+    "memory_bytes": 103079215104,
+    "gpu": {
+      "models": [
+        "Apple M5 Ultra"
+      ]
+    },
+    "categories": [],
+    "notes": {},
+    "corpus_hash": "44136fa355b3678a",
+    "max_model_len": 131072
+  },
+  "prefill": [
+    {
+      "target_depth": 2000,
+      "prompt_tokens": [
+        1645,
+        1625
+      ],
+      "ttft_ms": [
+        2319.912000093609,
+        2287.1651250170544
+      ],
+      "pp_tps": [
+        709.0786201949142,
+        710.4865242241235
+      ],
+      "tokens_per_update": [
+        2.6666666666666665,
+        3.2
+      ],
+      "cached_tokens": [
+        0,
+        0
+      ],
+      "batched_runs": 2
+    },
+    {
+      "target_depth": 8000,
+      "prompt_tokens": [
+        6327,
+        6365
+      ],
+      "ttft_ms": [
+        9489.017999963835,
+        9510.045125032775
+      ],
+      "pp_tps": [
+        666.7707870323477,
+        669.2923026459418
+      ],
+      "tokens_per_update": [
+        4.0,
+        3.2
+      ],
+      "cached_tokens": [
+        0,
+        0
+      ],
+      "batched_runs": 2
+    },
+    {
+      "target_depth": 16000,
+      "prompt_tokens": [
+        12666,
+        12542
+      ],
+      "ttft_ms": [
+        20763.962249970064,
+        20354.251165990718
+      ],
+      "pp_tps": [
+        609.9991825990852,
+        616.1857735624309
+      ],
+      "tokens_per_update": [
+        2.6666666666666665,
+        4.0
+      ],
+      "cached_tokens": [
+        0,
+        0
+      ],
+      "batched_runs": 2
+    }
+  ],
+  "sample_gate": {
+    "rule": "n * min(pct, 100-pct) / 100 >= 5",
+    "under_sampled": [
+      {
+        "section": "prefill",
+        "key": 2000,
+        "metric": "pp_p99",
+        "n": 2,
+        "need": 500
+      },
+      {
+        "section": "prefill",
+        "key": 8000,
+        "metric": "pp_p99",
+        "n": 2,
+        "need": 500
+      },
+      {
+        "section": "prefill",
+        "key": 16000,
+        "metric": "pp_p99",
+        "n": 2,
+        "need": 500
+      }
+    ]
+  }
+}

@@ -1,0 +1,24 @@
+{
+ "label": "candidate-memory",
+ "cmd": [
+  "$HOME/subframe-localrouter/subframe/target/release/subframe",
+  "serve",
+  "--manifest",
+  "$LANE/memsweep/b8c56.toml",
+  "--host",
+  "127.0.0.1",
+  "--port",
+  "19130"
+ ],
+ "error": null,
+ "load_s": 3.678,
+ "footprint_loaded": 18506512400,
+ "prompt_tokens": 24900,
+ "completion_tokens": 11,
+ "wall_s": 18.747,
+ "footprint_end": 37970344312,
+ "footprint_peak_sampled": 33926674640,
+ "footprint_peak": 37970344312,
+ "footprint_loaded_gib": 17.24,
+ "footprint_peak_gib": 35.36
+}

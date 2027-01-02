@@ -590,6 +590,8 @@ informs and enforces nothing: check the terms before you use or publish what a m
 | `fishaudio/drama-3` | Fish Audio Community License v1.0 | research and non-commercial; commercial only under USD 500,000 annual revenue | no Hosted Service (third parties generating speech through an API) without a separate licence; "Built with Fish Audio" |
 | `kitten-tts-2` (optional) | Stellon Labs Community License | commercial after registering, until USD 1,000,000 revenue or funding | outputs may not train another model; "Powered by Stellon Labs" |
 | `qwen-image-2.1`, `qwen-image-2.1-turbo` | Qwen Research License | non-commercial research or evaluation only | commercial use needs a separate licence from Qwen |
+| `qwen3-tts` (Mac, optional speech) | Apache 2.0 | any | |
+| `flux2-klein-4b` (Mac, optional image) | Apache 2.0 | any | |
 | `minimax-h3` | MiniMax H3 Community License | outside the excluded territories; commercial included (over USD 20 million yearly revenue: MiniMax's written authorization) | not licensed in the US, EU, UK or South Korea; public content disclosed as machine-generated; "MiniMax H3" on a commercial product's interface |
 | `idol` (Mac, on demand) | Apache-2.0 (Idol, its BiRefNet, the FLUX.2 autoencoder) + DINOv3 License (the image encoder) | any | DINOv3: redistribute only under its licence with a copy; acknowledge it in publications; no reverse engineering; trade controls; no military, nuclear, espionage or ITAR uses |
 

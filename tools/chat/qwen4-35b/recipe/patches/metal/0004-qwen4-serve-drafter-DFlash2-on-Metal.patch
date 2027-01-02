@@ -1,0 +1,1502 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:30:21 +0800
+Subject: [PATCH 04/23] qwen4: serve --drafter (DFlash2) on Metal
+
+The qwen27 DFlash runtime binds to a foreign target with causal blocks and
+reads Qwen4-35B-A3B's DFlash2 config (a causal config off the Qwen4 shape is
+refused at parse). Qwen4 exposes drafter taps through the lanes features
+hook: the next layer's attention-input hyper-connection mix of the named
+layers, streamed chunk by chunk over the prompt. Drafted replies equal plain
+ones token for token.
+---
+ zig/qwen4_metal_device.zig                    |   1 +
+ zig/src/families/qwen27/dflash/config.zig     |  87 +++++-
+ .../qwen27/dflash/runtime_backend.zig         |   5 +-
+ .../qwen27/dflash/runtime_callbacks.zig       |  17 ++
+ .../qwen27/dflash/runtime_context.zig         |  27 +-
+ .../families/qwen27/dflash/runtime_model.zig  |  10 +-
+ .../families/qwen27/dflash/runtime_target.zig |   7 +
+ zig/src/families/qwen4/engine.zig             |  17 +-
+ zig/src/families/qwen4/engine_test.zig        |  25 +-
+ zig/src/families/qwen4/gpu_ops.zig            |  20 +-
+ .../families/qwen4/lane_snapshots_test.zig    |   4 +
+ zig/src/families/qwen4/lanes_adapter.zig      |  34 ++-
+ zig/src/families/qwen4/lanes_adapter_test.zig |   6 +-
+ zig/src/families/qwen4/lanes_taps_test.zig    |  75 +++++
+ zig/src/families/qwen4/metal_gpu.zig          |  10 +
+ zig/src/families/qwen4/metal_taps.zig         |  93 ++++++
+ zig/src/families/qwen4/native_host.zig        |  60 +++-
+ zig/src/families/qwen4/qwen4.zig              |   4 +
+ zig/src/families/qwen4/taps.zig               | 120 ++++++++
+ zig/src/families/qwen4/window_costs.zig       |  40 +++
+ zig/src/native/qwen4_dflash2.zig              | 268 ++++++++++++++++++
+ zig/src/native/qwen4_metal.zig                |   2 +
+ 22 files changed, 900 insertions(+), 32 deletions(-)
+ create mode 100644 zig/src/families/qwen4/lanes_taps_test.zig
+ create mode 100644 zig/src/families/qwen4/metal_taps.zig
+ create mode 100644 zig/src/families/qwen4/taps.zig
+ create mode 100644 zig/src/families/qwen4/window_costs.zig
+ create mode 100644 zig/src/native/qwen4_dflash2.zig
+
+diff --git a/zig/qwen4_metal_device.zig b/zig/qwen4_metal_device.zig
+index 5f2f52a79..869e80c08 100644
+--- a/zig/qwen4_metal_device.zig
++++ b/zig/qwen4_metal_device.zig
+@@ -28,6 +28,7 @@ pub fn main(init: std.process.Init) !void {
+     var d = try D.load(init.gpa, &b, 32, 32, 2);
+     var drawer_closed = false;
+     defer if (!drawer_closed) d.close() catch {};
++    try F.metal_taps.gate(M, device, queue);
+     const nodes = try F.node_gate.run(G, read, init.gpa, init.io, &b, Loader{}, .nodes);
+     if (nodes.different != 0) return error.Qwen4NodeMismatch;
+     try F.device_gate.Gate(G, D, @import("lanes"), read).runAll(init.gpa, init.io, &b, Loader{}, &d);
+diff --git a/zig/src/families/qwen27/dflash/config.zig b/zig/src/families/qwen27/dflash/config.zig
+index 350182168..faa857f83 100644
+--- a/zig/src/families/qwen27/dflash/config.zig
++++ b/zig/src/families/qwen27/dflash/config.zig
+@@ -8,6 +8,8 @@ pub const tap_ids = [max_taps]u32{ 5, 19, 33, 47, 61, 0, 0, 0 };
+ /// incoai/Ornith-1.5-122B-DFlash2: six layers over Ornith-1.5-122B's 48, a block of 16.
+ pub const flint_tap_ids = [max_taps]u32{ 5, 15, 26, 36, 46, 0, 0, 0 };
+ pub const ornith_tap_ids = [max_taps]u32{ 1, 7, 14, 20, 26, 32, 39, 45 };
++/// RadixArk/Qwen4-35B-A3B-Dflash2: five layers over Qwen4-35B-A3B's 40, 16 heads over 2.
++pub const qwen4_tap_ids = [max_taps]u32{ 19, 23, 27, 31, 35, 0, 0, 0 };
+ /// DFlash2 (conv kernels and a candidate selector) or z-lab's DFlash v1 (a plain qwen3 body, taps fused by fc).
+ pub const Variant = enum { dflash2, v1 };
+ pub const Config = struct {
+@@ -35,6 +37,8 @@ pub const Config = struct {
+     full: [8]bool = @splat(false),
+     /// v1: the positions a stream's drafter context keeps (its full layers see all of them; 0: the window).
+     history: u32 = 0,
++    /// is_causal: a block's slot sees the slots before it only (Qwen4-35B-A3B's); otherwise it sees them all.
++    causal: bool = false,
+     /// Positions kept: the ring's rows and the full layers' context; sliding layers see the last `window` - 1.
+     pub fn span(c: Config) u32 {
+         return if (c.variant == .v1 and c.history > c.window) c.history else c.window;
+@@ -113,14 +117,20 @@ pub const Config = struct {
+         _ = try std.math.mul(u32, c.hidden, c.tap_count);
+         if (q % 64 != 0) return error.BadDraftConfig;
+     }
++    /// RadixArk/Qwen4-35B-A3B-Dflash2's shape: five causal layers of 16 heads over 2, five taps over 40 layers.
++    pub fn qwen4Shape(c: Config) bool {
++        return c.hidden == 2048 and c.intermediate == 6144 and c.layers == 5 and c.heads == 16 and c.kv_heads == 2 and c.target_layers == 40 and c.mask == 248077 and c.block == 8 and c.tap_count == 5 and std.mem.eql(u32, c.tapIds(), qwen4_tap_ids[0..5]);
++    }
+     /// Published Qwen, Ornith and Flint shapes admitted by the shared Metal draft runtime.
+     pub fn requireStock(c: Config) !void {
+         try c.check();
+         const stock = c.hidden == 5120 and c.intermediate == 17408 and c.layers == 5 and c.heads == 32 and c.kv_heads == 8 and c.target_layers == 64 and c.mask == 248070 and c.block == 8 and c.tap_count == 5;
+         const ornith = c.hidden == 3072 and c.intermediate == 9216 and c.layers == 6 and c.heads == 32 and c.kv_heads == 8 and c.target_layers == 48 and c.mask == 248077 and c.block == 16 and c.tap_count == 8 and std.mem.eql(u32, c.tapIds(), ornith_tap_ids[0..8]);
+         const flint = c.hidden == 2048 and c.intermediate == 6144 and c.layers == 5 and c.heads == 32 and c.kv_heads == 8 and c.target_layers == 49 and c.vocab == 150144 and c.mask == 150019 and c.block == 8 and c.tap_count == 5 and c.theta == 10000 and std.mem.eql(u32, c.tapIds(), flint_tap_ids[0..5]);
++        const qwen4 = c.qwen4Shape() and c.causal;
++        if (c.causal and !qwen4) return error.NotStockDFlash2;
+         if (flint and c.head_dim == 128 and c.window == 2048 and c.group == 16 and c.conv == 2 and c.rank == 256 and c.topk == 16 and c.eps == 1e-6) return;
+-        if (c.vocab != 248320 or c.head_dim != 128 or c.window != 2048 or c.group != 16 or c.conv != 2 or c.rank != 256 or c.topk != 16 or c.eps != 1e-6 or c.theta != 10000000 or !(stock or ornith)) return error.NotStockDFlash2;
++        if (c.vocab != 248320 or c.head_dim != 128 or c.window != 2048 or c.group != 16 or c.conv != 2 or c.rank != 256 or c.topk != 16 or c.eps != 1e-6 or c.theta != 10000000 or !(stock or ornith or qwen4)) return error.NotStockDFlash2;
+     }
+ };
+ fn object(v: std.json.Value) !std.json.ObjectMap {
+@@ -148,7 +158,8 @@ fn text(o: std.json.ObjectMap, name: []const u8, wanted: []const u8) !void {
+ pub const Target = struct { layers: u32 };
+ /// `num_target_layers`: the config's own, which must equal the parent's; absent, the parent's, or refused without one.
+ fn targetLayers(o: std.json.ObjectMap, target: ?Target) !u32 {
+-    if (o.get("num_target_layers") == null) {
++    const named = o.get("num_target_layers");
++    if (named == null or named.? == .null) {
+         const t = target orelse return error.DraftTargetLayersMissing;
+         return t.layers;
+     }
+@@ -172,15 +183,22 @@ pub fn parseWith(gpa: std.mem.Allocator, raw: []const u8, target: ?Target) !Conf
+     try text(o, "model_type", "qwen3");
+     try text(o, "dtype", "bfloat16");
+     try text(o, "hidden_act", "silu");
+-    for ([_][]const u8{ "is_causal", "attention_bias", "tie_word_embeddings" }) |key| {
++    for ([_][]const u8{ "attention_bias", "tie_word_embeddings" }) |key| {
+         const v = o.get(key) orelse return error.BadDraftConfig;
+         if (v != .bool or v.bool) return error.BadDraftConfig;
+     }
++    const causal = o.get("is_causal") orelse return error.BadDraftConfig;
++    if (causal != .bool) return error.BadDraftConfig;
+     const sliding = o.get("use_sliding_window") orelse return error.BadDraftConfig;
+     if (sliding != .bool or !sliding.bool or try number(o, "attention_dropout") != 0) return error.BadDraftConfig;
+     const rope = try object(o.get("rope_parameters") orelse return error.BadDraftConfig);
+-    try text(rope, "rope_type", "default");
+-    if (o.get("rope_scaling")) |v| if (v != .null) return error.BadDraftConfig; // a scaled rope read as plain rope
++    try plainRope(rope);
++    // a scaled rope read as plain rope is refused; a rope_scaling that only restates the plain one is the same rope
++    if (o.get("rope_scaling")) |v| if (v != .null) {
++        try plainRope(try object(v));
++        if (try number(try object(v), "rope_theta") != try number(rope, "rope_theta")) return error.BadDraftConfig;
++    };
++    try neutral(o, d);
+     var c = Config{ .hidden = try integer(o, "hidden_size"), .intermediate = try integer(o, "intermediate_size"), .layers = try integer(o, "num_hidden_layers"), .vocab = try integer(o, "vocab_size"), .heads = try integer(o, "num_attention_heads"), .kv_heads = try integer(o, "num_key_value_heads"), .head_dim = try integer(o, "head_dim"), .target_layers = try targetLayers(o, target), .block = try integer(d, "block_size"), .mask = try integer(d, "mask_token_id"), .window = try integer(o, "sliding_window"), .group = try integer(d, "conv_group_size"), .conv = try integer(d, "conv_kernel_size"), .rank = try integer(d, "selector_rank"), .topk = try integer(d, "selector_top_k"), .eps = @floatCast(try number(o, "rms_norm_eps")), .theta = try number(rope, "rope_theta") };
+     const taps = d.get("target_layer_ids") orelse return error.BadDraftConfig;
+     if (taps != .array or taps.array.items.len == 0 or taps.array.items.len > max_taps) return error.BadDraftConfig;
+@@ -193,9 +211,24 @@ pub fn parseWith(gpa: std.mem.Allocator, raw: []const u8, target: ?Target) !Conf
+     const types = o.get("layer_types") orelse return error.BadDraftConfig;
+     if (types != .array or types.array.items.len != c.layers) return error.BadDraftConfig;
+     for (types.array.items) |v| if (v != .string or !std.mem.eql(u8, v.string, "sliding_attention")) return error.BadDraftConfig;
++    // a causal block is Qwen4's trained reading alone: another shape asking for it is not this graph's draft
++    c.causal = causal.bool;
++    if (c.causal and !c.qwen4Shape()) return error.BadDraftConfig;
+     try c.requireStock();
+     return c;
+ }
++/// rope_type default, and when named, a full rotary and no FoPE: the plain rope the draft graph applies.
++fn plainRope(rope: std.json.ObjectMap) !void {
++    try text(rope, "rope_type", "default");
++    if (rope.get("partial_rotary_factor") != null and try number(rope, "partial_rotary_factor") != 1) return error.BadDraftConfig;
++    if (rope.get("use_fope")) |v| if (v != .bool or v.bool) return error.BadDraftConfig;
++}
++/// Optional output and attention knobs the graph does not apply must hold their identity values (or be absent).
++fn neutral(o: std.json.ObjectMap, d: std.json.ObjectMap) !void {
++    for ([_][]const u8{ "final_logit_softcapping", "projector_type", "attention_value_scale" }) |key| if (d.get(key)) |v| if (v != .null) return error.BadDraftConfig;
++    if (d.get("output_multiplier") != null and try number(d, "output_multiplier") != 1) return error.BadDraftConfig;
++    for ([_]std.json.ObjectMap{ o, d }) |m| for ([_][]const u8{ "attention_sink_bias", "use_gemma_norm" }) |key| if (m.get(key)) |v| if (v != .bool or v.bool) return error.BadDraftConfig;
++}
+ /// z-lab's DFlash v1 layout (DFlashDraftModel): its taps, block, mask and layer kinds from the config.
+ fn parseV1(o: std.json.ObjectMap, d: std.json.ObjectMap, target: ?Target) !Config {
+     try text(o, "model_type", "qwen3");
+@@ -509,3 +542,47 @@ test "DFlash target layers: admission reads an omitted count from the target's o
+     try std.testing.expectError(error.BadDraftConfig, admitFolders(nine, v2)); // the 27B's taps lie past the 9B's 32
+     try std.testing.expectError(error.DraftForAnotherTarget, admitFolders(big, v1)); // the 9B's drafter on the 27B
+ }
++/// RadixArk/Qwen4-35B-A3B-Dflash2's config.json, its fields as published.
++const qwen4_fixture =
++    \\{"hidden_size":2048,"vocab_size":248320,"num_hidden_layers":5,"model_type":"qwen3","tie_word_embeddings":false,
++    \\"intermediate_size":6144,"hidden_act":"silu","rms_norm_eps":1e-06,"use_gemma_norm":false,"num_attention_heads":16,
++    \\"attention_bias":false,"attention_dropout":0.0,"is_causal":true,"layer_types":["sliding_attention",
++    \\"sliding_attention","sliding_attention","sliding_attention","sliding_attention"],"sliding_window":2048,
++    \\"use_sliding_window":true,"rope_theta":10000000,"rope_scaling":{"rope_theta":10000000,"partial_rotary_factor":1.0,
++    \\"rope_type":"default","use_fope":false},"rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":1.0,
++    \\"rope_type":"default","use_fope":false},"attention_sink_bias":false,"num_key_value_heads":2,"head_dim":128,
++    \\"block_size":8,"num_target_layers":null,"has_embed_tokens":false,"dflash_config":{"block_size":8,
++    \\"target_layer_ids":[19,23,27,31,35],"num_target_layers":null,"mask_token_id":248077,"attention_mode":"gqa",
++    \\"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16,"output_multiplier":1.0,
++    \\"final_logit_softcapping":null,"projector_type":null,"attention_sink_bias":false,"attention_value_scale":null},
++    \\"architectures":["DFlash2DraftModel"],"dtype":"bfloat16"}
++;
++test "Qwen4-35B-A3B's DFlash2: 16 heads over 2 and five taps over the parent's 40; a non-plain rope or knob refused" {
++    const a = std.testing.allocator;
++    const c = try parseWith(a, qwen4_fixture, .{ .layers = 40 });
++    try std.testing.expectEqual(@as(u32, 16), c.heads);
++    try std.testing.expectEqual(@as(u32, 2), c.kv_heads);
++    try std.testing.expectEqual(@as(u32, 40), c.target_layers);
++    try std.testing.expectEqualSlices(u32, qwen4_tap_ids[0..5], c.tapIds());
++    try std.testing.expectEqual(@as(u32, 10240), c.tapWidth());
++    try std.testing.expect(c.causal);
++    const bidirectional = try std.mem.replaceOwned(u8, a, qwen4_fixture, "\"is_causal\":true", "\"is_causal\":false");
++    defer a.free(bidirectional);
++    try std.testing.expectError(error.NotStockDFlash2, parseWith(a, bidirectional, .{ .layers = 40 }));
++    try c.bind(2048, 248320, 40);
++    try std.testing.expectError(error.DraftTargetLayersMissing, parse(a, qwen4_fixture));
++    try std.testing.expectError(error.BadDraftConfig, parseWith(a, qwen4_fixture, .{ .layers = 48 }));
++    const edits = [_][2][]const u8{
++        .{ "\"rope_scaling\":{\"rope_theta\":10000000,\"partial_rotary_factor\":1.0", "\"rope_scaling\":{\"rope_theta\":10000000,\"partial_rotary_factor\":0.5" },
++        .{ "\"rope_scaling\":{\"rope_theta\":10000000,", "\"rope_scaling\":{\"rope_theta\":1000000," },
++        .{ "\"output_multiplier\":1.0", "\"output_multiplier\":2.0" },
++        .{ "\"final_logit_softcapping\":null", "\"final_logit_softcapping\":30.0" },
++        .{ "\"attention_value_scale\":null", "\"attention_value_scale\":0.5" },
++    };
++    for (edits) |e| {
++        const changed = try std.mem.replaceOwned(u8, a, qwen4_fixture, e[0], e[1]);
++        defer a.free(changed);
++        try std.testing.expect(!std.mem.eql(u8, changed, qwen4_fixture));
++        try std.testing.expectError(error.BadDraftConfig, parseWith(a, changed, .{ .layers = 40 }));
++    }
++}
+diff --git a/zig/src/families/qwen27/dflash/runtime_backend.zig b/zig/src/families/qwen27/dflash/runtime_backend.zig
+index 889e52880..44514abb0 100644
+--- a/zig/src/families/qwen27/dflash/runtime_backend.zig
++++ b/zig/src/families/qwen27/dflash/runtime_backend.zig
+@@ -87,10 +87,11 @@ pub const Backend = struct {
+         errdefer if (attention_full) |x| x.deinit();
+         const topk = try core.bf16_topk_gpu.Ops.init(target.device);
+         errdefer topk.deinit();
+-        var head = try @import("runtime_head.zig").Head.init(a, target.device, target.weights.head);
++        // a foreign head encodes itself over the whole vocabulary: nothing of this family's to trim or compile
++        var head = if (target.foreign != null) @import("runtime_head.zig").Head{ .allocator = a, .linear = undefined } else try @import("runtime_head.zig").Head.init(a, target.device, target.weights.head);
+         errdefer head.deinit();
+         // the trimmed head's shape is the drafter's own: compile its pipeline here, not in the first draft round
+-        try target.kernels.prepareDecode(head.linear);
++        if (target.foreign == null) try target.kernels.prepareDecode(head.linear);
+         const caches = try newCaches(a, target.device, c, c.layers);
+         return .{ .allocator = a, .target = target, .checkpoint = checkpoint, .config = c, .primitives = primitives, .attention = attention, .attention_full = attention_full, .topk = topk, .head = head, .frame = .{ .allocator = a, .device = target.device, .queue = target.queue }, .caches = caches };
+     }
+diff --git a/zig/src/families/qwen27/dflash/runtime_callbacks.zig b/zig/src/families/qwen27/dflash/runtime_callbacks.zig
+index 00d693848..e95ce9207 100644
+--- a/zig/src/families/qwen27/dflash/runtime_callbacks.zig
++++ b/zig/src/families/qwen27/dflash/runtime_callbacks.zig
+@@ -53,6 +53,16 @@ fn norm(ptr: *anyopaque, epoch: u64, x: op.View, p: op.Norm) !op.View {
+ fn embed(ptr: *anyopaque, epoch: u64, _: ck.Linear, ids: []const u32) !op.View {
+     const b = backend(ptr);
+     const e = try b.encoder(epoch);
++    if (b.target.foreign) |f| { // the target's host table: each row copied into the frame as it is encoded
++        const width = @as(usize, b.config.hidden) * 2;
++        const y = try b.frame.alloc(@intCast(ids.len), b.config.hidden, .bf16);
++        const out = try b.frame.ref(y);
++        for (ids, 0..) |id, r| {
++            if (id >= b.config.vocab or f.table.len != @as(usize, b.config.vocab) * width) return error.DraftOperatorShape;
++            @memcpy(out.buf.contents()[out.off + r * width ..][0..width], f.table[@as(usize, id) * width ..][0..width]);
++        }
++        return y;
++    }
+     const tokens = try b.frame.alloc(@intCast(ids.len), 1, .u32);
+     const r = try b.frame.ref(tokens);
+     @memcpy(r.buf.slice(u32, ids.len), ids);
+@@ -111,6 +121,13 @@ fn maskRows(ptr: *anyopaque, epoch: u64, x: op.View, first: u32, rows: u32) !op.
+ fn head(ptr: *anyopaque, epoch: u64, x: op.View) !op.Head {
+     const b = backend(ptr);
+     const e = try b.encoder(epoch);
++    if (b.target.foreign) |f| {
++        if (x.stride != x.width) return error.DraftOperatorShape;
++        const y = try b.frame.alloc(x.rows, b.config.vocab, .bf16);
++        try f.head(f.ptr, e, try b.frame.ref(x), try b.frame.ref(y), x.rows);
++        e.barrier();
++        return .{ .logits = y, .token_ids = null };
++    }
+     const y = try b.frame.alloc(x.rows, b.head.linear.n, .bf16);
+     const input = try b.frame.ref(x);
+     const output = try b.frame.ref(y);
+diff --git a/zig/src/families/qwen27/dflash/runtime_context.zig b/zig/src/families/qwen27/dflash/runtime_context.zig
+index f50cd9f45..e75fff9b3 100644
+--- a/zig/src/families/qwen27/dflash/runtime_context.zig
++++ b/zig/src/families/qwen27/dflash/runtime_context.zig
+@@ -136,7 +136,7 @@ fn attendRows(b: *Backend, e: @import("metal").ComputeEncoder, p: op.Attention,
+     try b.copy(e, .{ .buf = own_v.buf, .off = own_v.off + @as(usize, first) * p.values.stride * 2 }, .{ .buf = v.buf, .off = v.off + off }, rows, p.values.width);
+     const mask = try b.frame.alloc(rows, keys, .u8);
+     const mask_ref = try b.frame.ref(mask);
+-    try fillMask(mask_ref.buf.contents()[mask_ref.off..][0 .. @as(usize, rows) * keys], context_rows, rows, window, b.config.block);
++    try fillMask(mask_ref.buf.contents()[mask_ref.off..][0 .. @as(usize, rows) * keys], context_rows, rows, window, b.config.block, b.config.causal);
+     const q = try b.frame.ref(p.query);
+     const y = try b.frame.ref(result);
+     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(b.config.head_dim)));
+@@ -157,8 +157,8 @@ test "a sliding layer attends its own window of a longer kept context, a full la
+     try std.testing.expectEqual(@as(u64, 0), layerContext(kept, 32768).begin);
+     try std.testing.expectEqual(@as(u64, 7), layerContext(.{ .cache = 1, .begin = 7, .end = 100 }, 4096).begin);
+ }
+-/// Slots before `trained` cannot see later slots, retaining their trained-block mask.
+-pub fn fillMask(out: []u8, context_rows: u32, queries: u32, window: u32, trained: u32) !void {
++/// Slots before `trained` keep their trained-block mask (no later slot); `causal`: no slot sees a later one.
++pub fn fillMask(out: []u8, context_rows: u32, queries: u32, window: u32, trained: u32, causal: bool) !void {
+     if (queries == 0 or window == 0 or context_rows >= window or trained == 0) return error.BadDraftContext;
+     const keys = try std.math.add(u32, context_rows, queries);
+     if (out.len != try std.math.mul(usize, queries, keys)) return error.BadDraftContext;
+@@ -167,6 +167,7 @@ pub fn fillMask(out: []u8, context_rows: u32, queries: u32, window: u32, trained
+         const hidden = @min(context_rows, (@as(usize, context_rows) + query + 1) -| window);
+         @memset(out[query * keys ..][0..hidden], 0);
+         if (query < trained and queries > trained) @memset(out[query * keys + context_rows + trained ..][0 .. queries - trained], 0);
++        if (causal) @memset(out[query * keys + context_rows + query + 1 ..][0 .. queries - query - 1], 0);
+     }
+ }
+ test "sliding context advances per query; trained slots see no later slot, later slots see every slot" {
+@@ -177,7 +178,7 @@ test "sliding context advances per query; trained slots see no later slot, later
+             const keys = context + queries;
+             const mask = try a.alloc(u8, keys * queries);
+             defer a.free(mask);
+-            try fillMask(mask, context, queries, window, 8);
++            try fillMask(mask, context, queries, window, 8, false);
+             for (0..queries) |query| for (0..keys) |key| {
+                 const late = key >= context + 8 and query < 8;
+                 const visible = (key >= context or context + query < key + window) and !late;
+@@ -195,7 +196,7 @@ test "sliding context advances per query while every proposal slot remains visib
+             const keys = context + queries;
+             const mask = try a.alloc(u8, keys * queries);
+             defer a.free(mask);
+-            try fillMask(mask, context, queries, window, queries);
++            try fillMask(mask, context, queries, window, queries, false);
+             for (0..queries) |query| for (0..keys) |key| {
+                 const visible = key >= context or context + query < key + window;
+                 try std.testing.expectEqual(@as(u8, @intFromBool(visible)), mask[query * keys + key]);
+@@ -203,3 +204,19 @@ test "sliding context advances per query while every proposal slot remains visib
+         }
+     }
+ }
++
++test "a causal block: each slot sees its sliding context and the slots up to itself, none after" {
++    const a = std.testing.allocator;
++    for ([_]u32{ 0, 1, 63, 2047 }) |context| {
++        const window: u32 = if (context == 2047) 2048 else 64;
++        const queries: u32 = 8;
++        const keys = context + queries;
++        const mask = try a.alloc(u8, keys * queries);
++        defer a.free(mask);
++        try fillMask(mask, context, queries, window, queries, true);
++        for (0..queries) |query| for (0..keys) |key| {
++            const visible = (key >= context or context + query < key + window) and key <= context + query;
++            try std.testing.expectEqual(@as(u8, @intFromBool(visible)), mask[query * keys + key]);
++        };
++    }
++}
+diff --git a/zig/src/families/qwen27/dflash/runtime_model.zig b/zig/src/families/qwen27/dflash/runtime_model.zig
+index c6a33b83b..c7f356c0e 100644
+--- a/zig/src/families/qwen27/dflash/runtime_model.zig
++++ b/zig/src/families/qwen27/dflash/runtime_model.zig
+@@ -437,11 +437,11 @@ pub const Context = struct {
+ 
+ pub fn loadGraph(a: std.mem.Allocator, b: *Backend) !weights.Graph {
+     const target = b.target;
+-    const prefix: []const u8 = if (target.checkpoint.has("language_model.model.embed_tokens.weight")) "language_model." else "";
+     var arena = std.heap.ArenaAllocator.init(a);
+     defer arena.deinit();
+     const local = arena.allocator();
+-    const embed = try binding(local, target, prefix, "model.embed_tokens", .{ .bits = target.weights.embed.bits, .group_size = target.weights.embed.group });
++    // a foreign target's table is the dense binding the graph validates; its rows are copied on the host
++    const embed: ck.Linear = if (target.foreign) |f| .{ .dense = hostTable(f.table, target.config.vocab, target.config.hidden) } else try binding(local, target, if (target.checkpoint.has("language_model.model.embed_tokens.weight")) "language_model." else "", "model.embed_tokens", .{ .bits = target.weights.embed.bits, .group_size = target.weights.embed.group });
+     var names: std.ArrayList([]const u8) = .empty;
+     var iterator = b.checkpoint.tensors.keyIterator();
+     while (iterator.next()) |name| try names.append(local, name.*);
+@@ -449,6 +449,12 @@ pub fn loadGraph(a: std.mem.Allocator, b: *Backend) !weights.Graph {
+     while (later.next()) |name| try names.append(local, name.*);
+     return weights.load(a, .{ .source = b.source(), .names = names.items }, b.config, embed);
+ }
++fn hostTable(bytes: []const u8, vocab: usize, hidden: usize) ck.Tensor {
++    var shape: @FieldType(ck.Tensor, "shape") = @splat(1);
++    shape[0] = vocab;
++    shape[1] = hidden;
++    return .{ .dtype = .bf16, .rank = 2, .shape = shape, .bytes = bytes };
++}
+ fn binding(a: std.mem.Allocator, target: backend_mod.Target, prefix: []const u8, module: []const u8, format: @import("../affine.zig").Spec) !ck.Linear {
+     const stem = try std.mem.concat(a, u8, &.{ prefix, module });
+     const w = try @import("runtime_target.zig").wordView(Backend.cpu(try target.checkpoint.get(try std.mem.concat(a, u8, &.{ stem, ".weight" }))));
+diff --git a/zig/src/families/qwen27/dflash/runtime_target.zig b/zig/src/families/qwen27/dflash/runtime_target.zig
+index cb7693d57..d79cc3c54 100644
+--- a/zig/src/families/qwen27/dflash/runtime_target.zig
++++ b/zig/src/families/qwen27/dflash/runtime_target.zig
+@@ -2,6 +2,12 @@
+ const mtl = @import("metal");
+ const core = @import("core");
+ const projection = @import("../projection.zig");
++/// Another family's embedding and head: its host BF16 table, and a head it encodes into the draft frame itself.
++pub const Foreign = struct {
++    ptr: *anyopaque,
++    table: []const u8, // [vocab][hidden] BF16, host-readable
++    head: *const fn (ptr: *anyopaque, e: mtl.ComputeEncoder, x: core.draft_ops.Ref, y: core.draft_ops.Ref, rows: u32) anyerror!void,
++};
+ pub const Target = struct {
+     device: mtl.Device,
+     queue: mtl.Queue,
+@@ -11,6 +17,7 @@ pub const Target = struct {
+     kernels: *@import("../quant_gpu.zig").Kernels,
+     glue: *@import("../glue_gpu.zig").Kernels,
+     dims: projection.Ref,
++    foreign: ?Foreign = null, // set: `weights` and `checkpoint` are unused, the embedding and head are these
+ 
+     pub fn qwen(m: *@import("../model.zig").Model) Target {
+         return .{ .device = m.device, .queue = m.queue, .checkpoint = &m.checkpoint, .config = .{ .hidden = m.config.hidden, .vocab = m.config.vocab, .layers = m.config.layers }, .weights = .{ .embed = m.weights.embed, .head = m.weights.head }, .kernels = &m.kernels, .glue = &m.glue, .dims = m.frame.get(.dims) };
+diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
+index ead79739a..3c0b80299 100644
+--- a/zig/src/families/qwen4/engine.zig
++++ b/zig/src/families/qwen4/engine.zig
+@@ -33,6 +33,7 @@ pub fn Engine(comptime G: type) type {
+         plan: admission.Plan = undefined,
+         slots: []Slot = undefined,
+         created: usize = 0,
++        taps: @import("taps.zig").Taps(B) = .{}, // a drafter's layers (prepareTaps) and each slot's last rows of them
+         failed: std.atomic.Value(bool) = .init(false),
+         pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, b: *B, o: admission.Options, p: *cfg.Problem, loader: anytype) !*Self {
+             // A supplied backend may not transfer pending work into a new engine's cold teardown path.
+@@ -89,6 +90,7 @@ pub fn Engine(comptime G: type) type {
+         }
+         /// Cold construction queues no inference; normal teardown proves completion before entering here.
+         fn drop(e: *Self) void {
++            if (e.taps.active()) e.taps.deinit(e.a, e.backend);
+             if (e.stage == .slots) {
+                 for (e.slots[0..e.created]) |*slot| {
+                     e.backend.release(slot.last);
+@@ -133,6 +135,13 @@ pub fn Engine(comptime G: type) type {
+             return error.Qwen4NoStreamSlot;
+         }
+         pub const slotOf = own;
++        /// Each later forward writes, per layer L here, layer L+1's attention mix of its rows into the slot's tap rows.
++        pub fn prepareTaps(e: *Self, ids: []const u32) !void {
++            try e.taps.prepare(e.a, e.backend, ids, e.c.layers, e.c.hidden, e.slots.len);
++        }
++        pub fn slotIndex(e: *const Self, slot: *const Slot) usize {
++            return (@intFromPtr(slot) - @intFromPtr(e.slots.ptr)) / @sizeOf(Slot);
++        }
+         fn own(e: *Self, state: *State) !*Slot {
+             for (e.slots) |*slot| if (&slot.state == state and slot.leased) return slot;
+             return error.Qwen4ForeignStream;
+@@ -163,20 +172,23 @@ pub fn Engine(comptime G: type) type {
+             };
+             errdefer {
+                 e.fail();
++                for (items) |item| if (e.own(item.state)) |slot| e.taps.forget(e.slotIndex(slot)) else |_| {};
+                 batch.poison();
+                 for (items) |item| item.state.base_valid = false;
+                 e.gpu.discard();
+             }
+             var splices: std.ArrayList(@import("image_rows.zig").Splice) = .empty;
+             defer splices.deinit(e.a);
++            var taps: [128]@import("taps.zig").Taps(B).Dest = undefined;
+             off = 0;
+-            for (items) |item| {
++            for (items, 0..) |item, i| {
+                 if (item.images) |rows| try @import("image_rows.zig").splices(&splices, e.a, rows.*, item.state.pos, item.tokens.len, off, e.c.hidden);
++                if (e.taps.active()) taps[i] = try e.taps.dest(e.slotIndex(try e.own(item.state)), off, item.tokens.len, item.state.pos);
+                 off += item.tokens.len;
+             }
+             try e.scratch.rewind(0);
+             try batch.begin();
+-            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .splices = splices.items };
++            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .splices = splices.items, .taps = if (e.taps.active()) taps[0..items.len] else &.{}, .tap_layers = e.taps.layers, .tap_width = e.taps.rowBytes() / 2 };
+             const logits = try graph.forward(&ops, geometry, &batch, tokens);
+             off = 0;
+             for (items) |item| {
+@@ -204,6 +216,7 @@ pub fn Engine(comptime G: type) type {
+         pub fn release(e: *Self, slot: *Slot) !void {
+             _ = try e.own(&slot.state);
+             if (slot.state.rows != 0) try e.keep(slot, 0);
++            e.taps.forget(e.slotIndex(slot));
+             slot.leased = false;
+             slot.has_logits = false;
+         }
+diff --git a/zig/src/families/qwen4/engine_test.zig b/zig/src/families/qwen4/engine_test.zig
+index 81571ca07..f60528f0a 100644
+--- a/zig/src/families/qwen4/engine_test.zig
++++ b/zig/src/families/qwen4/engine_test.zig
+@@ -66,14 +66,26 @@ pub const G = struct {
+         g.project_rows = @max(g.project_rows, x.rows);
+         try zero(y);
+     }
+-    pub fn hcNorm(_: *G, _: Model.Norm, _: Tensor, _: Tensor, y: Tensor, _: f32) !void {
+-        try zero(y);
++    /// The streams unchanged (a unit norm), so the mix below and a drafter's tap of it carry the residual's values.
++    pub fn hcNorm(_: *G, _: Model.Norm, x: Tensor, _: Tensor, y: Tensor, _: f32) !void {
++        @memcpy(y.buffer[y.offset..][0..try y.bytes()], x.buffer[x.offset..][0..try x.bytes()]);
+     }
+     pub fn hcActivation(_: *G, _: Tensor, y: Tensor, _: usize, _: bool) !void {
+         try zero(y);
+     }
+-    pub fn hcMix(_: *G, _: Tensor, _: Tensor, y: Tensor, _: Tensor) !void {
+-        try zero(y);
++    /// Each row: the fp32 mean of its BF16 streams, rounded to nearest even once.
++    pub fn hcMix(_: *G, _: Tensor, x: Tensor, y: Tensor, _: Tensor) !void {
++        const streams = x.width / y.width;
++        for (0..y.rows) |r| for (0..y.width) |c| {
++            var s: f32 = 0;
++            for (0..streams) |k| {
++                const bits = std.mem.readInt(u16, x.buffer[x.offset + ((r * streams + k) * y.width + c) * 2 ..][0..2], .little);
++                s += @bitCast(@as(u32, bits) << 16);
++            }
++            const v: u32 = @bitCast(s / @as(f32, @floatFromInt(streams)));
++            const rounded: u16 = @intCast((v + 0x7fff + ((v >> 16) & 1)) >> 16);
++            std.mem.writeInt(u16, y.buffer[y.offset + (r * y.width + c) * 2 ..][0..2], rounded, .little);
++        };
+     }
+     pub fn writeback(_: *G, _: Tensor, _: Tensor, _: Tensor, _: Tensor) !void {}
+     pub fn swiglu(_: *G, _: Tensor, _: Tensor, y: Tensor) !void {
+@@ -91,6 +103,11 @@ pub const G = struct {
+     pub fn indexed(_: *G, _: *Arena, _: Model.Indexed, _: anytype, _: usize, _: Tensor, y: Tensor) !void {
+         try zero(y);
+     }
++    /// `n` rows of the attention mix `x` (BF16 here) into a tap buffer at column `col` (q4_tap_bf16's copy).
++    pub fn tapMix(_: *G, x: Tensor, row: usize, n: usize, hidden: usize, out: B.Buffer, col: usize, width: usize) !void {
++        if (x.kind != .bf16 or x.width != hidden or row + n > x.rows or col + hidden > width) return error.Qwen4TapShape;
++        for (0..n) |r| @memcpy(out[(r * width + col) * 2 ..][0 .. hidden * 2], x.buffer[x.offset + (row + r) * hidden * 2 ..][0 .. hidden * 2]);
++    }
+     pub fn ple(g: *G, _: *Arena, _: Model.Ple, state: anytype, layer: usize, _: Tensor, h: Tensor, _: Tensor, _: Tensor, _: Tensor) !void {
+         const range = state.layout.layers[layer].ple;
+         const src = try state.current(range);
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index 3b39ddf1e..87e3fc001 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -19,6 +19,9 @@ pub fn Ops(comptime G: type) type {
+         hidden: ?Tensor = null,
+         splices: []const @import("image_rows.zig").Splice = &.{}, // image rows over their placeholders' embeddings
+         layer_mark: usize = 0,
++        taps: []const @import("taps.zig").Taps(B).Dest = &.{}, // where each segment's tapped rows go
++        tap_layers: []const u32 = &.{}, // the drafter's layers, in its row order
++        tap_width: usize = 0, // a tap row's BF16 values: the layers times hidden
+         trace: ?@import("node_trace.zig").Sink(B) = null,
+         trace_layer: ?usize = null,
+         trace_scope: []const u8 = "",
+@@ -111,8 +114,23 @@ pub fn Ops(comptime G: type) type {
+             try o.note(o.trace_layer, o.trace_scope, "mix", out);
+             return out;
+         }
+-        /// The whole boundary in fp32 where the backend has it: norm, down and inject, then up and mix.
++        /// A boundary's mix; layer L+1's attention mix is also tap L's row (the drafter reads the next layer's input).
+         pub fn hyper(o: *Self, layer: usize, b: graph.Boundary, h: Tensor, eps: f32, inject: bool) !Mixed {
++            const m = try o.hyperOf(layer, b, h, eps, inject);
++            if (b == .attention and layer > 0) try o.tap(layer - 1, m.mixed);
++            return m;
++        }
++        fn tap(o: *Self, id: usize, mixed: Tensor) !void {
++            if (comptime !@hasDecl(G, "tapMix")) {
++                if (o.tap_layers.len > 0) return error.Qwen4TapsUnsupported;
++                return;
++            }
++            for (o.tap_layers, 0..) |l, col| if (l == id) for (o.taps) |d| {
++                try o.gpu.tapMix(mixed, d.row, d.n, o.model.c.hidden, d.buffer, col * o.model.c.hidden, o.tap_width);
++            };
++        }
++        /// The whole boundary in fp32 where the backend has it: norm, down and inject, then up and mix.
++        fn hyperOf(o: *Self, layer: usize, b: graph.Boundary, h: Tensor, eps: f32, inject: bool) !Mixed {
+             const c = o.model.c;
+             if (comptime !@hasDecl(G, "hc32")) return o.hyperSteps(layer, b, h, eps, inject);
+             if (!o.gpu.hasHc32()) return o.hyperSteps(layer, b, h, eps, inject);
+diff --git a/zig/src/families/qwen4/lane_snapshots_test.zig b/zig/src/families/qwen4/lane_snapshots_test.zig
+index f2b9fd7e2..34a174bf2 100644
+--- a/zig/src/families/qwen4/lane_snapshots_test.zig
++++ b/zig/src/families/qwen4/lane_snapshots_test.zig
+@@ -44,6 +44,10 @@ test "Qwen4 native serve admission: unsupported switches name their refusal befo
+     images.vision = .{};
+     try t.expect(std.mem.indexOf(u8, native.refusal(images, false).?, "--vision") != null);
+     try t.expectEqual(@as(?[]const u8, null), native.refusal(images, true));
++    var drafted = base;
++    drafted.drafter = "draft";
++    try t.expect(std.mem.indexOf(u8, native.refusal(drafted, false).?, "--drafter") != null);
++    try t.expectEqual(@as(?[]const u8, null), native.refusal(drafted, true));
+     const Case = struct { field: []const u8, value: Api.Open };
+     const cases = [_]Case{
+         .{ .field = "--tp", .value = blk: {
+diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
+index 031a64c37..75ce20c2f 100644
+--- a/zig/src/families/qwen4/lanes_adapter.zig
++++ b/zig/src/families/qwen4/lanes_adapter.zig
+@@ -12,6 +12,8 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+     const B = E.Storage;
+     // presence and frequency penalties where the drawer lowers rows (Metal); elsewhere a request for them is refused
+     const penalizes = @hasDecl(D, "penalize");
++    // an external drafter's tapped rows where the device writes them (Metal), read on the host from the slot's buffer
++    const taps = @hasDecl(E.Gpu, "tapMix");
+     return struct {
+         const Self = @This();
+         pub const Stream = L.Stream;
+@@ -43,7 +45,7 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+             return .{ .exact_width = @intCast(l.e.o.window), .hidden_rows = true, .batch_rows = @intCast(l.e.plan.rows), .max_streams = @intCast(l.lanes.len), .streams_exact = true, .copy_drafts = true };
+         }
+         pub fn backend(l: *Self) be.Backend {
+-            return .{ .ptr = l, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true }, .penalties = penalizes };
++            return .{ .ptr = l, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true, .prepare_features = if (taps) prepareFeatures else null, .features = if (taps) features else null, .prefill_features = if (taps) prefillFeatures else null }, .penalties = penalizes };
+         }
+         fn self(p: *anyopaque) *Self {
+             return @ptrCast(@alignCast(p));
+@@ -161,6 +163,18 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+             };
+             return end == s.prompt_len;
+         }
++        /// The prompt pass, `sink` taking each chunk's tap rows as it completes: the taps hold one forward's rows.
++        fn prefillFeatures(p: *anyopaque, s: *L.Stream, ids: []const u32, sink: be.FeatureSink) !void {
++            const l = self(p);
++            while (true) {
++                const before: ?u64 = if (l.find(s)) |lane| lane.filled else |_| null;
++                const done = try step(p, s, 0);
++                const from = before orelse s.cached; // a restored pass starts at its kept state
++                const to = (try l.find(s)).filled;
++                if (to > from) try sink.take(sink.ptr, s, try features(p, s, ids, from, @intCast(to - from)), from);
++                if (done) return;
++            }
++        }
+         fn cancelPrefill(p: *anyopaque, s: *L.Stream) !void {
+             const l = self(p);
+             const lane = try l.find(s);
+@@ -318,6 +332,24 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+         fn draft(_: *anyopaque, requests: []const be.DraftRequest) !void {
+             for (requests) |r| if (r.depth != 0 or r.lanes != null or r.early) return error.Qwen4NoDraftHead;
+         }
++        fn prepareFeatures(p: *anyopaque, ids: []const u32) !void {
++            try self(p).e.prepareTaps(ids);
++        }
++        /// Rows [start, start + count) of the stream's last forward, once that forward has completed.
++        fn features(p: *anyopaque, s: *L.Stream, ids: []const u32, start: u64, count: u32) !be.Features {
++            const l = self(p);
++            if (!std.mem.eql(u32, ids, l.e.taps.layers)) return error.Qwen4TapLayer;
++            const slot = (try l.find(s)).slot orelse return error.Qwen4ForeignStream;
++            const i = l.e.slotIndex(slot);
++            const at = try l.e.taps.span(i, start, count);
++            l.e.backend.drain() catch |err| {
++                l.e.fail();
++                return err;
++            };
++            const buffer = l.e.taps.buffers[i];
++            const host = if (comptime @typeInfo(B.Buffer) == .pointer) buffer.ptr else buffer.contents(); // a host fake's slice
++            return .{ .buffer = @intFromPtr(host), .offset = at, .rows = count, .row_bytes = @intCast(l.e.taps.rowBytes()), .space = .host, .dtype = .bf16 };
++        }
+         fn release(p: *anyopaque, s: *L.Stream) void {
+             const l = self(p);
+             const lane = l.find(s) catch return;
+diff --git a/zig/src/families/qwen4/lanes_adapter_test.zig b/zig/src/families/qwen4/lanes_adapter_test.zig
+index e173dd48a..c32fd398b 100644
+--- a/zig/src/families/qwen4/lanes_adapter_test.zig
++++ b/zig/src/families/qwen4/lanes_adapter_test.zig
+@@ -37,6 +37,10 @@ pub const Fixture = struct {
+     d: *D,
+     adapter: *A,
+     pub fn open() !Fixture {
++        return openWith(false);
++    }
++    /// `nonzero`: the checkpoint's tensors hold distinct values (reader_fixture.writeNonzero), not zeros.
++    pub fn openWith(nonzero: bool) !Fixture {
+         var mem: std.heap.ArenaAllocator = .init(a);
+         errdefer mem.deinit();
+         const m = mem.allocator();
+@@ -47,7 +51,7 @@ pub const Fixture = struct {
+         var c = try @import("config.zig").parse(a, text, &p);
+         defer c.deinit();
+         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = text });
+-        try @import("reader_fixture.zig").write(tmp, m, &c, false);
++        if (nonzero) try @import("reader_fixture.zig").writeNonzero(tmp, m, &c) else try @import("reader_fixture.zig").write(tmp, m, &c, false);
+         const path = try std.fmt.allocPrint(m, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+         const b = try a.create(support.B);
+         b.* = .{};
+diff --git a/zig/src/families/qwen4/lanes_taps_test.zig b/zig/src/families/qwen4/lanes_taps_test.zig
+new file mode 100644
+index 000000000..d4e53025a
+--- /dev/null
++++ b/zig/src/families/qwen4/lanes_taps_test.zig
+@@ -0,0 +1,75 @@
++//! A drafter's taps through the actual adapter and engine: each forward's rows in its slot, and only those held.
++const std = @import("std");
++const t = std.testing;
++const a = t.allocator;
++const L = @import("core").lanes;
++const support = @import("engine_test.zig");
++const fixture = @import("lanes_adapter_test.zig");
++const E = @import("engine.zig").Engine(support.G);
++const A = @import("lanes_adapter.zig").Adapter(E, fixture.D, L);
++
++/// Row `r`'s tap (layer 1's attention mix) against the embedding of `id`: every stream starts from it, layers add 0.
++fn expectRow(e: *E, f: L.backend.Features, r: usize, id: u32) !void {
++    var p: @import("config.zig").Problem = .{};
++    var want: [256]u16 = undefined;
++    try e.model.weights.lookup(e.model.embedding, id, &want, &p);
++    const bytes: [*]const u8 = @ptrFromInt(f.buffer + f.offset + r * f.row_bytes);
++    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&want), bytes[0..512]);
++}
++
++test "Qwen4 lanes: tap rows are the next layer's attention mix over the stream's last forward; others refused" {
++    var f = try fixture.Fixture.openWith(true);
++    defer f.close();
++    var d: fixture.D = .{};
++    var v = try A.init(a, f.e, &d);
++    defer v.deinitDrained();
++    const b = v.backend();
++    const ids = [_]u32{0}; // the 2-layer fixture: tap 0 is layer 1's mix, and layer 1 has none to tap
++    try b.vtable.prepare_features.?(b.ptr, &ids);
++    var s = try L.Stream.init(a, .{ .id = "taps", .prompt = &.{ 3, 5, 7 }, .max_new = 4 });
++    defer s.deinit(a);
++    try b.prefill(&s);
++    const prompt = try b.features(&s, &ids, 0, 3);
++    try t.expectEqual(L.backend.Features.Space.host, prompt.space);
++    try t.expectEqual(@as(u32, 256 * 2), prompt.row_bytes);
++    for ([_]u32{ 3, 5, 7 }, 0..) |id, r| try expectRow(f.e, prompt, r, id);
++    const tail = try b.features(&s, &ids, 2, 1);
++    try expectRow(f.e, tail, 0, 7);
++    try t.expectError(error.Qwen4TapsNotHeld, b.features(&s, &ids, 1, 3));
++    try t.expectError(error.Qwen4TapLayer, b.features(&s, &.{1}, 0, 1));
++    // the next forward (one row at position 3) replaces the prompt's rows
++    _ = try b.read(try b.first(&s, 3));
++    try s.context.append(a, 9);
++    _ = try b.read(try b.queue(&s, .{ .value = 9 }, 4));
++    try expectRow(f.e, try b.features(&s, &ids, 3, 1), 0, 9);
++    try t.expectError(error.Qwen4TapsNotHeld, b.features(&s, &ids, 0, 1));
++    b.release(&s);
++}
++
++test "Qwen4 lanes: a streamed prompt pass hands each chunk's tap rows to the sink as it completes" {
++    var f = try fixture.Fixture.openWith(true);
++    defer f.close();
++    var d: fixture.D = .{};
++    var v = try A.init(a, f.e, &d);
++    defer v.deinitDrained();
++    const b = v.backend();
++    const ids = [_]u32{0}; // the 2-layer fixture: tap 0 is layer 1's mix, and layer 1 has none to tap
++    try b.vtable.prepare_features.?(b.ptr, &ids);
++    const prompt = [_]u32{ 3, 5, 7, 11, 13 };
++    var s = try L.Stream.init(a, .{ .id = "streamed", .prompt = &prompt, .max_new = 4, .chunks = &.{ 2, 3 } });
++    defer s.deinit(a);
++    const Sink = struct {
++        e: *E,
++        next: u64 = 0,
++        fn take(p: *anyopaque, _: *L.Stream, rows: L.backend.Features, start: u64) anyerror!void {
++            const k: *@This() = @ptrCast(@alignCast(p));
++            try t.expectEqual(k.next, start);
++            for (0..rows.rows) |r| try expectRow(k.e, rows, r, prompt[start + r]);
++            k.next = start + rows.rows;
++        }
++    };
++    var sink: Sink = .{ .e = f.e };
++    try b.vtable.prefill_features.?(b.ptr, &s, &ids, .{ .ptr = &sink, .take = Sink.take });
++    try t.expectEqual(@as(u64, prompt.len), sink.next);
++    b.release(&s);
++}
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index b04ab711f..5f726d783 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -35,6 +35,7 @@ pub fn Gpu(comptime M: type) type {
+         lexical: ?Ple = null,
+         exl3: ?Exl3 = null,
+         rope: ?M.Buffer = null,
++        tap: ?@import("metal_taps.zig").Pipelines(M) = null, // a drafter's tap rows (tapMix)
+         trace: ?@import("node_trace.zig").Sink(B) = null,
+         times: ?@import("metal_op_time.zig").Times(M) = null,
+         rows: usize = 0,
+@@ -77,6 +78,7 @@ pub fn Gpu(comptime M: type) type {
+             }
+             if (c.ple_count > 0) out.lexical = try Ple.load(a, b.device, c);
+             if (c.quant.mode == .exl3) out.exl3 = if (Exl3 == void) return error.Qwen4Exl3Backend else try Exl3.load(a, b.device, c);
++            out.tap = try @import("metal_taps.zig").pipelines(M, b.device);
+             return out;
+         }
+         fn drop(g: *Self) void {
+@@ -84,6 +86,10 @@ pub fn Gpu(comptime M: type) type {
+             if (Exl3 != void) if (g.exl3) |*k| k.deinit();
+             inline for (.{ "lexical", "attention", "gdn", "units", "hcf", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
+             if (g.rope) |b| g.backend.release(b);
++            if (g.tap) |p| {
++                p.bf16.deinit();
++                p.f32.deinit();
++            }
+             g.* = undefined;
+         }
+         pub fn close(g: *Self) !void {
+@@ -149,6 +155,10 @@ pub fn Gpu(comptime M: type) type {
+             try g.lap(@tagName(w.params.format), x.rows, @intCast(w.params.n), @intCast(w.params.k));
+         }
+         pub const hc_splits = Hc32.splits;
++        /// `n` rows of a layer's attention-input mix `x` (from `row`) into a tap buffer at column `col`, as BF16.
++        pub fn tapMix(g: *Self, x: Tensor, row: usize, n: usize, hidden: usize, out: M.Buffer, col: usize, width: usize) !void {
++            try @import("metal_taps.zig").encode(M, try g.encoder(), g.tap orelse return error.Qwen4TapsUnsupported, x, row, n, hidden, out, col, width);
++        }
+         pub fn hasHc32(g: *const Self) bool {
+             return g.hcf != null;
+         }
+diff --git a/zig/src/families/qwen4/metal_taps.zig b/zig/src/families/qwen4/metal_taps.zig
+new file mode 100644
+index 000000000..c1bdb2b1b
+--- /dev/null
++++ b/zig/src/families/qwen4/metal_taps.zig
+@@ -0,0 +1,93 @@
++//! A drafter's tap rows on Metal: layer L+1's attention-input HC mix of the streams, rounded once to BF16.
++const std = @import("std");
++
++/// x: rows `hidden` wide (BF16, or fp32 on the tensor-unit path, rounded to nearest even); out: rows `width` wide.
++pub const source =
++    \\#include <metal_stdlib>
++    \\using namespace metal;
++    \\struct q4_tap { uint hidden; uint width; uint col; };
++    \\kernel void q4_tap_bf16(const device bfloat* x [[buffer(0)]], device bfloat* out [[buffer(1)]],
++    \\    constant q4_tap& a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
++    \\  if (gid.x >= a.hidden) return;
++    \\  out[ulong(gid.y) * a.width + a.col + gid.x] = x[ulong(gid.y) * a.hidden + gid.x];
++    \\}
++    \\kernel void q4_tap_f32(const device float* x [[buffer(0)]], device bfloat* out [[buffer(1)]],
++    \\    constant q4_tap& a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
++    \\  if (gid.x >= a.hidden) return;
++    \\  out[ulong(gid.y) * a.width + a.col + gid.x] = bfloat(x[ulong(gid.y) * a.hidden + gid.x]);
++    \\}
++    \\
++;
++pub const Args = extern struct { hidden: u32, width: u32, col: u32 };
++/// The BF16 and fp32 sources' pipelines.
++pub fn Pipelines(comptime M: type) type {
++    return struct { bf16: M.Pipeline, f32: M.Pipeline };
++}
++
++pub fn pipelines(comptime M: type, device: M.Device) !Pipelines(M) {
++    const lib = try M.Library.fromSource(device, source, M.CompileOptions.mlx());
++    defer lib.deinit();
++    const bf16 = try M.Pipeline.init(device, lib, "q4_tap_bf16", false);
++    errdefer bf16.deinit();
++    return .{ .bf16 = bf16, .f32 = try M.Pipeline.init(device, lib, "q4_tap_f32", false) };
++}
++
++/// `n` rows of `x` (from its row `row`) into `out`'s first `n` rows at column `col` of `width`.
++pub fn encode(comptime M: type, e: M.ComputeEncoder, p: Pipelines(M), x: anytype, row: usize, n: usize, hidden: usize, out: M.Buffer, col: usize, width: usize) !void {
++    const elem: usize = if (x.kind == .bf16) 2 else if (x.kind == .f32) 4 else return error.Qwen4TapShape;
++    if (x.width != hidden or row > x.rows or n > x.rows - row or n == 0) return error.Qwen4TapShape;
++    if (col + hidden > width or n * width * 2 > out.length()) return error.Qwen4TapShape;
++    e.setPipeline(if (elem == 2) p.bf16 else p.f32);
++    e.setBuffer(x.buffer, x.offset + row * x.width * elem, 0);
++    e.setBuffer(out, 0, 1);
++    const args: Args = .{ .hidden = @intCast(hidden), .width = @intCast(width), .col = @intCast(col) };
++    e.setBytes(std.mem.asBytes(&args), 2);
++    e.dispatchThreads(M.Size.of(hidden, n, 1), M.Size.of(256, 1, 1));
++    e.barrier();
++}
++
++/// The device gate's check: both sources' rows land bit for bit, fp32 rounded to nearest even (ties included).
++pub fn gate(comptime M: type, device: M.Device, queue: M.Queue) !void {
++    const View = struct { kind: enum { bf16, f32 }, buffer: M.Buffer, offset: usize, rows: usize, width: usize };
++    const p = try pipelines(M, device);
++    defer {
++        p.bf16.deinit();
++        p.f32.deinit();
++    }
++    const hidden = 300;
++    const rows = 3;
++    const width = 2 * hidden;
++    const x32 = try device.buffer(rows * hidden * 4, 0);
++    defer x32.deinit();
++    const x16 = try device.buffer(rows * hidden * 2, 0);
++    defer x16.deinit();
++    const out = try device.buffer(rows * width * 2, 0);
++    defer out.deinit();
++    const wide = x32.slice(u32, rows * hidden);
++    const narrow = x16.slice(u16, rows * hidden);
++    for (wide, narrow, 0..) |*w, *n, i| {
++        const low: u32 = switch (i % 4) { // exact ties to even and to odd, and either side of them
++            0 => 0x8000,
++            1 => 0x18000,
++            2 => 0x7fff,
++            else => @intCast((i * 0x9e3779b1) & 0xffff),
++        };
++        w.* = ((0x3c00 + @as(u32, @intCast(i % 0x800))) << 16) | low;
++        n.* = @intCast(0x3c00 + (i * 40503) % 0x800); // normal values: a copy keeps every bit
++    }
++    @memset(out.contents()[0..out.length()], 0);
++    const cb = queue.commandBuffer();
++    const e = cb.compute(.serial);
++    try encode(M, e, p, View{ .kind = .f32, .buffer = x32, .offset = 0, .rows = rows, .width = hidden }, 1, 2, hidden, out, 0, width);
++    try encode(M, e, p, View{ .kind = .bf16, .buffer = x16, .offset = 0, .rows = rows, .width = hidden }, 1, 2, hidden, out, hidden, width);
++    e.end();
++    cb.commit();
++    cb.wait();
++    const got = out.slice(u16, rows * width);
++    for (0..2) |r| for (0..hidden) |c| {
++        const v = wide[(r + 1) * hidden + c];
++        const want: u16 = @intCast((v + 0x7fff + ((v >> 16) & 1)) >> 16);
++        if (got[r * width + c] != want or got[r * width + hidden + c] != narrow[(r + 1) * hidden + c]) return error.Qwen4TapMismatch;
++    };
++    for (got[2 * width ..]) |v| if (v != 0) return error.Qwen4TapMismatch; // n rows only
++}
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index 283b0ab51..0d679837d 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -2,14 +2,15 @@
+ const std = @import("std");
+ const cfg = @import("config.zig");
+ pub const formats: []const []const u8 = &.{ "bf16", "mlx-q4g32", "mlx-q4g64", "mlx-q4g128", "mlx-q8g32", "mlx-q8g64", "mlx-q8g128", "modelopt-fp8", "modelopt-nvfp4", "exl3" };
+-/// `images`: the device path reads the checkpoint's image tower (Metal); otherwise --vision is refused.
+-pub fn refusal(o: anytype, comptime images: bool) ?[]const u8 {
++/// `metal`: the device path reads the image tower and runs DFlash2; otherwise --vision and --drafter are refused.
++pub fn refusal(o: anytype, comptime metal: bool) ?[]const u8 {
+     if (o.tp != 1 or o.rank != 0) return "Qwen4: --tp and --rank need the single-device path (1 and 0)";
+-    if (!images and o.vision != null) return "Qwen4: --vision is served on Metal only";
++    if (!metal and o.vision != null) return "Qwen4: --vision is served on Metal only";
++    if (!metal and o.drafter != null) return "Qwen4: --drafter (DFlash2) is served on Metal only";
+     if (o.kv8) return "Qwen4: --kv-cache fp8 is unsupported; the exact cache stores bf16";
+     if (o.prompt_int8) return "Qwen4: --prompt-precision int8 is unsupported; activations stay bf16";
+     if (o.precision) |p| if (p != .full) return "Qwen4: --precision checkpoint is unsupported; use full for bf16 activations";
+-    if (o.drafter != null or o.mtp_drafts != null or o.mtp_confidence != null) return "Qwen4: --drafter and --mtp-* need a published dense draft-head schema";
++    if (o.mtp_drafts != null or o.mtp_confidence != null) return "Qwen4: --mtp-* need a published dense draft-head schema; draft with --drafter";
+     if (o.slide) return "Qwen4: --slide is unsupported";
+     if (o.learn != null or o.learn_conversations) return "Qwen4: --learn and --learn-conversations are unsupported";
+     if (o.recall or o.record != null) return "Qwen4: --recall and --record are unsupported";
+@@ -50,6 +51,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+     const E = P.Engine;
+     const D = P.Drawer;
+     const V = if (@hasDecl(P, "Vision")) P.Vision else void;
++    const Dr = if (@hasDecl(P, "Drafter")) P.Drafter else void;
+     const A = @import("lanes_adapter.zig").WithVision(E, D, L, V);
+     const Hooks = @import("lane_snapshots.zig").Hooks(A, Api.prompt_cache);
+     return struct {
+@@ -59,7 +61,10 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+         e: ?*E = null,
+         d: D = undefined,
+         vision: if (V == void) void else ?*V = if (V == void) {} else null, // --vision's tower (loaded first: the budget counts it)
++        drafter: if (Dr == void) void else ?*Dr = if (Dr == void) {} else null, // --drafter's DFlash2 graph
++        drafted: if (Dr == void) void else ?L.drafted.Drafted = if (Dr == void) {} else null, // the adapter behind it
+         adapter: A = undefined,
++        window_costs: [@import("window_costs.zig").widths]L.config.Cost = undefined, // timed with a drafter loaded
+         hooks: Hooks = undefined,
+         store: Api.prompt_cache.Store = undefined,
+         config: L.Config = undefined,
+@@ -125,20 +130,29 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                     return err;
+                 };
+             };
++            if (comptime Dr == void) if (o.drafter != null) return p.reject("--drafter");
++            const draft_dir: ?[]const u8 = if (o.drafts) o.drafter else null;
++            var reserve: u64 = 0; // the drafter's checkpoint, head scratch and its streams' caches and tap rows
++            if (comptime Dr != void) if (draft_dir) |dir| {
++                reserve = Dr.reserve(a, io, dir, o.lanes, c.layers, 128) catch |err| {
++                    p.reject("--drafter") catch {};
++                    return err;
++                };
++            };
+             const room = try platform.room(a, io);
+             const cache: u64 = if (o.prompt_cache_gib) |g| @intFromFloat(g * 0x1p30) else @min(@as(u64, 8) << 30, room / 10);
+-            if (cache > room) return error.Qwen4PathDoesNotFit;
++            if (cache > room or reserve > room - cache) return error.Qwen4PathDoesNotFit;
+             var digest: [32]u8 = undefined;
+             std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
+             var streams: usize = o.lanes;
+             while (streams > 0) : (streams -= 1) {
+                 const rows = @min(@as(usize, 128), @max(128, streams * 16));
+                 const draw = try D.bytes(c.vocab, rows, streams);
+-                if (draw > room - cache) {
++                if (draw > room - cache - reserve) {
+                     if (o.lanes_fixed) return error.Qwen4PathDoesNotFit;
+                     continue;
+                 }
+-                const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .streams = streams, .budget = room - cache - draw, .config_digest = digest, .prefill = 128 };
++                const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .streams = streams, .budget = room - cache - reserve - draw, .config_digest = digest, .prefill = 128 };
+                 h.e = E.open(a, io, o.dir, &platform.storage, options, p, platform.loader()) catch |err| {
+                     if (err == error.Qwen4PathDoesNotFit and !o.lanes_fixed) continue;
+                     return err;
+@@ -151,20 +165,34 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             h.adapter = try A.init(a, e, &h.d);
+             if (comptime V != void) h.adapter.vision = h.vision;
+             h.adapter_ready = true;
++            if (comptime Dr != void) if (draft_dir) |dir| {
++                h.drafter = Dr.init(a, io, platform.storage.device, platform.storage.queue, e, dir, o.drafter_bits) catch |err| {
++                    p.reject("--drafter") catch {};
++                    return err;
++                };
++                h.drafted = try L.drafted.Drafted.init(a, h.adapter.backend(), h.drafter.?.drafter());
++                try @import("window_costs.zig").time(e, L.config.Cost, &h.window_costs);
++                const w = &h.window_costs;
++                std.log.info("qwen4: windows {d:.2} {d:.2} {d:.2} {d:.2} {d:.2} ms at 1, 2, 4, 8, 16 rows", .{ w[0].ms, w[1].ms, w[3].ms, w[7].ms, w[15].ms });
++            };
+             h.hooks = .{ .adapter = &h.adapter };
+             h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), .{ .lookahead = 0, .chunk = 16, .warm = .on }, cache);
+             h.store_ready = true;
+             if (o.keep) |n| h.store.most = @intCast(n);
+             var facts = h.adapter.facts();
++            if (comptime Dr != void) if (h.drafted) |*d| {
++                facts.window_costs = &h.window_costs;
++                facts = d.facts(facts);
++            };
+             facts.copy_drafts = o.drafts;
+             h.config = try L.Config.init(a, facts, @intCast(e.o.window), @intCast(e.o.window - 1));
+             h.config_ready = true;
+             h.clock = .{ .io = io };
+-            h.core = L.Engine.init(a, &h.config, h.adapter.backend(), h.clock.clock());
++            h.core = L.Engine.init(a, &h.config, h.lanesBackend(), h.clock.clock());
+             h.core_ready = true;
+             var state = e.slots[0].state;
+             state.pos = 1;
+-            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = @intCast(e.plan.prefill), .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.c.experts > 0) "Qwen4 MoE, EXL3 trellis weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations", .penalties = @hasDecl(D, "penalize"), .vision = if (comptime V != void) (if (h.vision) |v| v.offer(o.vision.?) else null) else null });
++            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = @intCast(e.plan.prefill), .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.c.experts > 0) "Qwen4 MoE, EXL3 trellis weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations", .penalties = @hasDecl(D, "penalize"), .vision = if (comptime V != void) (if (h.vision) |v| v.offer(o.vision.?) else null) else null, .draft_sources = .{ .drafter = if (draft_dir) |dir| .{ .kind = "DFlash2", .name = o.drafter_name orelse dir } else null } });
+             h.host.health = .{ .ctx = h, .read = healthy };
+             h.host.explain = .{ .ctx = h, .text = explain };
+             h.host.cache = if (cache > 0) &h.store else null;
+@@ -172,6 +200,11 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             h.started = true;
+             return .{ .engine = h.host.engine(), .ctx = h, .close = close, .halt = halt };
+         }
++        /// The rounds' backend: the adapter, or the adapter behind --drafter's DFlash2 graph.
++        fn lanesBackend(h: *Self) L.backend.Backend {
++            if (comptime Dr != void) if (h.drafted) |*d| return d.backend();
++            return h.adapter.backend();
++        }
+         fn healthy(p: *anyopaque) bool {
+             const h: *Self = @ptrCast(@alignCast(p));
+             return h.e.?.healthy() and h.p.?.healthy();
+@@ -205,6 +238,10 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 h.core.deinit();
+                 h.core_ready = false;
+             }
++            if (comptime Dr != void) if (h.drafted) |*d| {
++                d.deinit();
++                h.drafted = null;
++            };
+             if (h.config_ready) {
+                 h.config.deinit(h.a);
+                 h.config_ready = false;
+@@ -223,6 +260,11 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 h.d.deinitDrained();
+                 h.drawer_ready = false;
+             }
++            if (comptime Dr != void) if (h.drafter) |d| {
++                if (h.p) |p| try p.storage.drain();
++                d.deinit();
++                h.drafter = null;
++            };
+             if (h.e) |e| {
+                 try e.close();
+                 h.e = null;
+diff --git a/zig/src/families/qwen4/qwen4.zig b/zig/src/families/qwen4/qwen4.zig
+index ebed6e2ae..95fa2c208 100644
+--- a/zig/src/families/qwen4/qwen4.zig
++++ b/zig/src/families/qwen4/qwen4.zig
+@@ -9,6 +9,7 @@ pub const gpu_ops = @import("gpu_ops.zig");
+ pub const batch_state = @import("batch_state.zig");
+ pub const image_rows = @import("image_rows.zig");
+ pub const rope = @import("rope.zig");
++pub const taps = @import("taps.zig");
+ pub const native_admission = @import("native_admission.zig");
+ pub const limits_sources = @import("limits_sources.zig");
+ pub const native_host = @import("native_host.zig");
+@@ -18,6 +19,7 @@ pub const engine = @import("engine.zig");
+ pub const cuda_draw = @import("cuda_draw.zig");
+ pub const metal_draw = @import("metal_draw.zig");
+ pub const metal_gpu = @import("metal_gpu.zig");
++pub const metal_taps = @import("metal_taps.zig");
+ pub const cuda_gpu = @import("cuda_gpu.zig");
+ pub const reader = @import("reader.zig");
+ pub const node_gate = @import("node_gate.zig");
+@@ -78,6 +80,8 @@ test {
+     _ = @import("lanes_adapter_test.zig");
+     _ = @import("lanes_vision_test.zig");
+     _ = @import("lanes_penalty_test.zig");
++    _ = taps;
++    _ = @import("lanes_taps_test.zig");
+     _ = @import("lane_snapshots_test.zig");
+     _ = @import("native_host_test.zig");
+     _ = @import("draw_inputs.zig");
+diff --git a/zig/src/families/qwen4/taps.zig b/zig/src/families/qwen4/taps.zig
+new file mode 100644
+index 000000000..bd0225b5d
+--- /dev/null
++++ b/zig/src/families/qwen4/taps.zig
+@@ -0,0 +1,120 @@
++//! A drafter's taps: after each named layer, the mean of its HC streams (llama.cpp's hc_stream_mean), by slot.
++const std = @import("std");
++
++/// Layer `id`'s tap is that layer's output (the next layer's input), as DFlash's target_layer_ids count them.
++pub fn Taps(comptime B: type) type {
++    return struct {
++        const Self = @This();
++        /// A forward's rows [row, row + n) land in `buffer` from its first row, each `width` BF16 wide.
++        pub const Dest = struct { row: usize, n: usize, buffer: B.Buffer };
++        /// Rows a slot holds: its last forward's, which is never wider than a shared window.
++        pub const rows = 128;
++        layers: []u32 = &.{},
++        hidden: usize = 0,
++        buffers: []B.Buffer = &.{},
++        starts: []u64 = &.{}, // each slot's first held position
++        counts: []usize = &.{}, // and how many rows it holds
++
++        /// Tap `ids` (distinct, each below `layer_count`) for `slots` slots of `hidden`-wide streams.
++        pub fn prepare(t: *Self, a: std.mem.Allocator, b: *B, ids: []const u32, layer_count: usize, hidden: usize, slots: usize) !void {
++            if (t.layers.len != 0) return error.Qwen4TapsPrepared;
++            if (ids.len == 0 or ids.len > 16 or hidden == 0 or slots == 0) return error.Qwen4TapShape;
++            for (ids, 0..) |id, i| {
++                if (id + 1 >= layer_count) return error.Qwen4TapLayer; // tap L is layer L+1's attention mix
++                for (ids[0..i]) |prior| if (prior == id) return error.Qwen4TapLayer;
++            }
++            var out: Self = .{ .hidden = hidden };
++            errdefer out.deinit(a, b);
++            out.layers = try a.dupe(u32, ids);
++            out.starts = try a.alloc(u64, slots);
++            @memset(out.starts, 0);
++            out.counts = try a.alloc(usize, slots);
++            @memset(out.counts, 0);
++            const made = try a.alloc(B.Buffer, slots);
++            var n: usize = 0;
++            errdefer {
++                for (made[0..n]) |buffer| b.release(buffer);
++                a.free(made);
++            }
++            for (made) |*buffer| {
++                buffer.* = try b.allocate(rows * out.rowBytes());
++                n += 1;
++            }
++            out.buffers = made;
++            t.* = out;
++        }
++        pub fn deinit(t: *Self, a: std.mem.Allocator, b: *B) void {
++            for (t.buffers) |buffer| b.release(buffer);
++            a.free(t.buffers);
++            a.free(t.counts);
++            a.free(t.starts);
++            a.free(t.layers);
++            t.* = .{};
++        }
++        pub fn active(t: *const Self) bool {
++            return t.layers.len > 0;
++        }
++        pub fn rowBytes(t: *const Self) usize {
++            return t.layers.len * t.hidden * 2;
++        }
++        /// Where layer `layer`'s mean goes in a row (its index among the taps), or null for an untapped layer.
++        pub fn column(t: *const Self, layer: usize) ?usize {
++            for (t.layers, 0..) |id, i| if (id == layer) return i;
++            return null;
++        }
++        /// Slot `slot`'s next forward: `n` rows from position `start`, the forward's rows from `row`.
++        pub fn dest(t: *Self, slot: usize, row: usize, n: usize, start: u64) !Dest {
++            if (slot >= t.buffers.len or n == 0 or n > rows) return error.Qwen4TapShape;
++            t.starts[slot] = start;
++            t.counts[slot] = n;
++            return .{ .row = row, .n = n, .buffer = t.buffers[slot] };
++        }
++        /// A slot's held rows lost (a failed forward, a released stream).
++        pub fn forget(t: *Self, slot: usize) void {
++            if (slot < t.counts.len) t.counts[slot] = 0;
++        }
++        /// Byte offset of rows [start, start + count) in slot `slot`'s buffer, inside what its last forward wrote.
++        pub fn span(t: *const Self, slot: usize, start: u64, count: usize) !usize {
++            if (slot >= t.buffers.len or count == 0) return error.Qwen4TapShape;
++            const first = t.starts[slot];
++            if (start < first or start - first > t.counts[slot] or count > t.counts[slot] - (start - first)) return error.Qwen4TapsNotHeld;
++            return @as(usize, @intCast(start - first)) * t.rowBytes();
++        }
++    };
++}
++
++test "Qwen4 taps: a slot holds its last forward's rows; a span outside them, a repeated or deep layer, refused" {
++    const Fake = struct {
++        pub const Buffer = struct { id: usize };
++        made: usize = 0,
++        live: usize = 0,
++        pub fn allocate(f: *@This(), n: usize) !Buffer {
++            try std.testing.expectEqual(@as(usize, 128 * 3 * 8 * 2), n);
++            f.made += 1;
++            f.live += 1;
++            return .{ .id = f.made };
++        }
++        pub fn release(f: *@This(), _: Buffer) void {
++            f.live -= 1;
++        }
++    };
++    const a = std.testing.allocator;
++    var b: Fake = .{};
++    var t: Taps(Fake) = .{};
++    try std.testing.expectError(error.Qwen4TapLayer, t.prepare(a, &b, &.{ 1, 1 }, 4, 8, 2));
++    try std.testing.expectError(error.Qwen4TapLayer, t.prepare(a, &b, &.{4}, 4, 8, 2));
++    try std.testing.expectError(error.Qwen4TapLayer, t.prepare(a, &b, &.{3}, 4, 8, 2)); // no layer 4 to mix it
++    try t.prepare(a, &b, &.{ 3, 0, 2 }, 5, 8, 2);
++    defer t.deinit(a, &b);
++    try std.testing.expectEqual(@as(usize, 2), b.live);
++    try std.testing.expectEqual(@as(?usize, 1), t.column(0));
++    try std.testing.expectEqual(@as(?usize, null), t.column(1));
++    const d = try t.dest(1, 5, 4, 100);
++    try std.testing.expectEqual(@as(usize, 2), d.buffer.id);
++    try std.testing.expectEqual(@as(usize, 2 * 48), try t.span(1, 102, 2));
++    try std.testing.expectError(error.Qwen4TapsNotHeld, t.span(1, 99, 1));
++    try std.testing.expectError(error.Qwen4TapsNotHeld, t.span(1, 103, 2));
++    try std.testing.expectError(error.Qwen4TapsNotHeld, t.span(0, 100, 1));
++    t.forget(1);
++    try std.testing.expectError(error.Qwen4TapsNotHeld, t.span(1, 100, 1));
++}
+diff --git a/zig/src/families/qwen4/window_costs.zig b/zig/src/families/qwen4/window_costs.zig
+new file mode 100644
+index 000000000..bcfd6b40b
+--- /dev/null
++++ b/zig/src/families/qwen4/window_costs.zig
+@@ -0,0 +1,40 @@
++//! Forward ms by window width, timed at load on a free slot, so the depth rule prices a drafter's deeper windows.
++const std = @import("std");
++const cfg = @import("config.zig");
++
++/// Widths the rule may verify: one pending row and up to fifteen drafts (the engine's window of 16).
++pub const widths = 16;
++/// Context the timed windows follow, and the fastest of `tries` forwards at each width.
++const prompt_rows = 64;
++const tries = 4;
++
++/// out[w - 1] = the fastest forward of a w-row window behind a 64-row context, each window rolled back after.
++pub fn time(e: anytype, comptime Cost: type, out: *[widths]Cost) !void {
++    const E = @TypeOf(e.*);
++    const slot = try e.lease();
++    defer e.release(slot) catch e.fail();
++    var problem: cfg.Problem = .{};
++    // spread ids: the routed experts a window wakes are those of real text, not one token's repeated
++    var ids: [prompt_rows + widths]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast((i * 7919 + 1000) % @min(e.c.vocab, 150000));
++    try e.forward(&.{.{ .state = &slot.state, .tokens = ids[0..prompt_rows] }}, E.NoDraw{}, &problem);
++    try e.keep(slot, prompt_rows);
++    try e.backend.drain();
++    for (out, 1..) |*c, w| {
++        var best = std.math.inf(f64);
++        for (0..tries) |_| {
++            const t0 = seconds();
++            try e.forward(&.{.{ .state = &slot.state, .tokens = ids[prompt_rows..][0..w] }}, E.NoDraw{}, &problem);
++            try e.backend.drain();
++            best = @min(best, (seconds() - t0) * 1000);
++            try e.keep(slot, 0);
++        }
++        c.* = .{ .width = @intCast(w), .ms = best };
++    }
++}
++
++fn seconds() f64 {
++    var ts: std.c.timespec = undefined;
++    _ = std.c.clock_gettime(.MONOTONIC, &ts);
++    return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) * 1e-9;
++}
+diff --git a/zig/src/native/qwen4_dflash2.zig b/zig/src/native/qwen4_dflash2.zig
+new file mode 100644
+index 000000000..25a109148
+--- /dev/null
++++ b/zig/src/native/qwen4_dflash2.zig
+@@ -0,0 +1,268 @@
++//! Qwen4-35B-A3B's DFlash2 drafter: the shared draft graph over Qwen4's BF16 embedding table and EXL3 head.
++const std = @import("std");
++const mtl = @import("metal");
++const tf = @import("tensorfold");
++const lanes = tf.lanes;
++const q = tf.qwen27;
++const rt = q.dflash.runtime_model;
++const cfg = q.dflash.config;
++const proj = tf.exl3_projection;
++const dr = lanes.drafter;
++const Lane = struct { context: *rt.Context, held: [7]u32 = undefined, count: usize = 0 };
++/// Streams one draft pass takes together (rt.Model.proposeBatch), each a block of eight rows through the head.
++const batch = 8;
++/// Acceptance by depth until a stream has its own: the model card's greedy acceptance lengths, about 3 to 5.8.
++const prior = [_]f64{ 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55 };
++
++/// The target's tensor-unit projection of the head (its kernels, the drafter's own scratch), behind one call.
++const Units = struct {
++    ptr: *anyopaque,
++    trellis: u64,
++    plane: mtl.Buffer,
++    sums: mtl.Buffer,
++    run: *const fn (u: *const Units, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, y: mtl.Buffer, y_off: usize, rows: u32, n: usize, k: usize) anyerror!void,
++    fn of(comptime K: type, kernels: *K, trellis: u64, plane: mtl.Buffer, sums: mtl.Buffer) Units {
++        const Run = struct {
++            const View = struct {
++                buffer: mtl.Buffer,
++                offset: usize = 0,
++                rows: usize,
++                width: usize,
++                kind: enum { bf16, f32 },
++                pub fn bytes(v: View) !usize {
++                    return v.buffer.length() - v.offset;
++                }
++            };
++            const Stage = struct {
++                pub fn next(_: @This(), e: mtl.ComputeEncoder, _: []const u8) !mtl.ComputeEncoder {
++                    return e;
++                }
++            };
++            fn run(u: *const Units, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, y: mtl.Buffer, y_off: usize, rows: u32, n: usize, k: usize) !void {
++                const ks: *K = @ptrCast(@alignCast(u.ptr));
++                const Mat = @typeInfo(@typeInfo(@TypeOf(K.dense)).@"fn".param_types[3].?).pointer.child;
++                const mats = [1]Mat{.{ .trellis = u.trellis, .n = n, .k = k }};
++                const xv: View = .{ .buffer = x, .offset = x_off, .rows = rows, .width = k, .kind = .bf16 };
++                const yv: View = .{ .buffer = y, .offset = y_off, .rows = rows, .width = n, .kind = .bf16 };
++                const pv: View = .{ .buffer = u.plane, .rows = rows, .width = k / 2, .kind = .f32 };
++                const sv: View = .{ .buffer = u.sums, .rows = rows, .width = n, .kind = .f32 };
++                try ks.dense(e, Stage{}, &mats, k, xv, pv, sv, yv, n, &.{0});
++            }
++        };
++        return .{ .ptr = kernels, .trellis = trellis, .plane = plane, .sums = sums, .run = Run.run };
++    }
++};
++
++pub const Drafter = struct {
++    a: std.mem.Allocator,
++    model: *rt.Model = undefined,
++    glue: q.glue_gpu.Kernels,
++    kernels: q.quant_gpu.Kernels,
++    dims: mtl.Buffer,
++    pipes: proj.Pipelines,
++    scratch: mtl.Buffer,
++    head: proj.Matrix,
++    units: ?Units = null, // the target's tensor-unit kernels run the head where it has them
++    lanes: std.AutoHashMapUnmanaged(*lanes.Stream, Lane) = .empty,
++    step_ms: f64 = 0,
++
++    /// Device bytes beyond the target's: the checkpoint, the head's scratch and `streams` streams' caches and taps.
++    pub fn reserve(a: std.mem.Allocator, io: std.Io, dir: []const u8, streams: usize, layers: usize, tap_rows: usize) !u64 {
++        const c = try readConfig(a, io, dir, layers);
++        const path = try std.fs.path.join(a, &.{ dir, "model.safetensors" });
++        defer a.free(path);
++        const file = try std.Io.Dir.cwd().statFile(io, path, .{});
++        const per = streamBytesOf(c) + tap_rows * c.tapWidth() * 2;
++        return file.size + try proj.scratchBytes(c.hidden, c.vocab, batch * c.block) + streams * per + (64 << 20);
++    }
++
++    /// `e` lends its embedding and EXL3 head and outlives the drafter; `bits` 0 is BF16 linears, 4 prepared q4 (M5+).
++    pub fn init(a: std.mem.Allocator, io: std.Io, device: mtl.Device, queue: mtl.Queue, e: anytype, dir: []const u8, bits: u8) !*Drafter {
++        if (bits != 0 and bits != 4) return error.UnsupportedDraftBits;
++        if (bits == 4 and !device.tensorUnits()) return error.Qwen4DraftBitsNeedTensorUnits;
++        const w = e.model.head.exl3 orelse return error.Qwen4DraftHeadNotExl3;
++        const table = try e.weights.tensor(e.model.embedding, "weight");
++        if (table.dtype != .bf16 or table.bytes.len != e.c.vocab * e.c.hidden * 2) return error.Qwen4DraftEmbedding;
++        const d = try a.create(Drafter);
++        errdefer a.destroy(d);
++        d.* = .{ .a = a, .glue = try q.glue_gpu.Kernels.init(device), .kernels = .{ .allocator = a, .device = device, .raw_tiles = false }, .dims = undefined, .pipes = undefined, .scratch = undefined, .head = .{ .trellis = .{ .buffer = w.trellis }, .suh = .{ .buffer = w.suh }, .svh = .{ .buffer = w.svh }, .k = e.c.hidden, .n = e.c.vocab, .width = .{ .halves = w.halves } } };
++        errdefer d.glue.deinit();
++        errdefer d.kernels.deinit();
++        try d.head.validate();
++        d.dims = try device.buffer(4096, mtl.ResourceOptions.shared);
++        errdefer d.dims.deinit();
++        d.pipes = try proj.Pipelines.load(device);
++        errdefer d.pipes.deinit();
++        d.scratch = try device.buffer(try proj.scratchBytes(e.c.hidden, e.c.vocab, batch * 8), mtl.ResourceOptions.shared);
++        errdefer d.scratch.deinit();
++        if (e.gpu.units) |*kernels| {
++            const plane = try device.buffer(batch * 8 * e.c.hidden * 2, mtl.ResourceOptions.shared);
++            errdefer plane.deinit();
++            const sums = try device.buffer(batch * 8 * e.c.vocab * 4, mtl.ResourceOptions.shared);
++            d.units = Units.of(@TypeOf(kernels.*), kernels, w.trellis.gpuAddress(), plane, sums);
++        }
++        errdefer if (d.units) |u| {
++            u.plane.deinit();
++            u.sums.deinit();
++        };
++        const bindings: q.dflash.runtime_backend.Target = .{ .device = device, .queue = queue, .checkpoint = undefined, .config = .{ .hidden = e.c.hidden, .vocab = e.c.vocab, .layers = e.c.layers }, .weights = undefined, .glue = &d.glue, .kernels = &d.kernels, .dims = .{ .buffer = d.dims }, .foreign = .{ .ptr = d, .table = table.bytes, .head = headFn } };
++        d.model = try rt.Model.loadBound(a, io, bindings, dir, if (bits == 4) .prepared_q4_reference else .bf16_reference);
++        errdefer d.model.deinit();
++        if (!std.mem.eql(u32, d.model.graph.config.tapIds(), cfg.qwen4_tap_ids[0..5])) return error.UnsupportedDraftTaps;
++        if (d.model.graph.config.block != 8) return error.BadDraftConfig;
++        try d.model.setTreeBlock(8);
++        try d.warm();
++        std.log.info("qwen4: DFlash2 drafter loaded; a block pass {d:.2} ms", .{d.step_ms * 7});
++        return d;
++    }
++
++    pub fn deinit(d: *Drafter) void {
++        var it = d.lanes.valueIterator();
++        while (it.next()) |l| l.context.deinit(d.a);
++        d.lanes.deinit(d.a);
++        d.model.deinit();
++        if (d.units) |u| {
++            u.plane.deinit();
++            u.sums.deinit();
++        }
++        d.scratch.deinit();
++        d.pipes.deinit();
++        d.dims.deinit();
++        d.kernels.deinit();
++        d.glue.deinit();
++        d.a.destroy(d);
++    }
++
++    /// The draft graph's own weights and buffers (not the target's head or table, which it borrows).
++    pub fn fixedBytes(d: *Drafter) u64 {
++        var bytes: u64 = d.scratch.length() + d.dims.length() + d.model.pending.length();
++        var it = d.model.checkpoint.tensors.valueIterator();
++        while (it.next()) |t| bytes += t.bytes;
++        return bytes;
++    }
++
++    fn headFn(ptr: *anyopaque, e: mtl.ComputeEncoder, x: q.dflash.runtime_backend.Ref, y: q.dflash.runtime_backend.Ref, rows: u32) !void {
++        const d: *Drafter = @ptrCast(@alignCast(ptr));
++        if (rows == 0 or rows > batch * 8) return error.Qwen4DraftHeadRows;
++        if (d.units) |*u| return u.run(u, e, x.buf, x.off, y.buf, y.off, rows, d.head.n, d.head.k);
++        try proj.encode(&d.pipes, e, d.head, .{ .buffer = x.buf, .offset = x.off }, .{ .buffer = y.buf, .offset = y.off }, .{ .buffer = d.scratch }, .{ .count = rows, .x_stride = d.head.k, .y_stride = d.head.n, .output = .bf16 });
++    }
++
++    fn readConfig(a: std.mem.Allocator, io: std.Io, dir: []const u8, layers: usize) !cfg.Config {
++        const path = try std.fs.path.join(a, &.{ dir, "config.json" });
++        defer a.free(path);
++        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
++        defer a.free(text);
++        return cfg.parseWith(a, text, .{ .layers = std.math.cast(u32, layers) orelse return error.DraftForAnotherTarget });
++    }
++    fn streamBytesOf(c: cfg.Config) usize {
++        return @as(usize, c.window) * c.tapWidth() * 2 + @as(usize, c.layers) * (c.window + 16) * c.kvWidth() * 4;
++    }
++
++    pub fn drafter(d: *Drafter) dr.Drafter {
++        return .{ .kind = "DFlash2", .ptr = d, .vtable = &.{ .taps = taps, .facts = facts, .open = open, .absorb = absorb, .hold = hold, .held = held, .release = release } };
++    }
++    fn self(ptr: *anyopaque) *Drafter {
++        return @ptrCast(@alignCast(ptr));
++    }
++    fn taps(_: *anyopaque) []const u32 {
++        return cfg.qwen4_tap_ids[0..5];
++    }
++    fn facts(ptr: *anyopaque) dr.Facts {
++        const d = self(ptr);
++        const c = d.model.graph.config;
++        const kv = @as(usize, c.layers) * (c.window + 16) * c.kvWidth() * 4;
++        // one block pass drafts every depth: the rule prices a drafted round as that pass, whatever its depth
++        return .{ .depth = 7, .fixed_block = true, .step_ms = d.step_ms, .prior = &prior, .batched = true, .draft_kv = .{ .bytes = kv, .dtype = .bf16 }, .stream_bytes = streamBytesOf(c) };
++    }
++    fn open(ptr: *anyopaque, s: *lanes.Stream) !void {
++        const d = self(ptr);
++        if (d.lanes.contains(s)) return error.DraftStreamOpen;
++        const context = try rt.Context.init(d.a, d.model, true);
++        errdefer context.deinit(d.a);
++        try d.lanes.put(d.a, s, .{ .context = context });
++    }
++    /// Kept target rows into the stream's ring; a stream whose first rows came from a cache starts its ring there.
++    fn absorb(ptr: *anyopaque, items: []const dr.Absorb) !void {
++        const d = self(ptr);
++        const c = d.model.graph.config;
++        for (items) |item| {
++            const l = d.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
++            const x = l.context;
++            const f = item.features;
++            if (f.space != .host or f.dtype != .bf16 or f.ready != .none or f.row_bytes != c.tapWidth() * 2 or item.rows != null) return error.BadQwen4Features;
++            if (x.committed_end == 0 and item.start > 0) {
++                x.committed_end = item.start;
++                x.context = .{ .cache = 1, .begin = item.start, .end = item.start };
++                x.session.context = x.context;
++            }
++            if (x.committed_end != item.start) return error.DraftContextGap;
++            const bytes: [*]const u8 = @ptrFromInt(f.buffer + f.offset);
++            try x.ring(c).absorbBytes(bytes[0 .. @as(usize, f.rows) * f.row_bytes], f.rows);
++            l.count = 0;
++        }
++    }
++    fn hold(ptr: *anyopaque, items: []const dr.Hold) !void {
++        const pool = mtl.objc.Pool.push();
++        defer pool.pop();
++        const d = self(ptr);
++        var proposals: [batch]rt.Model.Proposal = undefined;
++        var trees: [batch]q.dflash.selector.Tree = undefined;
++        var first: usize = 0;
++        while (first < items.len) {
++            const n = @min(items.len - first, batch);
++            for (items[first..][0..n], proposals[0..n]) |item, *p| {
++                const l = d.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
++                if (item.depth == 0 or item.depth > 7 or item.position != l.context.committed_end + 1 or item.lanes != null) return error.BadDraftPosition;
++                l.count = 0;
++                p.* = .{ .context = l.context, .pending = item.pending, .nodes = item.depth, .chain = true };
++            }
++            if (n == 1) {
++                try d.model.swap(proposals[0].context.?);
++                const result = d.model.proposeOptions(proposals[0].pending, rt.Model.selection(proposals[0]));
++                try d.model.swap(proposals[0].context.?);
++                trees[0] = try result;
++            } else try d.model.proposeBatch(proposals[0..n], trees[0..n]);
++            defer for (trees[0..n]) |*tree| tree.deinit();
++            for (items[first..][0..n], trees[0..n]) |item, tree| {
++                const l = d.lanes.getPtr(item.stream).?;
++                if (tree.tokens.len != item.depth) return error.ShortDraftChain;
++                for (tree.parents, 0..) |p, i| if (p != @as(i32, @intCast(i)) - 1) return error.NotDraftChain;
++                @memcpy(l.held[0..item.depth], tree.tokens);
++                l.count = item.depth;
++            }
++            first += n;
++        }
++    }
++    fn held(ptr: *anyopaque, streams: []const *lanes.Stream, out: []const []u32) !void {
++        const d = self(ptr);
++        if (streams.len != out.len) return error.BadDraftStreams;
++        for (streams, out) |s, ids| {
++            const l = d.lanes.getPtr(s) orelse return error.DraftStreamUnknown;
++            if (ids.len > l.count) return error.ShortDraftChain;
++            @memcpy(ids, l.held[0..ids.len]);
++        }
++    }
++    fn release(ptr: *anyopaque, s: *lanes.Stream) void {
++        const d = self(ptr);
++        if (d.lanes.fetchRemove(s)) |l| l.value.context.deinit(d.a);
++    }
++    /// Three passes on a zero ring: the pipelines compiled, and the third timed as a draft's step cost.
++    fn warm(d: *Drafter) !void {
++        for (0..3) |i| {
++            try d.model.reset();
++            @memset(d.model.pending.contents()[0 .. d.model.graph.config.tapWidth() * 2], 0);
++            d.model.committed_end = 1;
++            const t0 = seconds();
++            var tree = try d.model.proposeOptions(1000, .{ .nodes = 7, .children = 1 });
++            tree.deinit();
++            if (i == 2) d.step_ms = (seconds() - t0) * 1000 / 7;
++        }
++        try d.model.reset();
++    }
++    fn seconds() f64 {
++        var ts: std.c.timespec = undefined;
++        _ = std.c.clock_gettime(.MONOTONIC, &ts);
++        return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) * 1e-9;
++    }
++};
+diff --git a/zig/src/native/qwen4_metal.zig b/zig/src/native/qwen4_metal.zig
+index 99d9a88f8..89fbf561f 100644
+--- a/zig/src/native/qwen4_metal.zig
++++ b/zig/src/native/qwen4_metal.zig
+@@ -12,6 +12,8 @@ const P = struct {
+     pub const Drawer = F.metal_draw.Drawer(M, L, B);
+     // --vision's tower; void (text only) where the build's tensorfold lacks it, as the launch-bodies object's does
+     pub const Vision = if (@hasDecl(@import("tensorfold"), "qwen_vl_tower")) @import("qwen4_images.zig").Vision else void;
++    // --drafter's DFlash2 graph (qwen27's, bound to this engine's table and head); void where the build lacks it
++    pub const Drafter = if (@hasDecl(@import("tensorfold"), "qwen27")) @import("qwen4_dflash2.zig").Drafter else void;
+     a: std.mem.Allocator,
+     commands: M.CommandSession,
+     storage: B,
