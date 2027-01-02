@@ -1,0 +1,23 @@
+{
+ "regimes": {
+  "prefill_label_scoring": {
+   "questions": 54,
+   "label_entries": 375,
+   "mean_kl_per_question": 8.426755658016139e-05,
+   "mean_kl_per_label_entry": 1.213452814754324e-05,
+   "p95_kl": 0.0005295073590565207,
+   "p99_kl": 0.0010061420921569572,
+   "peak_kl": 0.0011151101834107166,
+   "top1_matches": 54,
+   "top1_match_rate": 1.0,
+   "missing_support_count": 0,
+   "finite": true
+  }
+ },
+ "reference_receipt_sha256": "7704c8d953ca82aca88165e70bbb2a0f948ea43d6b259ba09f00a464885d43f3",
+ "candidate_receipt_sha256": "07e3efea7043db52aa5fca2ebe4409f0d46973853903ea5211d08f379a6f935f",
+ "corpus_sha256": "f3840a37747338df814891202a87146a84dce2f7228a8bd1d488c878537819fd",
+ "candidate_source_sha256": "750177e9de211dff0d039ef8087f7a8b29517c9a9ac1f0e88188db409bd79941",
+ "commit_sha": "bbac75701af0e6760b5fcedee3c2ca980ce6d602",
+ "flags": "MLX bf16 reference vs SubFrame bf16 label probabilities; corpus prompts ~512 tokens (rows > 8 attention prefill); precision verdict LOSSY for that path"
+}

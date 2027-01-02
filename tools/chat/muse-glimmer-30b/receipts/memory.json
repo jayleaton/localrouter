@@ -1,0 +1,11 @@
+{
+ "boot_s": 1.537,
+ "rss_loaded_kb": 15728912,
+ "rss_after_kb": 15762912,
+ "wired_before_bytes": 23217438720,
+ "wired_loaded_bytes": 5275156480,
+ "wired_after_bytes": 30099701760,
+ "wired_increase_loaded_bytes": 0,
+ "wired_increase_peak_bytes": 6882263040,
+ "elapsed_s": 9.58
+}

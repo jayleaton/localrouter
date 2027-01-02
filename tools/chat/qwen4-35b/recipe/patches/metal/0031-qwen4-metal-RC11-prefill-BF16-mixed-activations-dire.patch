@@ -1,0 +1,842 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 17:57:22 +0800
+Subject: [PATCH] qwen4/metal: RC11 prefill BF16 mixed activations, direct
+ bf16xFP16 NAX, and INT8 HC32 mix/1x8192 down
+
+Prefill (cold 8K/16K/32K +2.1% to +2.8%, 14.0K-14.3K tok/s; 16K peak 14.5K):
+- Write bf16 mixed activations on prompt-order HC32 boundaries (rows >= 512), halving mixed DRAM traffic across HC32 mix, dense_rot_in, moe_rot_in, and GDN b/a
+- Add direct bfloat x half -> float NAX kernels (q4fn_router_bf256 8-sg with fused col 256 for MoE router 1.78x faster; q4fn_mm64_bf for PLE 2.06x faster, zero split_x)
+- Upgrade H128-INT8 HC32 down to 1-barrier contiguous 1x8192 NAX (q4n_hpre_rinv_i8, q4n_wscale_i8, q4n_hdown_i8, q4n_hdown_i8_inj)
+- Add H128-INT8 64x64 4-sg NAX HC32 mix (q4n_upscale_i8 overlapped with down, q4n_act_q8, q4n_hmix_i8; 1.27x faster hc32_mix)
+
+Verified vs RC10 (872dd4029d) and RC8 baseline:
+- KL 0.02358 (<= 0.0236), top-1 95.61% (up from 95.54%) on n=16384
+- dfgate 18/18 across all 6 modes (plain0, plain, mtp, dflash2, dflash2-q8, auto)
+- 21/21 SHA-256 parity across x1, C=8, C=32, and splashc
+- All 7 Qwen4 / kernel-contract Zig test targets pass; 0 new lean_check warnings
+---
+ zig/kernels/metal/qwen4/f16_nax.metal         |  90 +++++
+ zig/kernels/metal/qwen4/hc32_nax_i8.metal     | 361 ++++++++++++------
+ zig/src/families/qwen4/gpu_ops.zig            |   3 +-
+ zig/src/families/qwen4/metal_f16_nax.zig      |  39 +-
+ zig/src/families/qwen4/metal_gpu.zig          |   6 +-
+ zig/src/families/qwen4/metal_hc32_prefill.zig |  52 ++-
+ 6 files changed, 420 insertions(+), 131 deletions(-)
+
+diff --git a/zig/kernels/metal/qwen4/f16_nax.metal b/zig/kernels/metal/qwen4/f16_nax.metal
+index f8bc2f68a..7d9b9bb7b 100644
+--- a/zig/kernels/metal/qwen4/f16_nax.metal
++++ b/zig/kernels/metal/qwen4/f16_nax.metal
+@@ -113,3 +113,93 @@ struct Q4F16Args { uint k, n, rows, x_f32, out_f32, out_stride, out_col, split;
+     }
+   }
+ }
++
++// Direct bfloat x half -> float 64x128 SWZ=3 MODE0 NAX (zero split_x, single pass, lossless for bf16 inputs).
++[[kernel, max_total_threads_per_threadgroup(128)]] void q4fn_mm64_bf(
++    const device bfloat* X [[buffer(0)]], const device half* W [[buffer(1)]], device void* OUT [[buffer(2)]],
++    constant Q4F16Args& a [[buffer(3)]], uint tg_x [[threadgroup_position_in_grid]]) {
++  using namespace mpp::tensor_ops;
++  const uint tm_n = (a.rows + 63u) / 64u, tn_n = (a.n + 127u) / 128u;
++  const uint grp = min(8u, tm_n);
++  const uint gi = tg_x / (grp * tn_n), rr = tg_x % (grp * tn_n);
++  const uint tm = gi * grp + rr % grp, tn = rr / grp;
++  if (tm >= tm_n || tn >= tn_n) return;
++  const int r0 = int(tm * 64u), c0 = int(tn * 128u);
++  const int rows = min(64, int(a.rows) - r0), cols = min(128, int(a.n) - c0);
++  if (rows <= 0 || cols <= 0) return;
++  tensor<device bfloat, dextents<int, 2>, tensor_inline> tX((device bfloat*)X + ulong(r0) * a.k,
++                                                            dextents<int, 2>(int(a.k), rows));
++  tensor<device half, dextents<int, 2>, tensor_inline> tW((device half*)W + ulong(c0) * a.k,
++                                                          dextents<int, 2>(int(a.k), cols));
++  constexpr auto dm =
++      matmul2d_descriptor(64, 128, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
++  matmul2d<dm, execution_simdgroups<4>> op;
++  auto acc = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
++  op.run(tX, tW, acc);
++  const bool vec4 = ((a.out_stride & 3u) == 0u) && ((a.out_col & 3u) == 0u);
++  TF_UNROLL
++  for (uint16_t g = 0; g < acc.get_capacity() / 4; ++g) {
++    if (!acc.is_valid_element(4 * g)) continue;
++    const auto at = acc.get_multidimensional_index(4 * g);
++    const uint c = uint(c0) + uint(at[0]), r = uint(r0) + uint(at[1]);
++    if (r >= a.rows || c >= a.n) continue;
++    const ulong dst = ulong(r) * a.out_stride + a.out_col + c;
++    if (vec4 && c + 3u < a.n) {
++      const float4 v = float4(acc[4 * g], acc[4 * g + 1], acc[4 * g + 2], acc[4 * g + 3]);
++      if (a.out_f32) *reinterpret_cast<device float4*>(reinterpret_cast<device float*>(OUT) + dst) = v;
++      else *reinterpret_cast<device bfloat4*>(reinterpret_cast<device bfloat*>(OUT) + dst) = bfloat4(v);
++    } else {
++      for (uint16_t e = 0; e < 4; ++e) {
++        if (c + e >= a.n) break;
++        const float v = acc[4 * g + e];
++        if (a.out_f32) reinterpret_cast<device float*>(OUT)[dst + e] = v;
++        else reinterpret_cast<device bfloat*>(OUT)[dst + e] = bfloat(v);
++      }
++    }
++  }
++}
++
++// Single-pass 64x256 8-sg bfloat x half NAX MoE router + fused shared-gate col 256 (N == 257, zero split_x).
++[[kernel, max_total_threads_per_threadgroup(256)]] void q4fn_router_bf256(
++    const device bfloat* X [[buffer(0)]], const device half* W [[buffer(1)]], device float* OUT [[buffer(2)]],
++    constant Q4F16Args& a [[buffer(3)]], uint tg_x [[threadgroup_position_in_grid]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  using namespace mpp::tensor_ops;
++  const int r0 = int(tg_x * 64u);
++  const int rows = min(64, int(a.rows) - r0);
++  if (rows <= 0) return;
++  tensor<device bfloat, dextents<int, 2>, tensor_inline> tX((device bfloat*)X + ulong(r0) * a.k,
++                                                            dextents<int, 2>(int(a.k), rows));
++  tensor<device half, dextents<int, 2>, tensor_inline> tW((device half*)W, dextents<int, 2>(int(a.k), 256));
++  constexpr auto dm =
++      matmul2d_descriptor(64, 256, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
++  matmul2d<dm, execution_simdgroups<8>> op;
++  auto acc = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
++  op.run(tX, tW, acc);
++  TF_UNROLL
++  for (uint16_t g = 0; g < acc.get_capacity() / 4; ++g) {
++    if (!acc.is_valid_element(4 * g)) continue;
++    const auto at = acc.get_multidimensional_index(4 * g);
++    const uint c = uint(at[0]), r = uint(r0) + uint(at[1]);
++    if (r >= a.rows || c >= 256u) continue;
++    const ulong dst = ulong(r) * a.out_stride + c;
++    OUT[dst + 0u] = acc[4 * g + 0];
++    OUT[dst + 1u] = acc[4 * g + 1];
++    OUT[dst + 2u] = acc[4 * g + 2];
++    OUT[dst + 3u] = acc[4 * g + 3];
++  }
++  const device half* w256 = W + 256ul * a.k;
++  for (uint j = 0u; j < 8u; ++j) {
++    const uint r = uint(r0) + sg * 8u + j;
++    if (r >= a.rows) break;
++    const device bfloat* xr = X + ulong(r) * a.k;
++    float s = 0.0f;
++    for (uint k = lane * 4u; k < a.k; k += 128u) {
++      const float4 xv = float4(*reinterpret_cast<const device bfloat4*>(xr + k));
++      const float4 wv = float4(*reinterpret_cast<const device half4*>(w256 + k));
++      s = fma(xv.x, wv.x, fma(xv.y, wv.y, fma(xv.z, wv.z, fma(xv.w, wv.w, s))));
++    }
++    s = simd_sum(s);
++    if (lane == 0u) OUT[ulong(r) * a.out_stride + 256u] = s;
++  }
++}
+diff --git a/zig/kernels/metal/qwen4/hc32_nax_i8.metal b/zig/kernels/metal/qwen4/hc32_nax_i8.metal
+index f7c7cb4ab..d5acd5b60 100644
+--- a/zig/kernels/metal/qwen4/hc32_nax_i8.metal
++++ b/zig/kernels/metal/qwen4/hc32_nax_i8.metal
+@@ -19,19 +19,25 @@ inline char4 q4n_quant4(thread const float (&r)[4], float inv) {
+                int8_t(clamp(rint(r[2] * inv), -127.0f, 127.0f)), int8_t(clamp(rint(r[3] * inv), -127.0f, 127.0f)));
+ }
+ 
+-// Byte offsets inside NORMED buffer for H128-INT8 HC32 down (all 256-byte aligned; fits in NORMED for rows >= 512).
++// Byte offsets inside NORMED buffer for 1x8192 H128-INT8 HC32 down (all 256-byte aligned; fits for rows >= 512).
+ inline ulong q4n_i8_xs_off(uint rows) { return (ulong(rows) * 16ul + 255ul) & ~255ul; }
+ inline ulong q4n_i8_ws_off(uint rows) { return q4n_i8_xs_off(rows) * 2ul; }
+ inline ulong q4n_i8_wq_off(uint rows) { return q4n_i8_ws_off(rows) + 6144ul; }
+ inline ulong q4n_i8_hq_off(uint rows) { return q4n_i8_wq_off(rows) + 3145728ul; }
+ 
+-// 1 TG of 256 threads/row: loads BRANCH once, loops streams sequentially (0 spill) into stream-major HQ.
++// Byte offsets inside PART buffer for H128-INT8 HC32 mix (fits in PART for rows >= 512, splits >= 8).
++inline ulong q4n_i8_aq_off(uint rows) { return (ulong(rows) * 512ul + 255ul) & ~255ul; }
++inline ulong q4n_i8_as_off(uint rows) { return (q4n_i8_aq_off(rows) + ulong(rows) * 256ul + 255ul) & ~255ul; }
++inline ulong q4n_i8_uq_off(uint rows) { return (q4n_i8_as_off(rows) + ulong(rows) * 4ul + 255ul) & ~255ul; }
++inline ulong q4n_i8_us_off(uint rows) { return q4n_i8_uq_off(rows) + 2097152ul; }
++
++// 1-barrier contiguous 1x8192 H128-INT8 pre-norm + branch writeback into HQ[rows, 8192] + XS[rows].
+ [[kernel, max_total_threads_per_threadgroup(256)]] void q4n_hpre_rinv_i8(
+     device void* H [[buffer(0)]], device uchar* NORMED [[buffer(1)]], constant Q4HcArgs& a [[buffer(2)]],
+     const device void* BRANCH [[buffer(3)]], const device float* INJ [[buffer(4)]],
+     uint r [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+     uint lane [[thread_index_in_simdgroup]]) {
+-  threadgroup float part[2][8], smax[2][8];
++  threadgroup float part[4][8], smax[4][8];
+   const uint k0 = sg * 128u + lane * 4u, k1 = k0 + 1024u;
+   float4 br0 = float4(0.0f), br1 = float4(0.0f), inj4 = float4(0.0f);
+   if (a.per) {
+@@ -40,12 +46,9 @@ inline ulong q4n_i8_hq_off(uint rows) { return q4n_i8_wq_off(rows) + 3145728ul;
+     br0 = q4n_load4(BRANCH, bbase + k0, a.x_f32);
+     br1 = q4n_load4(BRANCH, bbase + k1, a.x_f32);
+   }
+-  device float* rinv_out = reinterpret_cast<device float*>(NORMED);
+-  device float* xs_out = reinterpret_cast<device float*>(NORMED + q4n_i8_xs_off(a.rows));
+-  device int8_t* hq_base = reinterpret_cast<device int8_t*>(NORMED + q4n_i8_hq_off(a.rows));
++  float v0[4][4], v1[4][4];
+   TF_UNROLL
+   for (uint s = 0u; s < 4u; ++s) {
+-    const uint buf = s & 1u;
+     const ulong base = (ulong(r) * 4u + s) * 2048u;
+     float4 u0 = q4n_load4(H, base + k0, a.h_f32);
+     float4 u1 = q4n_load4(H, base + k1, a.h_f32);
+@@ -55,64 +58,83 @@ inline ulong q4n_i8_hq_off(uint rows) { return q4n_i8_wq_off(rows) + 3145728ul;
+     }
+     const float ss = simd_sum(fma(u0.x, u0.x, fma(u0.y, u0.y, fma(u0.z, u0.z, fma(u0.w, u0.w,
+                               fma(u1.x, u1.x, fma(u1.y, u1.y, fma(u1.z, u1.z, u1.w * u1.w))))))));
+-    float v0[4] = {u0.x, u0.y, u0.z, u0.w};
+-    float v1[4] = {u1.x, u1.y, u1.z, u1.w};
+-    q4n_had128(v0, lane);
+-    q4n_had128(v1, lane);
++    v0[s][0] = u0.x; v0[s][1] = u0.y; v0[s][2] = u0.z; v0[s][3] = u0.w;
++    v1[s][0] = u1.x; v1[s][1] = u1.y; v1[s][2] = u1.z; v1[s][3] = u1.w;
++    q4n_had128(v0[s], lane);
++    q4n_had128(v1[s], lane);
+     float lm = 0.0f;
+     TF_UNROLL
+-    for (uint j = 0u; j < 4u; ++j) lm = max(lm, max(abs(v0[j]), abs(v1[j])));
++    for (uint j = 0u; j < 4u; ++j) lm = max(lm, max(abs(v0[s][j]), abs(v1[s][j])));
+     lm = simd_max(lm);
+     if (lane == 0u) {
+-      part[buf][sg] = ss;
+-      smax[buf][sg] = lm;
++      part[s][sg] = ss;
++      smax[s][sg] = lm;
+     }
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
+-    float total = 0.0f, rmax = 0.0f;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  float rinv[4], rmax_all = 0.0f;
++  TF_UNROLL
++  for (uint s = 0u; s < 4u; ++s) {
++    float total = 0.0f, rmax_s = 0.0f;
+     TF_UNROLL
+     for (uint g = 0u; g < 8u; ++g) {
+-      total += part[buf][g];
+-      rmax = max(rmax, smax[buf][g]);
++      total += part[s][g];
++      rmax_s = max(rmax_s, smax[s][g]);
+     }
+-    const float rinv = rsqrt(total / 2048.0f + a.eps);
+-    const float inv = rmax > 0.0f ? (127.0f / rmax) : 0.0f;
+-    if (sg == 0u && lane == 0u) {
+-      rinv_out[ulong(r) * 4u + s] = rinv;
+-      xs_out[ulong(r) * 4u + s] = (rmax / 127.0f) * rinv * (1.0f / 128.0f);
+-    }
+-    device int8_t* hq_s = hq_base + (ulong(s) * a.rows + r) * 2048ul;
+-    *(device char4*)(hq_s + k0) = q4n_quant4(v0, inv);
+-    *(device char4*)(hq_s + k1) = q4n_quant4(v1, inv);
++    rinv[s] = rsqrt(total / 2048.0f + a.eps);
++    rmax_all = max(rmax_all, rmax_s * rinv[s]);
++  }
++  device float* rinv_out = reinterpret_cast<device float*>(NORMED);
++  device float* xs_out = reinterpret_cast<device float*>(NORMED + q4n_i8_xs_off(a.rows));
++  device int8_t* hq_r = reinterpret_cast<device int8_t*>(NORMED + q4n_i8_hq_off(a.rows)) + ulong(r) * 8192ul;
++  if (sg == 0u && lane == 0u) {
++    *reinterpret_cast<device float4*>(rinv_out + ulong(r) * 4u) = float4(rinv[0], rinv[1], rinv[2], rinv[3]);
++    xs_out[r] = (rmax_all / 127.0f) * (1.0f / 128.0f);
++  }
++  const float inv_base = rmax_all > 0.0f ? (127.0f / rmax_all) : 0.0f;
++  TF_UNROLL
++  for (uint s = 0u; s < 4u; ++s) {
++    const float inv = inv_base * rinv[s];
++    *(device char4*)(hq_r + s * 2048u + k0) = q4n_quant4(v0[s], inv);
++    *(device char4*)(hq_r + s * 2048u + k1) = q4n_quant4(v1[s], inv);
+   }
+ }
+ 
+-// Pre-scale W * (DOWN/INJECT) with H128 + per-(row, stream) int8 quant into stream-major WQ[4, 272, 2048] + WS[4, 272].
++// Pre-scale W * (DOWN/INJECT) with H128 + per-output int8 quant into contiguous WQ[272, 8192] + WS[272].
+ [[kernel, max_total_threads_per_threadgroup(256)]] void q4n_wscale_i8(
+     const device float* W [[buffer(0)]], const device half* DOWN [[buffer(1)]], const device half* INJECT [[buffer(2)]],
+-    device uchar* NORMED [[buffer(3)]], constant Q4HcArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
++    device uchar* NORMED [[buffer(3)]], constant Q4HcArgs& a [[buffer(4)]], uint n [[threadgroup_position_in_grid]],
+     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+   threadgroup float smax[8];
+-  const uint n = tg.x, s = tg.y, outs = a.low + a.inject;
++  const uint outs = a.low + a.inject;
+   const uint k0 = sg * 128u + lane * 4u, k1 = k0 + 1024u;
+   device float* ws_out = reinterpret_cast<device float*>(NORMED + q4n_i8_ws_off(a.rows));
+-  device int8_t* wq_out = reinterpret_cast<device int8_t*>(NORMED + q4n_i8_wq_off(a.rows));
+-  const ulong dst = (ulong(s) * 272ul + n) * 2048ul;
++  device int8_t* wq_n = reinterpret_cast<device int8_t*>(NORMED + q4n_i8_wq_off(a.rows)) + ulong(n) * 8192ul;
+   if (n >= outs) {
+-    *(device char4*)(wq_out + dst + k0) = char4(0);
+-    *(device char4*)(wq_out + dst + k1) = char4(0);
+-    if (sg == 0u && lane == 0u) ws_out[ulong(s) * 272ul + n] = 0.0f;
++    TF_UNROLL
++    for (uint s = 0u; s < 4u; ++s) {
++      *(device char4*)(wq_n + s * 2048u + k0) = char4(0);
++      *(device char4*)(wq_n + s * 2048u + k1) = char4(0);
++    }
++    if (sg == 0u && lane == 0u) ws_out[n] = 0.0f;
+     return;
+   }
+   const uint wide = a.streams * 2048u;
+-  const device half* src = (n < a.low ? DOWN + ulong(n) * wide : INJECT + ulong(n - a.low) * wide) + s * 2048u;
+-  const float4 p0 = (*reinterpret_cast<const device float4*>(W + s * 2048u + k0)) * float4(*reinterpret_cast<const device half4*>(src + k0));
+-  const float4 p1 = (*reinterpret_cast<const device float4*>(W + s * 2048u + k1)) * float4(*reinterpret_cast<const device half4*>(src + k1));
+-  float v0[4] = {p0.x, p0.y, p0.z, p0.w}, v1[4] = {p1.x, p1.y, p1.z, p1.w};
+-  q4n_had128(v0, lane);
+-  q4n_had128(v1, lane);
++  const device half* row_src = n < a.low ? DOWN + ulong(n) * wide : INJECT + ulong(n - a.low) * wide;
++  float v0[4][4], v1[4][4];
+   float lm = 0.0f;
+   TF_UNROLL
+-  for (uint j = 0u; j < 4u; ++j) lm = max(lm, max(abs(v0[j]), abs(v1[j])));
++  for (uint s = 0u; s < 4u; ++s) {
++    const device half* src = row_src + s * 2048u;
++    const float4 p0 = (*reinterpret_cast<const device float4*>(W + s * 2048u + k0)) * float4(*reinterpret_cast<const device half4*>(src + k0));
++    const float4 p1 = (*reinterpret_cast<const device float4*>(W + s * 2048u + k1)) * float4(*reinterpret_cast<const device half4*>(src + k1));
++    v0[s][0] = p0.x; v0[s][1] = p0.y; v0[s][2] = p0.z; v0[s][3] = p0.w;
++    v1[s][0] = p1.x; v1[s][1] = p1.y; v1[s][2] = p1.z; v1[s][3] = p1.w;
++    q4n_had128(v0[s], lane);
++    q4n_had128(v1[s], lane);
++    TF_UNROLL
++    for (uint j = 0u; j < 4u; ++j) lm = max(lm, max(abs(v0[s][j]), abs(v1[s][j])));
++  }
+   lm = simd_max(lm);
+   if (lane == 0u) smax[sg] = lm;
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+@@ -120,12 +142,15 @@ inline ulong q4n_i8_hq_off(uint rows) { return q4n_i8_wq_off(rows) + 3145728ul;
+   TF_UNROLL
+   for (uint g = 0u; g < 8u; ++g) rmax = max(rmax, smax[g]);
+   const float inv = rmax > 0.0f ? (127.0f / rmax) : 0.0f;
+-  *(device char4*)(wq_out + dst + k0) = q4n_quant4(v0, inv);
+-  *(device char4*)(wq_out + dst + k1) = q4n_quant4(v1, inv);
+-  if (sg == 0u && lane == 0u) ws_out[ulong(s) * 272ul + n] = rmax / 127.0f;
++  TF_UNROLL
++  for (uint s = 0u; s < 4u; ++s) {
++    *(device char4*)(wq_n + s * 2048u + k0) = q4n_quant4(v0[s], inv);
++    *(device char4*)(wq_n + s * 2048u + k1) = q4n_quant4(v1[s], inv);
++  }
++  if (sg == 0u && lane == 0u) ws_out[n] = rmax / 127.0f;
+ }
+ 
+-// INT8 NAX MODE0(64, 128, dynamic_extent, 4 sg) HC32 down for ACT cols 0..255 (194 TOPS, zero PART R/W!).
++// Single-call 1x8192 INT8 NAX MODE0(64, 128, dynamic_extent, 4 sg) HC32 down for ACT cols 0..255 (189 TOPS).
+ [[kernel, max_total_threads_per_threadgroup(128)]] void q4n_hdown_i8(
+     const device uchar* NORMED [[buffer(0)]], device half* ACT [[buffer(1)]], constant Q4HcArgs& a [[buffer(2)]],
+     uint2 tg [[threadgroup_position_in_grid]]) {
+@@ -134,66 +159,36 @@ inline ulong q4n_i8_hq_off(uint rows) { return q4n_i8_wq_off(rows) + 3145728ul;
+   if (r0 >= a.rows || c0 >= a.low) return;
+   const int cnt = int(min(64u, a.rows - r0));
+   const device float* xs = reinterpret_cast<const device float*>(NORMED + q4n_i8_xs_off(a.rows));
+-  const device float* ws = reinterpret_cast<const device float*>(NORMED + q4n_i8_ws_off(a.rows));
++  const device float* ws = reinterpret_cast<const device float*>(NORMED + q4n_i8_ws_off(a.rows)) + c0;
+   const device int8_t* wq = reinterpret_cast<const device int8_t*>(NORMED + q4n_i8_wq_off(a.rows));
+   const device int8_t* hq = reinterpret_cast<const device int8_t*>(NORMED + q4n_i8_hq_off(a.rows));
+   constexpr auto dm =
+       matmul2d_descriptor(64, 128, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
+-  matmul2d<dm, execution_simdgroups<4>> op_m;
+-  tensor<device int8_t, dextents<int, 2>, tensor_inline> tH0((device int8_t*)hq + ulong(r0) * 2048ul,
+-                                                             dextents<int, 2>(2048, cnt));
+-  tensor<device int8_t, dextents<int, 2>, tensor_inline> tW0((device int8_t*)wq + ulong(c0) * 2048ul,
+-                                                             dextents<int, 2>(2048, 128));
+-  auto acc = op_m.template get_destination_cooperative_tensor<decltype(tH0), decltype(tW0), int>();
+-  float tot[64];
+-  uchar lr_g[16], lc_g[16];
+-  const uint ng = acc.get_capacity() / 4u;
+-  TF_UNROLL
+-  for (uint g = 0u; g < ng; ++g) {
+-    if (acc.is_valid_element(4u * g)) {
+-      const auto at = acc.get_multidimensional_index(4u * g);
+-      lc_g[g] = uchar(at[0]);
+-      lr_g[g] = uchar(at[1]);
+-    } else {
+-      lr_g[g] = 255u;
+-    }
+-    tot[4u * g + 0u] = 0.0f;
+-    tot[4u * g + 1u] = 0.0f;
+-    tot[4u * g + 2u] = 0.0f;
+-    tot[4u * g + 3u] = 0.0f;
+-  }
+-  for (uint s = 0u; s < 4u; ++s) {
+-    tensor<device int8_t, dextents<int, 2>, tensor_inline> tH(
+-        (device int8_t*)hq + (ulong(s) * a.rows + r0) * 2048ul, dextents<int, 2>(2048, cnt));
+-    tensor<device int8_t, dextents<int, 2>, tensor_inline> tW(
+-        (device int8_t*)wq + (ulong(s) * 272ul + c0) * 2048ul, dextents<int, 2>(2048, 128));
+-    op_m.run(tH, tW, acc);
+-    const device float* ws_s = ws + ulong(s) * 272ul + c0;
+-    TF_UNROLL
+-    for (uint g = 0u; g < ng; ++g) {
+-      const uint lr = lr_g[g];
+-      if (lr < uint(cnt)) {
+-        const float xsc = xs[ulong(r0 + lr) * 4u + s];
+-        const float4 w4 = *reinterpret_cast<const device float4*>(ws_s + uint(lc_g[g])) * xsc;
+-        tot[4u * g + 0u] = fma(float(acc[4u * g + 0u]), w4.x, tot[4u * g + 0u]);
+-        tot[4u * g + 1u] = fma(float(acc[4u * g + 1u]), w4.y, tot[4u * g + 1u]);
+-        tot[4u * g + 2u] = fma(float(acc[4u * g + 2u]), w4.z, tot[4u * g + 2u]);
+-        tot[4u * g + 3u] = fma(float(acc[4u * g + 3u]), w4.w, tot[4u * g + 3u]);
+-      }
+-    }
+-  }
++  matmul2d<dm, execution_simdgroups<4>> op;
++  tensor<device int8_t, dextents<int, 2>, tensor_inline> tH((device int8_t*)hq + ulong(r0) * 8192ul,
++                                                            dextents<int, 2>(8192, cnt));
++  tensor<device int8_t, dextents<int, 2>, tensor_inline> tW((device int8_t*)wq + ulong(c0) * 8192ul,
++                                                            dextents<int, 2>(8192, 128));
++  auto acc = op.template get_destination_cooperative_tensor<decltype(tH), decltype(tW), int>();
++  op.run(tH, tW, acc);
+   const float scale = 1.0f / float(a.streams);
++  const uint ng = acc.get_capacity() / 4u;
+   TF_UNROLL
+   for (uint g = 0u; g < ng; ++g) {
+-    const uint lr = lr_g[g];
++    if (!acc.is_valid_element(4u * g)) continue;
++    const auto at = acc.get_multidimensional_index(4u * g);
++    const uint lc = uint(at[0]), lr = uint(at[1]);
+     if (lr >= uint(cnt)) continue;
+-    const float4 v = float4(tot[4u * g + 0u], tot[4u * g + 1u], tot[4u * g + 2u], tot[4u * g + 3u]) * scale;
+-    *reinterpret_cast<device half4*>(ACT + ulong(r0 + lr) * a.low + c0 + uint(lc_g[g])) =
++    const float xsc = xs[r0 + lr] * scale;
++    const float4 w4 = *reinterpret_cast<const device float4*>(ws + lc) * xsc;
++    const float4 v = float4(float(acc[4u * g + 0u]), float(acc[4u * g + 1u]),
++                            float(acc[4u * g + 2u]), float(acc[4u * g + 3u])) * w4;
++    *reinterpret_cast<device half4*>(ACT + ulong(r0 + lr) * a.low + c0 + lc) =
+         half4(half(q4h_silu(v.x)), half(q4h_silu(v.y)), half(q4h_silu(v.z)), half(q4h_silu(v.w)));
+   }
+ }
+ 
+-// INT8 NAX MODE0(64, 16, dynamic_extent, 4 sg) HC32 down for INJ cols 256..259 (8x less work than BN=128!).
++// Single-call 1x8192 INT8 NAX MODE0(64, 16, dynamic_extent, 4 sg) HC32 down for INJ cols 256..259.
+ [[kernel, max_total_threads_per_threadgroup(128)]] void q4n_hdown_i8_inj(
+     const device uchar* NORMED [[buffer(0)]], device float* INJ [[buffer(1)]], constant Q4HcArgs& a [[buffer(2)]],
+     uint tg_x [[threadgroup_position_in_grid]]) {
+@@ -202,46 +197,170 @@ inline ulong q4n_i8_hq_off(uint rows) { return q4n_i8_wq_off(rows) + 3145728ul;
+   if (r0 >= a.rows) return;
+   const int cnt = int(min(64u, a.rows - r0));
+   const device float* xs = reinterpret_cast<const device float*>(NORMED + q4n_i8_xs_off(a.rows));
+-  const device float* ws = reinterpret_cast<const device float*>(NORMED + q4n_i8_ws_off(a.rows));
++  const device float* ws = reinterpret_cast<const device float*>(NORMED + q4n_i8_ws_off(a.rows)) + a.low;
+   const device int8_t* wq = reinterpret_cast<const device int8_t*>(NORMED + q4n_i8_wq_off(a.rows));
+   const device int8_t* hq = reinterpret_cast<const device int8_t*>(NORMED + q4n_i8_hq_off(a.rows));
+   constexpr auto dm =
+       matmul2d_descriptor(64, 16, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
+-  matmul2d<dm, execution_simdgroups<4>> op_m;
+-  tensor<device int8_t, dextents<int, 2>, tensor_inline> tH0((device int8_t*)hq + ulong(r0) * 2048ul,
+-                                                             dextents<int, 2>(2048, cnt));
+-  tensor<device int8_t, dextents<int, 2>, tensor_inline> tW0((device int8_t*)wq + ulong(a.low) * 2048ul,
+-                                                             dextents<int, 2>(2048, 16));
+-  auto acc = op_m.template get_destination_cooperative_tensor<decltype(tH0), decltype(tW0), int>();
+-  float tot[32];
++  matmul2d<dm, execution_simdgroups<4>> op;
++  tensor<device int8_t, dextents<int, 2>, tensor_inline> tH((device int8_t*)hq + ulong(r0) * 8192ul,
++                                                            dextents<int, 2>(8192, cnt));
++  tensor<device int8_t, dextents<int, 2>, tensor_inline> tW((device int8_t*)wq + ulong(a.low) * 8192ul,
++                                                            dextents<int, 2>(8192, 16));
++  auto acc = op.template get_destination_cooperative_tensor<decltype(tH), decltype(tW), int>();
++  op.run(tH, tW, acc);
++  const float scale = 1.0f / float(a.streams);
+   const uint cap = acc.get_capacity();
+   TF_UNROLL
+-  for (uint i = 0u; i < cap; ++i) tot[i] = 0.0f;
++  for (uint i = 0u; i < cap; ++i) {
++    if (!acc.is_valid_element(i)) continue;
++    const auto at = acc.get_multidimensional_index(i);
++    const uint lc = uint(at[0]), lr = uint(at[1]);
++    if (lc < a.inject && lr < uint(cnt)) {
++      INJ[ulong(r0 + lr) * a.inject + lc] = 2.0f * q4h_sigmoid(float(acc[i]) * ws[lc] * xs[r0 + lr] * scale);
++    }
++  }
++}
++
++// H128-INT8 quantize UP[8192, 256] half -> UQ[8192, 256] int8 + US[8192] in PART (0 TG barriers, overlapped with down).
++[[kernel, max_total_threads_per_threadgroup(128)]] void q4n_upscale_i8(
++    const device half* UP [[buffer(0)]], device uchar* PART [[buffer(1)]], constant Q4HcArgs& a [[buffer(2)]],
++    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]]) {
++  const uint r = tg * 4u + sg;
++  if (r >= a.streams * a.hidden) return;
++  const ulong base = ulong(r) * 256ul;
++  const half4 h0 = *reinterpret_cast<const device half4*>(UP + base + lane * 4u);
++  const half4 h1 = *reinterpret_cast<const device half4*>(UP + base + 128u + lane * 4u);
++  float v0[4] = {float(h0[0]), float(h0[1]), float(h0[2]), float(h0[3])};
++  float v1[4] = {float(h1[0]), float(h1[1]), float(h1[2]), float(h1[3])};
++  q4n_had128(v0, lane);
++  q4n_had128(v1, lane);
++  float lm = 0.0f;
++  TF_UNROLL
++  for (uint j = 0u; j < 4u; ++j) lm = max(lm, max(abs(v0[j]), abs(v1[j])));
++  const float rmax = simd_max(lm);
++  const float inv = rmax > 0.0f ? (127.0f / rmax) : 0.0f;
++  device int8_t* uq = reinterpret_cast<device int8_t*>(PART + q4n_i8_uq_off(a.rows)) + base;
++  device float* us = reinterpret_cast<device float*>(PART + q4n_i8_us_off(a.rows));
++  *(device char4*)(uq + lane * 4u) = q4n_quant4(v0, inv);
++  *(device char4*)(uq + 128u + lane * 4u) = q4n_quant4(v1, inv);
++  if (lane == 0u) us[r] = rmax / 127.0f;
++}
++
++// H128-INT8 quantize ACT[rows, 256] half -> AQ[rows, 256] int8 + AS[rows] in PART (0 TG barriers, hot in SLC).
++[[kernel, max_total_threads_per_threadgroup(128)]] void q4n_act_q8(
++    device uchar* PART [[buffer(0)]], constant Q4HcArgs& a [[buffer(1)]], uint tg [[threadgroup_position_in_grid]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  const uint r = tg * 4u + sg;
++  if (r >= a.rows) return;
++  const ulong base = ulong(r) * 256ul;
++  const device half* act = reinterpret_cast<const device half*>(PART) + base;
++  const half4 h0 = *reinterpret_cast<const device half4*>(act + lane * 4u);
++  const half4 h1 = *reinterpret_cast<const device half4*>(act + 128u + lane * 4u);
++  float v0[4] = {float(h0[0]), float(h0[1]), float(h0[2]), float(h0[3])};
++  float v1[4] = {float(h1[0]), float(h1[1]), float(h1[2]), float(h1[3])};
++  q4n_had128(v0, lane);
++  q4n_had128(v1, lane);
++  float lm = 0.0f;
++  TF_UNROLL
++  for (uint j = 0u; j < 4u; ++j) lm = max(lm, max(abs(v0[j]), abs(v1[j])));
++  const float rmax = simd_max(lm);
++  const float inv = rmax > 0.0f ? (127.0f / rmax) : 0.0f;
++  device int8_t* aq = reinterpret_cast<device int8_t*>(PART + q4n_i8_aq_off(a.rows)) + base;
++  device float* as = reinterpret_cast<device float*>(PART + q4n_i8_as_off(a.rows));
++  *(device char4*)(aq + lane * 4u) = q4n_quant4(v0, inv);
++  *(device char4*)(aq + 128u + lane * 4u) = q4n_quant4(v1, inv);
++  if (lane == 0u) as[r] = (rmax / 127.0f) * (1.0f / 128.0f);
++}
++
++// Group (64 rows, 64 dims), 4 sgs: INT8 MODE0 matmul2d(64, 64, dynamic_extent) HC32 mix with TG-cached scales/RINV/W.
++[[kernel, max_total_threads_per_threadgroup(128)]] void q4n_hmix_i8(
++    const device uchar* PART [[buffer(0)]], const device bfloat* H [[buffer(1)]], device void* MIXED [[buffer(2)]],
++    constant Q4HcArgs& a [[buffer(3)]], const device float* W [[buffer(4)]], const device float* RINV [[buffer(5)]],
++    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
++  threadgroup float rinv_s[64][4];
++  threadgroup float nw_s[4][64];
++  threadgroup float us_s[4][64];
++  threadgroup float as_s[64];
++  const uint wide = a.streams * a.hidden, d0 = tg.x * 64u, r0 = tg.y * 64u;
++  if (r0 >= a.rows) return;
++  const int cnt = int(min(64u, a.rows - r0));
++  const device int8_t* aq = reinterpret_cast<const device int8_t*>(PART + q4n_i8_aq_off(a.rows));
++  const device float* as = reinterpret_cast<const device float*>(PART + q4n_i8_as_off(a.rows));
++  const device int8_t* uq = reinterpret_cast<const device int8_t*>(PART + q4n_i8_uq_off(a.rows));
++  const device float* us = reinterpret_cast<const device float*>(PART + q4n_i8_us_off(a.rows));
++  for (uint i = tid; i < 256u; i += 128u) {
++    const uint lr = i >> 2u, ls = i & 3u;
++    rinv_s[lr][ls] = (r0 + lr < a.rows) ? RINV[ulong(r0 + lr) * 4u + ls] : 0.0f;
++    const uint ws = i >> 6u, wd = i & 63u;
++    nw_s[ws][wd] = (d0 + wd < a.hidden) ? W[ws * a.hidden + d0 + wd] : 0.0f;
++    us_s[ws][wd] = (d0 + wd < a.hidden) ? us[ws * a.hidden + d0 + wd] : 0.0f;
++  }
++  if (tid < 64u) as_s[tid] = (r0 + tid < a.rows) ? as[r0 + tid] : 0.0f;
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  using namespace mpp::tensor_ops;
++  tensor<device int8_t, dextents<int, 2>, tensor_inline> tA((device int8_t*)aq + ulong(r0) * 256ul,
++                                                            dextents<int, 2>(256, cnt));
++  tensor<device int8_t, dextents<int, 2>, tensor_inline> tU0((device int8_t*)uq + ulong(d0) * 256ul,
++                                                             dextents<int, 2>(256, 64));
++  constexpr auto dm =
++      matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
++  matmul2d<dm, execution_simdgroups<4>> op;
++  auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tU0), int>();
++  float tot[32];
++  uchar lr_g[8], ld_g[8];
++  const uint ng = acc.get_capacity() / 4u;
++  TF_UNROLL
++  for (uint g = 0u; g < ng; ++g) {
++    if (acc.is_valid_element(4u * g)) {
++      const auto at = acc.get_multidimensional_index(4u * g);
++      ld_g[g] = uchar(at[0]);
++      lr_g[g] = uchar(at[1]);
++    } else {
++      lr_g[g] = 255u;
++    }
++    tot[4u * g + 0u] = 0.0f;
++    tot[4u * g + 1u] = 0.0f;
++    tot[4u * g + 2u] = 0.0f;
++    tot[4u * g + 3u] = 0.0f;
++  }
+   for (uint s = 0u; s < 4u; ++s) {
+-    tensor<device int8_t, dextents<int, 2>, tensor_inline> tH(
+-        (device int8_t*)hq + (ulong(s) * a.rows + r0) * 2048ul, dextents<int, 2>(2048, cnt));
+-    tensor<device int8_t, dextents<int, 2>, tensor_inline> tW(
+-        (device int8_t*)wq + (ulong(s) * 272ul + a.low) * 2048ul, dextents<int, 2>(2048, 16));
+-    op_m.run(tH, tW, acc);
+-    const device float* ws_s = ws + ulong(s) * 272ul + a.low;
++    tensor<device int8_t, dextents<int, 2>, tensor_inline> tUs(
++        (device int8_t*)uq + ulong(s * a.hidden + d0) * 256ul, dextents<int, 2>(256, 64));
++    op.run(tA, tUs, acc);
+     TF_UNROLL
+-    for (uint i = 0u; i < cap; ++i) {
+-      if (!acc.is_valid_element(i)) continue;
+-      const auto at = acc.get_multidimensional_index(i);
+-      const uint lc = uint(at[0]), lr = uint(at[1]);
+-      if (lc < a.inject && lr < uint(cnt)) {
+-        tot[i] = fma(float(acc[i]), ws_s[lc] * xs[ulong(r0 + lr) * 4u + s], tot[i]);
++    for (uint g = 0u; g < ng; ++g) {
++      const uint lr = lr_g[g];
++      if (lr < uint(cnt)) {
++        const uint ld = ld_g[g], gr = r0 + lr, gd = d0 + ld;
++        if (gd + 3u < a.hidden) {
++          const float rr = rinv_s[lr][s];
++          const float4 nw = *reinterpret_cast<const threadgroup float4*>(&nw_s[s][ld]);
++          const float4 us4 = *reinterpret_cast<const threadgroup float4*>(&us_s[s][ld]) * as_s[lr];
++          const float4 h4 = float4(*reinterpret_cast<const device bfloat4*>(H + ulong(gr) * wide + s * a.hidden + gd));
++          const float4 n4 = (h4 * rr) * nw;
++          const float4 sg4 = q4n_sig4(float4(float(acc[4u * g + 0u]), float(acc[4u * g + 1u]),
++                                             float(acc[4u * g + 2u]), float(acc[4u * g + 3u])) * us4);
++          tot[4u * g + 0u] = fma(sg4.x, n4.x, tot[4u * g + 0u]);
++          tot[4u * g + 1u] = fma(sg4.y, n4.y, tot[4u * g + 1u]);
++          tot[4u * g + 2u] = fma(sg4.z, n4.z, tot[4u * g + 2u]);
++          tot[4u * g + 3u] = fma(sg4.w, n4.w, tot[4u * g + 3u]);
++        }
+       }
+     }
+   }
+   const float scale = 1.0f / float(a.streams);
+   TF_UNROLL
+-  for (uint i = 0u; i < cap; ++i) {
+-    if (!acc.is_valid_element(i)) continue;
+-    const auto at = acc.get_multidimensional_index(i);
+-    const uint lc = uint(at[0]), lr = uint(at[1]);
+-    if (lc < a.inject && lr < uint(cnt)) {
+-      INJ[ulong(r0 + lr) * a.inject + lc] = 2.0f * q4h_sigmoid(tot[i] * scale);
++  for (uint g = 0u; g < ng; ++g) {
++    const uint lr = lr_g[g];
++    if (lr >= uint(cnt)) continue;
++    const uint gr = r0 + lr, gd = d0 + uint(ld_g[g]);
++    if (gd + 3u < a.hidden) {
++      const ulong out_at = ulong(gr) * a.hidden + gd;
++      const float4 m = float4(tot[4u * g + 0u], tot[4u * g + 1u], tot[4u * g + 2u], tot[4u * g + 3u]) * scale;
++      if (a.x_f32) *reinterpret_cast<device float4*>(reinterpret_cast<device float*>(MIXED) + out_at) = m;
++      else *reinterpret_cast<device bfloat4*>(reinterpret_cast<device bfloat*>(MIXED) + out_at) = bfloat4(m);
+     }
+   }
+ }
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index c92a2ffd8..142113524 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -194,7 +194,8 @@ pub fn Ops(comptime G: type) type {
+             const outs = c.lowrank + if (inject) c.streams else 0;
+             const normed = try o.scratch.take(h.rows, h.width, .f32);
+             const part = try o.scratch.take(h.rows * G.hc_splits, outs, .f32);
+-            const mixed = try o.scratch.take(h.rows, c.hidden, if (o.units()) .f32 else .bf16);
++            const bf_mix = b != .readout and o.trace == null and if (comptime @hasDecl(G, "promptMixedBf16")) o.gpu.promptMixedBf16(h.rows) else false;
++            const mixed = try o.scratch.take(h.rows, c.hidden, if (o.units() and !bf_mix) .f32 else .bf16);
+             const injection = if (inject) try o.scratch.take(h.rows, c.streams, .f32) else null;
+             o.pre_route = null;
+             if (comptime PreRoute != void) if (b == .mlp and h.rows == 1 and !o.gpu.prompt and o.trace == null and o.units()) if (o.model.layers[layer].moe) |m| {
+diff --git a/zig/src/families/qwen4/metal_f16_nax.zig b/zig/src/families/qwen4/metal_f16_nax.zig
+index d80209aa2..f9579761e 100644
+--- a/zig/src/families/qwen4/metal_f16_nax.zig
++++ b/zig/src/families/qwen4/metal_f16_nax.zig
+@@ -16,7 +16,7 @@ pub fn takes(n: usize, kk: usize) bool {
+ pub fn Kernels(comptime M: type) type {
+     return struct {
+         const Self = @This();
+-        const names = [_][:0]const u8{ "q4fn_split_x", "q4fn_mm64", "q4fn_mm64_h" };
++        const names = [_][:0]const u8{ "q4fn_split_x", "q4fn_mm64", "q4fn_mm64_h", "q4fn_mm64_bf", "q4fn_router_bf256" };
+         a: std.mem.Allocator,
+         device: M.Device,
+         pipes: [names.len]M.Pipeline = undefined,
+@@ -53,11 +53,21 @@ pub fn Kernels(comptime M: type) type {
+             }
+             return k.plane.?;
+         }
+-        /// Single-plane fp16 NAX router: out (rows, n) fp32 = half(x) @ w^T (logits bf16-rounded by select).
++        /// Single-pass bfloat x half NAX router for N==257 (zero split_x), or fp16 split fallback.
+         pub fn router(k: *Self, e: M.ComputeEncoder, x: anytype, w: M.Buffer, n: usize, kk: usize, rows: usize, out: anytype) !void {
++            const a1: Args = .{ .k = @intCast(kk), .n = @intCast(n), .rows = @intCast(rows), .x_f32 = @intFromBool(x.kind == .f32), .out_f32 = 1, .out_stride = @intCast(n), .out_col = 0, .split = 0 };
++            if (x.kind == .bf16 and n == 257 and kk % 128 == 0) {
++                e.setPipeline(k.pipes[4]);
++                e.setBuffer(x.buffer, x.offset, 0);
++                e.setBuffer(w, 0, 1);
++                e.setBuffer(out.buffer, out.offset, 2);
++                e.setValue(a1, 3);
++                e.dispatchGroups(.{ .width = (rows + 63) / 64 }, .{ .width = 256 });
++                e.barrier();
++                return;
++            }
+             const half_bytes = std.mem.alignForward(usize, rows * kk * 2, 256);
+             const buf = try k.ensurePlane(half_bytes);
+-            const a1: Args = .{ .k = @intCast(kk), .n = @intCast(n), .rows = @intCast(rows), .x_f32 = @intFromBool(x.kind == .f32), .out_f32 = 1, .out_stride = @intCast(n), .out_col = 0, .split = 0 };
+             e.setPipeline(k.pipes[0]);
+             e.setBuffer(x.buffer, x.offset, 0);
+             e.setBuffer(buf, 0, 1);
+@@ -73,10 +83,31 @@ pub fn Kernels(comptime M: type) type {
+             e.dispatchGroups(.{ .width = (rows + 63) / 64, .height = (n + 127) / 128 }, .{ .width = 128 });
+             e.barrier();
+         }
+-        /// Compute out[:, col..col+n] = x @ w^T (and optional w2 at col+n) using exact fp16 hi+lo MODE0 NAX matmul2d.
++        /// Compute out[:, col..col+n] = x @ w^T (and optional w2 at col+n); direct bfloat x half NAX when x is bf16.
+         pub fn plainPair(k: *Self, e: M.ComputeEncoder, w: M.Buffer, n: usize, w2: ?M.Buffer, n2: usize, kk: usize, x: anytype, out: anytype, col: usize) !void {
+             const rows = x.rows;
+             if (!takes(n + n2, kk) or x.width != kk or out.rows != rows or col + n + n2 > out.width) return error.Qwen4HcGeometry;
++            if (x.kind == .bf16) {
++                const tm_n = (rows + 63) / 64;
++                const grp = @min(@as(usize, 8), tm_n);
++                const grid1 = ((tm_n + grp - 1) / grp) * grp * ((n + 127) / 128);
++                const a1: Args = .{ .k = @intCast(kk), .n = @intCast(n), .rows = @intCast(rows), .x_f32 = 0, .out_f32 = @intFromBool(out.kind == .f32), .out_stride = @intCast(out.width), .out_col = @intCast(col), .split = 0 };
++                e.setPipeline(k.pipes[3]);
++                e.setBuffer(x.buffer, x.offset, 0);
++                e.setBuffer(w, 0, 1);
++                e.setBuffer(out.buffer, out.offset, 2);
++                e.setValue(a1, 3);
++                e.dispatchGroups(.{ .width = grid1 }, .{ .width = 128 });
++                if (w2) |w_b| {
++                    const a2: Args = .{ .k = @intCast(kk), .n = @intCast(n2), .rows = @intCast(rows), .x_f32 = 0, .out_f32 = a1.out_f32, .out_stride = a1.out_stride, .out_col = @intCast(col + n), .split = 0 };
++                    const grid2 = ((tm_n + grp - 1) / grp) * grp * ((n2 + 127) / 128);
++                    e.setBuffer(w_b, 0, 1);
++                    e.setValue(a2, 3);
++                    e.dispatchGroups(.{ .width = grid2 }, .{ .width = 128 });
++                }
++                e.barrier();
++                return;
++            }
+             const half_bytes = std.mem.alignForward(usize, rows * kk * 2, 256);
+             const buf = try k.ensurePlane(half_bytes * 2);
+             const a1: Args = .{ .k = @intCast(kk), .n = @intCast(n), .rows = @intCast(rows), .x_f32 = @intFromBool(x.kind == .f32), .out_f32 = @intFromBool(out.kind == .f32), .out_stride = @intCast(out.width), .out_col = @intCast(col), .split = 1 };
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index a7c0f83b8..b131bddae 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -255,6 +255,10 @@ pub fn Gpu(comptime M: type) type {
+         pub fn hasHc32(g: *const Self) bool {
+             return g.hcf != null;
+         }
++        /// Prompt-order HC32 writes bf16 mixed activations, halving mixed DRAM traffic for NAX kernels.
++        pub fn promptMixedBf16(g: *const Self, rows: usize) bool {
++            return g.prompt and g.prompt_order and rows >= 512 and g.hcp != null;
++        }
+         /// One fp32 boundary: down and inject partials, then the mix; the norm folds in unless `keep_normed` (traces).
+         pub fn hc32(g: *Self, n: Model.Norm, down: Model.Matrix, up: Model.Matrix, inject: ?Model.Matrix, h: Tensor, normed: Tensor, part: Tensor, mixed: Tensor, injection: ?Tensor, eps: f32, keep_normed: bool) !void {
+             if (down.params.format == .bf16) {
+@@ -314,7 +318,7 @@ pub fn Gpu(comptime M: type) type {
+                 p.pre(if (use_conc) try g.concurrentEncoder() else try g.encoder(), a, of(h), n.buffer, down.weight, if (inject) |i| i.weight else null, of(normed), if (debt) |o| .{ .branch = of(o.branch), .inject = of(o.injection), .branch_f32 = o.branch.kind == .f32 } else null, hc_nax, keep_normed);
+             } else k.norm(try g.encoder(), a, h, n.buffer, normed);
+             try g.lap("hc32_norm", h.rows, 0, 0);
+-            const splits_used = if (wide) |p| p.down(if (p.takesInt8(a, hc_nax, keep_normed)) try g.concurrentEncoder() else try g.encoder(), a, h, n.buffer, normed, down.weight, if (inject) |i| i.weight else null, part, injection orelse part, hc_nax, keep_normed) else blk: {
++            const splits_used = if (wide) |p| p.down(if (p.takesInt8(a, hc_nax, keep_normed)) try g.concurrentEncoder() else try g.encoder(), a, h, n.buffer, normed, down.weight, if (inject) |i| i.weight else null, up.weight, part, injection orelse part, hc_nax, keep_normed) else blk: {
+                 k.down(try g.encoder(), a, normed, down.weight, if (inject) |i| i.weight else null, part);
+                 break :blk a.splits;
+             };
+diff --git a/zig/src/families/qwen4/metal_hc32_prefill.zig b/zig/src/families/qwen4/metal_hc32_prefill.zig
+index aadb35395..5ed404e8a 100644
+--- a/zig/src/families/qwen4/metal_hc32_prefill.zig
++++ b/zig/src/families/qwen4/metal_hc32_prefill.zig
+@@ -44,6 +44,9 @@ pub fn Kernels(comptime M: type) type {
+         nax_wscale_i8: ?M.Pipeline = null,
+         nax_down_i8: ?M.Pipeline = null,
+         nax_down_i8_inj: ?M.Pipeline = null,
++        nax_upscale_i8: ?M.Pipeline = null,
++        nax_act_q8: ?M.Pipeline = null,
++        nax_mix_i8: ?M.Pipeline = null,
+         nax_mix: ?M.Pipeline = null,
+         nax_mix_dev: ?M.Pipeline = null,
+         hc_splits: u32 = 2,
+@@ -77,6 +80,9 @@ pub fn Kernels(comptime M: type) type {
+             var nax_wscale_i8: ?M.Pipeline = null;
+             var nax_down_i8: ?M.Pipeline = null;
+             var nax_down_i8_inj: ?M.Pipeline = null;
++            var nax_upscale_i8: ?M.Pipeline = null;
++            var nax_act_q8: ?M.Pipeline = null;
++            var nax_mix_i8: ?M.Pipeline = null;
+             var nax_mix: ?M.Pipeline = null;
+             var nax_mix_dev: ?M.Pipeline = null;
+             const want_nax = @import("sys").environment.read(bool, "TF_QWEN4_HC_NAX", true) catch true;
+@@ -99,6 +105,9 @@ pub fn Kernels(comptime M: type) type {
+                             nax_wscale_i8 = M.Pipeline.init(device, nlib, "q4n_wscale_i8", false) catch null;
+                             nax_down_i8 = M.Pipeline.init(device, nlib, "q4n_hdown_i8", false) catch null;
+                             nax_down_i8_inj = M.Pipeline.init(device, nlib, "q4n_hdown_i8_inj", false) catch null;
++                            nax_upscale_i8 = M.Pipeline.init(device, nlib, "q4n_upscale_i8", false) catch null;
++                            nax_act_q8 = M.Pipeline.init(device, nlib, "q4n_act_q8", false) catch null;
++                            nax_mix_i8 = M.Pipeline.init(device, nlib, "q4n_hmix_i8", false) catch null;
+                             nax_mix_dev = M.Pipeline.init(device, nlib, "q4n_hmix_dev", false) catch null;
+                         } else |_| nd.deinit();
+                     } else |_| {}
+@@ -123,6 +132,9 @@ pub fn Kernels(comptime M: type) type {
+                 .nax_wscale_i8 = nax_wscale_i8,
+                 .nax_down_i8 = nax_down_i8,
+                 .nax_down_i8_inj = nax_down_i8_inj,
++                .nax_upscale_i8 = nax_upscale_i8,
++                .nax_act_q8 = nax_act_q8,
++                .nax_mix_i8 = nax_mix_i8,
+                 .nax_mix = nax_mix,
+                 .nax_mix_dev = nax_mix_dev,
+                 .hc_splits = hc_splits,
+@@ -148,6 +160,9 @@ pub fn Kernels(comptime M: type) type {
+             if (k.nax_wscale_i8) |p| p.deinit();
+             if (k.nax_down_i8) |p| p.deinit();
+             if (k.nax_down_i8_inj) |p| p.deinit();
++            if (k.nax_upscale_i8) |p| p.deinit();
++            if (k.nax_act_q8) |p| p.deinit();
++            if (k.nax_mix_i8) |p| p.deinit();
+             if (k.nax_mix) |p| p.deinit();
+             if (k.nax_mix_dev) |p| p.deinit();
+         }
+@@ -176,12 +191,17 @@ pub fn Kernels(comptime M: type) type {
+             e.dispatchGroups(.{ .width = (n + 255) / 256 }, .{ .width = 256 });
+             e.barrier();
+         }
+-        /// True when prompt-order HC32 uses H128-INT8 NAX down + fused ACT/INJ (zero PART traffic).
++        /// True when prompt-order HC32 uses 1x8192 H128-INT8 NAX down + fused ACT/INJ (zero PART traffic).
+         pub fn takesInt8(k: *const Self, a: hc32.Args, nax: bool, keep_normed: bool) bool {
+             return k.hc_int8 and k.takesNormed(a, nax, keep_normed) and
+                 k.nax_pre_rinv_i8 != null and k.nax_wscale_i8 != null and
+                 k.nax_down_i8 != null and k.nax_down_i8_inj != null;
+         }
++        /// True when H128-INT8 HC32 mix runs 64x64 INT8 NAX using PART scratch for AQ/AS/UQ/US.
++        pub fn takesMixInt8(k: *const Self, a: hc32.Args, nax: bool, keep_normed: bool) bool {
++            return k.takesInt8(a, nax, keep_normed) and a.splits >= 8 and
++                k.nax_upscale_i8 != null and k.nax_act_q8 != null and k.nax_mix_i8 != null;
++        }
+         /// As hc32 norm; with `owed`, h += branch inject first; `takesInt8` overlaps q4n_wscale_i8 concurrently.
+         pub fn pre(k: *const Self, e: M.ComputeEncoder, a: hc32.Args, h: anytype, w: M.Buffer, dw: ?M.Buffer, iw: ?M.Buffer, normed: anytype, owed: ?Owed(@TypeOf(h)), nax: bool, keep_normed: bool) void {
+             var b = a;
+@@ -202,7 +222,7 @@ pub fn Kernels(comptime M: type) type {
+                     e.setBuffer(iw orelse d, 0, 2);
+                     bind(e, normed, 3);
+                     e.setValue(a, 4);
+-                    e.dispatchGroups(.{ .width = 272, .height = 4 }, .{ .width = 256 });
++                    e.dispatchGroups(.{ .width = 272 }, .{ .width = 256 });
+                 }
+                 e.barrier();
+                 return;
+@@ -241,7 +261,7 @@ pub fn Kernels(comptime M: type) type {
+             e.barrier();
+         }
+         /// As hc32 down: returns the split count written to part (0 when H128-INT8 wrote ACT/INJ directly).
+-        pub fn down(k: *const Self, e: M.ComputeEncoder, a: hc32.Args, h: anytype, nw: M.Buffer, normed: anytype, dw: M.Buffer, iw: ?M.Buffer, part: anytype, inject: anytype, nax: bool, keep_normed: bool) u32 {
++        pub fn down(k: *const Self, e: M.ComputeEncoder, a: hc32.Args, h: anytype, nw: M.Buffer, normed: anytype, dw: M.Buffer, iw: ?M.Buffer, uw: ?M.Buffer, part: anytype, inject: anytype, nax: bool, keep_normed: bool) u32 {
+             if (k.takesInt8(a, nax, keep_normed)) {
+                 e.setPipeline(k.nax_down_i8.?);
+                 bind(e, normed, 0);
+@@ -253,6 +273,13 @@ pub fn Kernels(comptime M: type) type {
+                 bind(e, inject, 1);
+                 e.setValue(a, 2);
+                 e.dispatchGroups(.{ .width = (a.rows + 63) / 64 }, .{ .width = 128 });
++                if (uw) |up_w| if (k.takesMixInt8(a, nax, keep_normed)) {
++                    e.setPipeline(k.nax_upscale_i8.?);
++                    e.setBuffer(up_w, 0, 0);
++                    bind(e, part, 1);
++                    e.setValue(a, 2);
++                    e.dispatchGroups(.{ .width = (a.streams * a.hidden + 3) / 4 }, .{ .width = 128 });
++                };
+                 e.barrier();
+                 return 0;
+             }
+@@ -316,7 +343,7 @@ pub fn Kernels(comptime M: type) type {
+         }
+         /// out (rows, n) fp32 = fp32 x through an fp16 matrix (n, kk), in q4p_hdown's exact single-row order.
+         pub fn product(k: *const Self, e: M.ComputeEncoder, x: anytype, w: M.Buffer, n: usize, kk: usize, rows: usize, out: anytype) void {
+-            _ = k.down(e, .{ .rows = @intCast(rows), .streams = 1, .hidden = @intCast(kk), .low = @intCast(n), .inject = 0, .splits = 1, .h_f32 = 1, .x_f32 = 1, .eps = 0, .per = 1 }, x, w, x, w, null, out, out, false, true);
++            _ = k.down(e, .{ .rows = @intCast(rows), .streams = 1, .hidden = @intCast(kk), .low = @intCast(n), .inject = 0, .splits = 1, .h_f32 = 1, .x_f32 = 1, .eps = 0, .per = 1 }, x, w, x, w, null, null, out, out, false, true);
+         }
+         /// out[:, col ..] = x through fp16 w (n rows) and, when given, w2 (n2 rows) after it, in q4u_f16mv's order.
+         pub fn plain(k: *const Self, e: M.ComputeEncoder, w: M.Buffer, n: usize, w2: ?M.Buffer, n2: usize, kk: usize, x: anytype, out: anytype, col: usize) !void {
+@@ -337,6 +364,23 @@ pub fn Kernels(comptime M: type) type {
+             var b = a;
+             b.splits = splits;
+             if (k.takesNormed(a, nax, keep_normed)) {
++                if (splits == 0 and k.takesMixInt8(a, nax, keep_normed)) {
++                    e.setPipeline(k.nax_act_q8.?);
++                    bind(e, part, 0);
++                    e.setValue(b, 1);
++                    e.dispatchGroups(.{ .width = (a.rows + 3) / 4 }, .{ .width = 128 });
++                    e.barrier();
++                    e.setPipeline(k.nax_mix_i8.?);
++                    bind(e, part, 0);
++                    bind(e, h, 1);
++                    bind(e, mixed, 2);
++                    e.setValue(b, 3);
++                    e.setBuffer(nw, 0, 4);
++                    bind(e, normed, 5);
++                    e.dispatchGroups(.{ .width = (a.hidden + 63) / 64, .height = (a.rows + 63) / 64 }, .{ .width = 128 });
++                    e.barrier();
++                    return;
++                }
+                 if (splits != 0) {
+                     e.setPipeline(k.nax_act_hl.?);
+                     bind(e, part, 0);
+-- 
+2.56.0
+

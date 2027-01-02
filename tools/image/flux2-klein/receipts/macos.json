@@ -1,0 +1,234 @@
+{
+ "date": "2027-01-01",
+ "host": "Apple M5 Ultra",
+ "macos": "27.3.1",
+ "model": "FLUX.2 klein 4B",
+ "pack": "mlx-community/flux2-klein-4b-4bit",
+ "revision": "860e87183ceb29e39627c0612ebd66d8ea66e68c",
+ "license": "Apache-2.0",
+ "runtime": "MLX-Serve 26.12.6 (flux2 plugin), MLX 0.33.0, Metal",
+ "load_s": 1.36,
+ "resident_bytes": 4590127952,
+ "load_footprint_bytes": 10766161488,
+ "peak_footprint_bytes": 17738143408,
+ "peak_server_footprint_bytes": 17665479864,
+ "cases": [
+  {
+   "case": "input-woman",
+   "size": "1024x1024",
+   "seed": 11,
+   "s": 3.68,
+   "peak_footprint": 17557198296,
+   "props_peak_bytes": 14840566962,
+   "file": null
+  },
+  {
+   "case": "input-hat",
+   "size": "768x768",
+   "seed": 12,
+   "s": 2.16,
+   "peak_footprint": 14393316848,
+   "props_peak_bytes": 14840566962,
+   "file": null
+  },
+  {
+   "case": "input-cup",
+   "size": "1024x768",
+   "seed": 13,
+   "s": 2.76,
+   "peak_footprint": 15250363888,
+   "props_peak_bytes": 14840566962,
+   "file": null
+  },
+  {
+   "case": "input-dog",
+   "size": "768x1024",
+   "seed": 14,
+   "s": 2.77,
+   "peak_footprint": 15028164080,
+   "props_peak_bytes": 14840566962,
+   "file": null
+  },
+  {
+   "case": "input-room",
+   "size": "1344x768",
+   "seed": 15,
+   "s": 3.66,
+   "peak_footprint": 17301149216,
+   "props_peak_bytes": 14840566962,
+   "file": null
+  },
+  {
+   "case": "t2i",
+   "size": null,
+   "seed": 7,
+   "s": 3.7,
+   "peak_footprint": 17200616992,
+   "props_peak_bytes": 14840566962,
+   "file": "t2i-7.png"
+  },
+  {
+   "case": "t2i",
+   "size": null,
+   "seed": 8,
+   "s": 3.67,
+   "peak_footprint": 16314439248,
+   "props_peak_bytes": 14840566962,
+   "file": "t2i-8.png"
+  },
+  {
+   "case": "edit1",
+   "size": null,
+   "seed": 7,
+   "s": 8.02,
+   "peak_footprint": 16671299224,
+   "props_peak_bytes": 14920494770,
+   "file": "edit1-7.png"
+  },
+  {
+   "case": "edit1",
+   "size": null,
+   "seed": 8,
+   "s": 7.74,
+   "peak_footprint": 17445770904,
+   "props_peak_bytes": 14920494770,
+   "file": "edit1-8.png"
+  },
+  {
+   "case": "edit2",
+   "size": null,
+   "seed": 7,
+   "s": 10.31,
+   "peak_footprint": 17738143408,
+   "props_peak_bytes": 14927572658,
+   "file": "edit2-7.png"
+  },
+  {
+   "case": "edit2",
+   "size": null,
+   "seed": 8,
+   "s": 10.2,
+   "peak_footprint": 17577858736,
+   "props_peak_bytes": 14927572658,
+   "file": "edit2-8.png"
+  },
+  {
+   "case": "edit3",
+   "size": null,
+   "seed": 7,
+   "s": 14.31,
+   "peak_footprint": 16822654664,
+   "props_peak_bytes": 14937009842,
+   "file": "edit3-7.png"
+  },
+  {
+   "case": "edit3",
+   "size": null,
+   "seed": 8,
+   "s": 14.3,
+   "peak_footprint": 17013544624,
+   "props_peak_bytes": 14937009842,
+   "file": "edit3-8.png"
+  },
+  {
+   "case": "edit4",
+   "size": null,
+   "seed": 7,
+   "s": 18.6,
+   "peak_footprint": 16750941896,
+   "props_peak_bytes": 14946447026,
+   "file": "edit4-7.png"
+  },
+  {
+   "case": "edit4",
+   "size": null,
+   "seed": 8,
+   "s": 18.55,
+   "peak_footprint": 17047377632,
+   "props_peak_bytes": 14946447026,
+   "file": "edit4-8.png"
+  },
+  {
+   "case": "mask",
+   "size": null,
+   "seed": 7,
+   "s": 7.79,
+   "peak_footprint": 17633515208,
+   "props_peak_bytes": 14946447026,
+   "file": "mask-7.png"
+  },
+  {
+   "case": "mask",
+   "size": null,
+   "seed": 8,
+   "s": 7.78,
+   "peak_footprint": 16632846024,
+   "props_peak_bytes": 14946447026,
+   "file": "mask-8.png"
+  }
+ ],
+ "mask_check": {
+  "opaque_pixels": 811008,
+  "opaque_differing": 0,
+  "clear_pixels": 237568,
+  "clear_differing": 237568
+ },
+ "ocr_t2i_seed7": "Local Runter",
+ "comparison": {
+  "qwen_image_2_1_turbo_q4_baseline": {
+   "t2i_1024_s": 8.33,
+   "edit1_s": 10.02,
+   "edit2_s": 12.63,
+   "edit5_s": 22.21,
+   "mask_s": 10.13,
+   "resident_bytes": 10200547328,
+   "peak_footprint_bytes": 27710000000,
+   "license": "Qwen Research License (non-commercial)"
+  },
+  "flux2_klein_4b": {
+   "t2i_1024_s": [
+    3.7,
+    3.67
+   ],
+   "edit1_s": [
+    8.02,
+    7.74
+   ],
+   "edit2_s": [
+    10.31,
+    10.2
+   ],
+   "edit3_s": [
+    14.31,
+    14.3
+   ],
+   "edit4_s": [
+    18.6,
+    18.55
+   ],
+   "mask_s": [
+    7.79,
+    7.78
+   ],
+   "resident_bytes": 4590127952,
+   "peak_footprint_bytes": 17738143408,
+   "license": "Apache-2.0"
+  }
+ },
+ "commands": [
+  "tools/image/flux2-klein/fetch.sh $ROOT",
+  "$ROOT/venv/bin/python -I tools/image/flux2-klein/baseline.py $ROOT $OUT",
+  "python3 -I tools/image/flux2-klein/test_worker.py"
+ ],
+ "daemon_e2e": {
+  "t2i_status": 200,
+  "t2i_wall_s": 4.77,
+  "edit1_status": 200,
+  "edit1_wall_s": 7.57,
+  "mask_status": 200,
+  "mask_wall_s": 7.55,
+  "mask_opaque_differing": 0,
+  "tool_resident_bytes": 4590127952,
+  "tool_booked_bytes": 17738143408
+ }
+}

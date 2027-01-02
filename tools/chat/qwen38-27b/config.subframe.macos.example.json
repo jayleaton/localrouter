@@ -1,0 +1,39 @@
+{
+  "defaults": {
+    "chat_completion": "qwen3.8-27b"
+  },
+  "tools": [
+    {
+      "id": "qwen3.8-27b",
+      "kind": "chat",
+      "name": "Qwen3.8 27B (SubFrame Metal Zig core, MLX 4-bit + DFlash2 MTP)",
+      "engine": "openai_server",
+      "weights": "/Users/USER/.cache/huggingface/hub",
+      "resident_bytes": 39724169216,
+      "working_bytes": 0,
+      "keep_loaded": true,
+      "priority": 100,
+      "idle_ttl_s": 600,
+      "load_timeout_s": 900,
+      "generate_timeout_s": 600,
+      "options": {
+        "server": [
+          "subframe",
+          "serve",
+          "--manifest",
+          "/Users/USER/.local/share/localrouter/chat/qwen38-27b/subframe.toml",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "{port}"
+        ],
+        "env": {
+          "HF_HUB_CACHE": "/Users/USER/.cache/huggingface/hub",
+          "HF_HUB_OFFLINE": "1"
+        },
+        "health": "/health",
+        "memory": "measured on an M5 Ultra (96 GiB), SubFrame Metal Zig core, 2027-01-01: phys_footprint 17.24 GiB loaded with the drafter; peak 35.36 GiB on a 24,900-token prompt at max_batch_size=8, max_context_tokens=57344; 37 GiB = that peak plus margin"
+      }
+    }
+  ]
+}

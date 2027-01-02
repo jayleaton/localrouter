@@ -1,0 +1,73 @@
+[
+ {
+  "gate": "cache_parity",
+  "passed": true,
+  "line": "resumed == fresh (7dadb6c53f47, cached 269 tokens)",
+  "skipped": false,
+  "seconds": 0.7433830830268562,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "canary",
+  "passed": true,
+  "line": "3/3 probes",
+  "skipped": false,
+  "seconds": 0.3653619580436498,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "readiness",
+  "passed": true,
+  "line": "3/3 checks",
+  "skipped": false,
+  "seconds": 16.00997104193084,
+  "rows": [],
+  "metrics": {
+   "passed": 3,
+   "total": 3
+  }
+ },
+ {
+  "gate": "image_prefix_cache",
+  "passed": true,
+  "line": "mode=vision, img_cached=4709, post_text_cached=4709 (2.35s)",
+  "skipped": false,
+  "seconds": 2.3489997080760077,
+  "rows": [],
+  "metrics": {
+   "mode": "vision",
+   "vision_supported": true,
+   "img_cached_tokens": 4709,
+   "post_text_cached_tokens": 4709
+  }
+ },
+ {
+  "gate": "cold_warm",
+  "passed": true,
+  "line": "cold_ttft=0.2482s warm_ttft=0.0554s speedup=4.48x warm_cached=3177 warm_decode=92.59 tok/s",
+  "skipped": false,
+  "seconds": 0.634069790947251,
+  "rows": [],
+  "metrics": {
+   "cold_ttft_s": 0.2482,
+   "warm_ttft_s": 0.0554,
+   "ttft_speedup_x": 4.48,
+   "warm_cached_tokens": 3177,
+   "warm_decode_tps": 92.59
+  }
+ },
+ {
+  "gate": "coding_acceptance",
+  "passed": true,
+  "line": "4/4 gates",
+  "skipped": false,
+  "seconds": 10.533593541011214,
+  "rows": [],
+  "metrics": {
+   "passed": 4,
+   "total": 4
+  }
+ }
+]

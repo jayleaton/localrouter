@@ -1,0 +1,2558 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:00:00 +0700
+Subject: [PATCH 18/23] qwen4 metal: multi-stream decode, fused router top-k,
+ deferred tree compaction
+
+Decode across 2..16 streams batches the GDN step into one launch, runs the
+one-row QSA attention of every stream stage-batched and concurrent, and
+groups experts from two rows up so weights are read once. One-row dense
+in-projections take a 1D grid with no idle groups; the MoE router is one
+non-coherent simdgroup a row with its top-k fused into gate+up; HC32 down
+and mix are vectorized and folded for 1..8 rows; greedy draws batch across
+windows. QSA cache prep and the PLE conv write in place (no decode blits);
+a cold n-gram table prefetches a token's rows ahead of the PLE layer. Tree
+KV compaction is deferred into the next forward's command buffer, and the
+MTP head skips its MLP on KV-only and non-logit rows. Bit-exact.
+
+Technique from omlx/omlx/patches/qwen35_moe_routed_decode.py by oMLX
+contributors (Apache-2.0), reimplemented. Technique from DankAttn/engine/
+step.inc (async n-gram rows; OPUS_COMMIT_OVL) by Dankpaws (MIT),
+reimplemented. Technique from mote/src/model.zig head(false) by David
+Dalcu (MIT), reimplemented.
+---
+ zig/kernels/metal/qwen4/exl3_units.metal      |  37 ++-
+ .../metal/qwen4/exl3_units_batch.metal        |  51 ++++
+ .../metal/qwen4/exl3_units_fused.metal        | 256 +++++++++++++++++-
+ zig/kernels/metal/qwen4/gdn_batch1.metal      | 119 ++++++++
+ zig/kernels/metal/qwen4/hc32.metal            | 130 +++++++--
+ zig/kernels/metal/qwen4/hc32_verify.metal     |  55 ++--
+ zig/qwen4_core_host.zig                       |   1 +
+ zig/src/core/contract/qwen4_units_records.zig |   4 +-
+ zig/src/families/qwen4/auto_drafter.zig       |   6 +-
+ zig/src/families/qwen4/device_weights.zig     |   9 +
+ zig/src/families/qwen4/engine.zig             |  38 ++-
+ zig/src/families/qwen4/gpu_ops.zig            |  66 +++--
+ zig/src/families/qwen4/lane_snapshots.zig     |   1 +
+ zig/src/families/qwen4/lanes_adapter.zig      |  15 +
+ zig/src/families/qwen4/metal_attention.zig    |  81 +++---
+ .../families/qwen4/metal_attention_batch.zig  | 191 +++++++++++++
+ .../families/qwen4/metal_attention_fused.zig  |  28 ++
+ zig/src/families/qwen4/metal_draw.zig         |  40 ++-
+ zig/src/families/qwen4/metal_gdn.zig          |  41 +++
+ zig/src/families/qwen4/metal_gpu.zig          |  38 +++
+ zig/src/families/qwen4/metal_hc32.zig         |   5 +-
+ zig/src/families/qwen4/metal_hc32_verify.zig  |   9 +-
+ zig/src/families/qwen4/metal_ple.zig          |  49 +++-
+ zig/src/families/qwen4/metal_tree_gate.zig    |  10 +-
+ zig/src/families/qwen4/metal_units.zig        | 230 ++++++++--------
+ zig/src/families/qwen4/metal_units_decode.zig | 245 +++++++++++++++++
+ zig/src/families/qwen4/mtp.zig                |   7 +-
+ zig/src/platform/environment_valid_cases.zig  |   2 +
+ 28 files changed, 1509 insertions(+), 255 deletions(-)
+ create mode 100644 zig/kernels/metal/qwen4/exl3_units_batch.metal
+ create mode 100644 zig/kernels/metal/qwen4/gdn_batch1.metal
+ create mode 100644 zig/src/families/qwen4/metal_attention_batch.zig
+ create mode 100644 zig/src/families/qwen4/metal_units_decode.zig
+
+diff --git a/zig/kernels/metal/qwen4/exl3_units.metal b/zig/kernels/metal/qwen4/exl3_units.metal
+index 20e456582..fd56c74bc 100644
+--- a/zig/kernels/metal/qwen4/exl3_units.metal
++++ b/zig/kernels/metal/qwen4/exl3_units.metal
+@@ -319,21 +319,30 @@ struct Q4VArgs { uint k, n, rows, x_f32, out_f32, out_stride, out_col, split; };
+ // Row r of x . w (one fp16 row of k): lane-strided 8-wide fmas in k order, then simd_sum.
+ inline float q4u_dot_f16(const device void* X, const device half* w, constant Q4VArgs& a, uint r, uint lane) {
+   float acc = 0.0f;
+-  for (uint k = lane * 8; k < a.k; k += 256) {
+-    const half4 w0 = *reinterpret_cast<const device half4*>(w + k);
+-    const half4 w1 = *reinterpret_cast<const device half4*>(w + k + 4);
+-    float xv[8];
+-    if (a.x_f32) {
+-      const device float* x = reinterpret_cast<const device float*>(X) + ulong(r) * a.k + k;
+-      for (uint i = 0; i < 8; ++i) xv[i] = x[i];
+-    } else {
+-      const device bfloat* x = reinterpret_cast<const device bfloat*>(X) + ulong(r) * a.k + k;
+-      for (uint i = 0; i < 8; ++i) xv[i] = float(x[i]);
++  if (a.x_f32) {
++    const device float* x = reinterpret_cast<const device float*>(X) + ulong(r) * a.k;
++    for (uint k = lane * 8; k < a.k; k += 256) {
++      const half4 w0 = *reinterpret_cast<const device half4*>(w + k);
++      const half4 w1 = *reinterpret_cast<const device half4*>(w + k + 4);
++      const float4 x0 = *reinterpret_cast<const device float4*>(x + k);
++      const float4 x1 = *reinterpret_cast<const device float4*>(x + k + 4);
++      acc = fma(float(w0.x), x0.x, acc); acc = fma(float(w0.y), x0.y, acc);
++      acc = fma(float(w0.z), x0.z, acc); acc = fma(float(w0.w), x0.w, acc);
++      acc = fma(float(w1.x), x1.x, acc); acc = fma(float(w1.y), x1.y, acc);
++      acc = fma(float(w1.z), x1.z, acc); acc = fma(float(w1.w), x1.w, acc);
++    }
++  } else {
++    const device bfloat* x = reinterpret_cast<const device bfloat*>(X) + ulong(r) * a.k;
++    for (uint k = lane * 8; k < a.k; k += 256) {
++      const half4 w0 = *reinterpret_cast<const device half4*>(w + k);
++      const half4 w1 = *reinterpret_cast<const device half4*>(w + k + 4);
++      const bfloat4 x0 = *reinterpret_cast<const device bfloat4*>(x + k);
++      const bfloat4 x1 = *reinterpret_cast<const device bfloat4*>(x + k + 4);
++      acc = fma(float(w0.x), float(x0.x), acc); acc = fma(float(w0.y), float(x0.y), acc);
++      acc = fma(float(w0.z), float(x0.z), acc); acc = fma(float(w0.w), float(x0.w), acc);
++      acc = fma(float(w1.x), float(x1.x), acc); acc = fma(float(w1.y), float(x1.y), acc);
++      acc = fma(float(w1.z), float(x1.z), acc); acc = fma(float(w1.w), float(x1.w), acc);
+     }
+-    acc = fma(float(w0.x), xv[0], acc); acc = fma(float(w0.y), xv[1], acc);
+-    acc = fma(float(w0.z), xv[2], acc); acc = fma(float(w0.w), xv[3], acc);
+-    acc = fma(float(w1.x), xv[4], acc); acc = fma(float(w1.y), xv[5], acc);
+-    acc = fma(float(w1.z), xv[6], acc); acc = fma(float(w1.w), xv[7], acc);
+   }
+   return simd_sum(acc);
+ }
+diff --git a/zig/kernels/metal/qwen4/exl3_units_batch.metal b/zig/kernels/metal/qwen4/exl3_units_batch.metal
+new file mode 100644
+index 000000000..5f7a273b1
+--- /dev/null
++++ b/zig/kernels/metal/qwen4/exl3_units_batch.metal
+@@ -0,0 +1,51 @@
++// Multi-row (2..16) 1D flat-grid dense kernels (after exl3_units_fused.metal): zero idle threadgroups.
++#define Q4F_MM_FLAT_K(M)                                                                                               \
++  [[kernel, max_total_threads_per_threadgroup(256)]] void q4u_mm##M##_rot_flat(                                        \
++      const device half* PLANE [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]],                              \
++      coherent(device) device float* SUMS [[buffer(2)]], constant Q4UArgs& a [[buffer(3)]],                            \
++      constant Q4Job* jobs [[buffer(4)]], const device Q4Unit* list [[buffer(5)]], device void* OUT [[buffer(6)]],     \
++      device atomic_uint* CNT [[buffer(7)]], constant Q4FlatArgs& fa [[buffer(8)]],                                    \
++      uint tid_tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],                            \
++      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                           \
++    threadgroup float part[Q4U_SG * M * 32];                                                                           \
++    threadgroup uint flag;                                                                                             \
++    if (tid_tg >= fa.total_dense) return;                                                                              \
++    uint u = 0;                                                                                                        \
++    while (u + 1u < a.units && tid_tg >= fa.u_off[u + 1u]) ++u;                                                        \
++    const uint tx = tid_tg - fa.u_off[u];                                                                              \
++    q4f_mm_rot<M, false>(PLANE, D, SUMS, a, jobs, list, OUT, CNT, nullptr, nullptr, nullptr, uint2(tx, u), t, sg,      \
++                         lane, part, &flag);                                                                           \
++  }                                                                                                                    \
++  [[kernel, max_total_threads_per_threadgroup(256)]] void q4u_mm##M##_rot_pair_flat(                                   \
++      const device half* PLANE [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]],                              \
++      coherent(device) device float* SUMS [[buffer(2)]], constant Q4UArgs& a [[buffer(3)]],                            \
++      constant Q4Job* jobs [[buffer(4)]], const device Q4Unit* list [[buffer(5)]], device void* OUT [[buffer(6)]],     \
++      device atomic_uint* CNT [[buffer(7)]], const device half* W [[buffer(8)]], const device half* W2 [[buffer(9)]],  \
++      constant Q4VArgs& v [[buffer(10)]], const device void* X [[buffer(11)]], constant Q4FlatArgs& fa [[buffer(12)]], \
++      uint tid_tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],                            \
++      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                           \
++    threadgroup float part[Q4U_SG * M * 32];                                                                           \
++    threadgroup uint flag;                                                                                             \
++    if (tid_tg >= fa.total_dense) {                                                                                    \
++      const uint ptg = tid_tg - fa.total_dense;                                                                        \
++      const uint cols_tg = (v.n + Q4U_SG - 1u) / Q4U_SG;                                                               \
++      const uint r = ptg / cols_tg, n = (ptg % cols_tg) * Q4U_SG + sg;                                                 \
++      if (r >= v.rows || n >= v.n) return;                                                                             \
++      const device half* w = v.split > 0 && n >= v.split ? W2 + ulong(n - v.split) * v.k : W + ulong(n) * v.k;         \
++      const float acc = q4u_dot_f16(X, w, v, r, lane);                                                                 \
++      if (lane == 0) {                                                                                                 \
++        const ulong at = ulong(r) * v.out_stride + v.out_col + n;                                                      \
++        if (v.out_f32) reinterpret_cast<device float*>(OUT)[at] = acc;                                                 \
++        else reinterpret_cast<device bfloat*>(OUT)[at] = bfloat(acc);                                                  \
++      }                                                                                                                \
++      return;                                                                                                          \
++    }                                                                                                                  \
++    uint u = 0;                                                                                                        \
++    while (u + 1u < a.units && tid_tg >= fa.u_off[u + 1u]) ++u;                                                        \
++    const uint tx = tid_tg - fa.u_off[u];                                                                              \
++    q4f_mm_rot<M, false>(PLANE, D, SUMS, a, jobs, list, OUT, CNT, nullptr, nullptr, nullptr, uint2(tx, u), t, sg,      \
++                         lane, part, &flag);                                                                           \
++  }
++Q4F_MM_FLAT_K(4)
++Q4F_MM_FLAT_K(8)
++Q4F_MM_FLAT_K(16)
+diff --git a/zig/kernels/metal/qwen4/exl3_units_fused.metal b/zig/kernels/metal/qwen4/exl3_units_fused.metal
+index 1346ee02d..e2d9abac4 100644
+--- a/zig/kernels/metal/qwen4/exl3_units_fused.metal
++++ b/zig/kernels/metal/qwen4/exl3_units_fused.metal
+@@ -83,7 +83,133 @@ inline void q4f_mm1r_rot(const device void* X, const device TfExl3Expert* D, coh
+   if (sg == 0) q4m_select_row(LOGITS, PICK, WEIGHT, UNITS, m, ORDER, r, lane, vals, ex, id);
+ }
+ 
+-// One-row down column tiles a group (q4f_down_comb): the SwiGLU input built once for all of them.
++// Non-coherent one-row router (1 simdgroup/row, zero device fences); paired with q4m_gu_sel1 (after oMLX).
++[[kernel, max_total_threads_per_threadgroup(32)]] void q4m_route_plain1(
++    const device void* X [[buffer(0)]], const device half* W [[buffer(1)]], device float* LOGITS [[buffer(2)]],
++    constant Q4VArgs& v [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
++    uint lane [[thread_index_in_simdgroup]]) {
++  const uint n = tg.x, r = tg.y;
++  if (n < v.n) {
++    const float acc = q4u_dot_f16(X, W + ulong(n) * v.k, v, r, lane);
++    if (lane == 0) LOGITS[ulong(r) * v.out_stride + v.out_col + n] = acc;
++  }
++}
++
++// One-row MoE gate+up with fused top-k selection from LOGITS (TG(0,0) publishes PICK/WEIGHT/UNITS/ORDER; after oMLX).
++[[kernel, max_total_threads_per_threadgroup(256)]] void q4m_gu_sel1(
++    const device void* X [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]], device float* SUMS [[buffer(2)]],
++    constant Q4UArgs& a [[buffer(3)]], const device float* LOGITS [[buffer(4)]], device uint* PICK [[buffer(5)]],
++    device float* WEIGHT [[buffer(6)]], device Q4Unit* UNITS [[buffer(7)]], constant Q4MArgs& m [[buffer(8)]],
++    device uint* ORDER [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float part[Q4U_SG * 32];
++  threadgroup half xs[2048];
++  const uint slots = m.topk + 1u;
++  const bool is_up = tg.y >= slots;
++  const uint sl = is_up ? tg.y - slots : tg.y;
++  const bool pub = tg.x == 0u && tg.y == 0u;
++  uint e = m.experts;
++  if (pub || sl < m.topk) {
++    threadgroup uint* id = reinterpret_cast<threadgroup uint*>(part);
++    threadgroup float* ex = part + 16u;
++    if (sg == 0u) {
++      float s[8];
++      uint si[8];
++      TF_UNROLL
++      for (uint j = 0; j < 8; ++j) {
++        const uint i = lane + 32u * j;
++        s[j] = i < m.experts ? float(bfloat(LOGITS[i])) : -INFINITY;
++        si[j] = i < m.experts ? i : 0xffffffffu;
++      }
++      constexpr ushort net[19][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {1, 2}, {5, 6},
++                                     {0, 4}, {1, 5}, {2, 6}, {3, 7}, {2, 4}, {3, 5}, {1, 2}, {3, 4}, {5, 6}};
++      TF_UNROLL
++      for (ushort c = 0; c < 19; ++c) {
++        const ushort x = net[c][0], y = net[c][1];
++        if (s[y] > s[x] || (s[y] == s[x] && si[y] < si[x])) {
++          const float tv = s[x];
++          const uint ti = si[x];
++          s[x] = s[y];
++          si[x] = si[y];
++          s[y] = tv;
++          si[y] = ti;
++        }
++      }
++      const uint lim = pub ? m.topk : sl + 1u;
++      float top = 0.0f, total = 0.0f;
++      for (uint k = 0; k < lim; ++k) {
++        float best = s[0];
++        uint idx = si[0];
++        for (ushort mk = 16; mk > 0; mk >>= 1) {
++          const float other = simd_shuffle_xor(best, mk);
++          const uint at = simd_shuffle_xor(idx, mk);
++          if (other > best || (other == best && at < idx)) {
++            best = other;
++            idx = at;
++          }
++        }
++        if (pub) {
++          if (k == 0u) top = best;
++          const float ev = precise::exp(best - top);
++          total += ev;
++          if (lane == 0u) {
++            id[k] = idx;
++            ex[k] = ev;
++          }
++        } else if (lane == 0u && k == sl) {
++          id[0] = idx;
++        }
++        if (si[0] == idx) {
++          TF_UNROLL
++          for (uint j = 0; j < 7; ++j) {
++            s[j] = s[j + 1];
++            si[j] = si[j + 1];
++          }
++          s[7] = -INFINITY;
++          si[7] = 0xffffffffu;
++        }
++      }
++      if (pub) {
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++        if (lane < slots) {
++          const uint ek = lane < m.topk ? id[lane] : m.experts;
++          PICK[lane] = ek;
++          if (lane < m.topk) WEIGHT[lane] = float(bfloat(ex[lane] / total));
++          else WEIGHT[lane] = float(bfloat(1.0f / (1.0f + precise::exp(-float(bfloat(LOGITS[m.experts]))))));
++          ORDER[lane] = lane;
++          ORDER[m.pairs + lane] = lane;
++          q4m_units(UNITS, m, ek, 0u, lane, 1u, lane);
++        }
++      }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (sl < m.topk) e = id[0];
++  }
++  Q4Unit un;
++  un.desc = is_up ? m.e1 + e : e;
++  un.count = 1u;
++  un.src_row = 0u;
++  un.x_row = is_up ? m.pairs + sl : sl;
++  un.sums_off = un.x_row * m.inter;
++  un.n = m.inter;
++  un.out_col = 0u;
++  un.pad = 0u;
++  const uint w0 = 32u * tg.x;
++  if (w0 >= un.n) return;
++  const device TfExl3Expert& d = D[un.desc];
++  const uint span = a.k / 8u;
++  threadgroup half* mine = xs + sg * span;
++  for (uint b = 0; b < span; b += 128u) {
++    half h[4];
++    q4u_rotate(X, a.x_f32, 0ul, d, sg * span + b, lane, h);
++    for (uint j = 0; j < 4; ++j) mine[b + lane + 32 * j] = h[j];
++  }
++  simdgroup_barrier(mem_flags::mem_threadgroup);
++  const short2 home = tfp::frag_home(ushort(lane));
++  q4u_mm_width<1u>(mine + uint(home.x), mine + uint(home.x), d, SUMS, a, un, w0, sg, lane, part);
++}
++
++// One-row down column tiles a group (q4f_down_comb): 2 tiles per group with union TG memory (4.6 KB compact).
+ constant constexpr uint Q4M_DC = 2;
+ // q4m_down_glu_body over Q4M_DC 32-column tiles (tg.x * Q4M_DC + c), each column's sums as one tile's; false when idle.
+ template <typename SP>
+@@ -109,7 +235,7 @@ inline bool q4m_down_glu_cols(const device float* SUMS_GU, const device TfExl3Ex
+   return true;
+ }
+ 
+-// q4m_down_glu over Q4M_DC tiles, then (last of a row's 128-column block groups over every slot) q4m_combine on it.
++// q4m_down_glu over Q4M_DC tiles, then (last of a row's 128-column block groups over every slot) combine + spread WB.
+ template <bool WB>
+ inline void q4f_down_comb(const device float* SUMS_GU, const device TfExl3Expert* D, coherent(device) device float* SUMS,
+                           constant Q4UArgs& a, constant Q4MArgs& m, const device Q4Unit* list, const device uint* PICK,
+@@ -120,7 +246,40 @@ inline void q4f_down_comb(const device float* SUMS_GU, const device TfExl3Expert
+   if (!q4m_down_glu_cols(SUMS_GU, D, SUMS, a, m, list, tg, sg, lane, part, xs)) return;
+   const uint row = list[tg.y].src_row, block = tg.x * Q4M_DC / 4u, blocks = m.hidden / 128u;
+   if (!q4f_last(CNT + row * blocks + block, (m.topk + 1u) * (4u / Q4M_DC), t, flag)) return;
+-  q4m_combine_body<WB>(SUMS, D, PICK, WEIGHT, OUT, m, ORDER, H, INJ, w, lane, sg, Q4U_SG, t, uint2(block, row), comb);
++  if (!WB) {
++    q4m_combine_body<false>(SUMS, D, PICK, WEIGHT, OUT, m, ORDER, H, INJ, w, lane, sg, Q4U_SG, t, uint2(block, row), comb);
++    return;
++  }
++  const uint base = block * 128u, slots = m.topk + 1u;
++  for (uint sl = sg; sl < slots; sl += Q4U_SG) {
++    const uint pair = row * slots + sl;
++    const device TfExl3Expert& d = D[2 * m.e1 + PICK[pair]];
++    float v[4];
++    const uint at = ORDER[m.pairs + pair];
++    for (uint j = 0; j < 4; ++j) v[j] = SUMS[ulong(at) * m.hidden + base + lane + 32 * j];
++    tf_exl3_hadamard(v, lane);
++    const float wt = WEIGHT[pair];
++    for (uint j = 0; j < 4; ++j) {
++      const uint n = base + lane + 32 * j;
++      float o = (v[j] * 0.08838834764831845f) * tf_exl3_scale(d.sv, n, d.sv_signs);
++      if (d.has_bias) o += float(d.bias[n]);
++      comb[sl * 128u + lane + 32 * j] = o * wt;
++    }
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (t < 128u) {
++    float total = 0.0f;
++    for (uint k = 0; k < slots; ++k) total += comb[k * 128u + t];
++    const ulong at = ulong(row) * m.hidden + base + t;
++    if (m.out_f32) reinterpret_cast<device float*>(OUT)[at] = total;
++    else reinterpret_cast<device bfloat*>(OUT)[at] = bfloat(total);
++    comb[t] = m.out_f32 ? total : float(bfloat(total));
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  for (uint i = t; i < 128u * w->streams; i += Q4U_SG * 32u) {
++    const uint c = i % 128u;
++    q4_writeback1(H, INJ, w, row, m.hidden, base + c, comb[c], i / 128u);
++  }
+ }
+ [[kernel, max_total_threads_per_threadgroup(256)]] void q4m_down_comb(
+     const device float* SUMS_GU [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]], coherent(device) device float* SUMS [[buffer(2)]],
+@@ -129,12 +288,13 @@ inline void q4f_down_comb(const device float* SUMS_GU, const device TfExl3Expert
+     const device uint* ORDER [[buffer(9)]], device atomic_uint* CNT [[buffer(10)]],
+     uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+-  threadgroup float part[Q4U_SG * 32];
+-  threadgroup half xs[2048];
+-  threadgroup float comb[16 * 128];
++  threadgroup union {
++    struct { float part[Q4U_SG * 32]; half xs[2048]; } mm;
++    float comb[16 * 128];
++  } sm;
+   threadgroup uint flag;
+   q4f_down_comb<false>(SUMS_GU, D, SUMS, a, m, list, PICK, WEIGHT, OUT, ORDER, CNT, nullptr, nullptr, nullptr, tg, t, sg,
+-                       lane, part, xs, comb, &flag);
++                       lane, sm.mm.part, sm.mm.xs, sm.comb, &flag);
+ }
+ [[kernel, max_total_threads_per_threadgroup(256)]] void q4m_down_comb_wb(
+     const device float* SUMS_GU [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]], coherent(device) device float* SUMS [[buffer(2)]],
+@@ -144,12 +304,30 @@ inline void q4f_down_comb(const device float* SUMS_GU, const device TfExl3Expert
+     const device float* INJ [[buffer(12)]], constant Q4MWb& w [[buffer(13)]], uint2 tg [[threadgroup_position_in_grid]],
+     uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+     uint lane [[thread_index_in_simdgroup]]) {
+-  threadgroup float part[Q4U_SG * 32];
+-  threadgroup half xs[2048];
+-  threadgroup float comb[16 * 128];
++  threadgroup union {
++    struct { float part[Q4U_SG * 32]; half xs[2048]; } mm;
++    float comb[16 * 128];
++  } sm;
+   threadgroup uint flag;
+-  q4f_down_comb<true>(SUMS_GU, D, SUMS, a, m, list, PICK, WEIGHT, OUT, ORDER, CNT, H, INJ, &w, tg, t, sg, lane, part, xs,
+-                      comb, &flag);
++  q4f_down_comb<true>(SUMS_GU, D, SUMS, a, m, list, PICK, WEIGHT, OUT, ORDER, CNT, H, INJ, &w, tg, t, sg, lane,
++                      sm.mm.part, sm.mm.xs, sm.comb, &flag);
++}
++// Compact TG-memory variant (4.6 KB vs 8.2 KB) for inter <= 512 and topk <= 8.
++[[kernel, max_total_threads_per_threadgroup(256)]] void q4m_down_comb_wb_s(
++    const device float* SUMS_GU [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]], coherent(device) device float* SUMS [[buffer(2)]],
++    constant Q4UArgs& a [[buffer(3)]], constant Q4MArgs& m [[buffer(4)]], const device Q4Unit* list [[buffer(5)]],
++    const device uint* PICK [[buffer(6)]], const device float* WEIGHT [[buffer(7)]], device void* OUT [[buffer(8)]],
++    const device uint* ORDER [[buffer(9)]], device atomic_uint* CNT [[buffer(10)]], device void* H [[buffer(11)]],
++    const device float* INJ [[buffer(12)]], constant Q4MWb& w [[buffer(13)]], uint2 tg [[threadgroup_position_in_grid]],
++    uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup union {
++    struct { float part[Q4U_SG * 32]; half xs[512]; } mm;
++    float comb[9 * 128];
++  } sm;
++  threadgroup uint flag;
++  q4f_down_comb<true>(SUMS_GU, D, SUMS, a, m, list, PICK, WEIGHT, OUT, ORDER, CNT, H, INJ, &w, tg, t, sg, lane,
++                      sm.mm.part, sm.mm.xs, sm.comb, &flag);
+ }
+ 
+ // q4u_mm1r_rot over the units (tg.y < units); groups tg.y == units the fp16 pair's dot products, after their columns.
+@@ -179,6 +357,60 @@ inline void q4f_down_comb(const device float* SUMS_GU, const device TfExl3Expert
+   q4f_mm1r_rot<false>(X, D, SUMS, a, jobs, list, OUT, CNT, nullptr, nullptr, nullptr, tg, t, sg, lane, part, xs, &flag);
+ }
+ 
++// Flat 1D grid descriptor for one-row dense in-proj (k <= 2048): zero idle groups and 4 KB xs[2048].
++struct Q4FlatArgs {
++  uint u_off[5];
++  uint total_dense, pair_tgs, pad;
++};
++[[kernel, max_total_threads_per_threadgroup(256)]] void q4u_mm1r_rot_flat(
++    const device void* X [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]],
++    coherent(device) device float* SUMS [[buffer(2)]], constant Q4UArgs& a [[buffer(3)]],
++    constant Q4Job* jobs [[buffer(4)]], const device Q4Unit* list [[buffer(5)]],
++    device void* OUT [[buffer(6)]], device atomic_uint* CNT [[buffer(7)]],
++    constant Q4FlatArgs& fa [[buffer(8)]], uint tid_tg [[threadgroup_position_in_grid]],
++    uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float part[Q4U_SG * 32];
++  threadgroup half xs[2048];
++  threadgroup uint flag;
++  if (tid_tg >= fa.total_dense) return;
++  uint u = 0;
++  while (u + 1u < a.units && tid_tg >= fa.u_off[u + 1u]) ++u;
++  const uint tx = tid_tg - fa.u_off[u];
++  q4f_mm1r_rot<false>(X, D, SUMS, a, jobs, list, OUT, CNT, nullptr, nullptr, nullptr, uint2(tx, u), t, sg, lane, part,
++                      xs, &flag);
++}
++[[kernel, max_total_threads_per_threadgroup(256)]] void q4u_mm1r_rot_pair_flat(
++    const device void* X [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]],
++    coherent(device) device float* SUMS [[buffer(2)]], constant Q4UArgs& a [[buffer(3)]],
++    constant Q4Job* jobs [[buffer(4)]], const device Q4Unit* list [[buffer(5)]],
++    device void* OUT [[buffer(6)]], device atomic_uint* CNT [[buffer(7)]],
++    const device half* W [[buffer(8)]], const device half* W2 [[buffer(9)]],
++    constant Q4VArgs& v [[buffer(10)]], constant Q4FlatArgs& fa [[buffer(11)]],
++    uint tid_tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float part[Q4U_SG * 32];
++  threadgroup half xs[2048];
++  threadgroup uint flag;
++  if (tid_tg >= fa.total_dense) {
++    const uint n = (tid_tg - fa.total_dense) * Q4U_SG + sg;
++    if (n >= v.n) return;
++    const device half* w = v.split > 0 && n >= v.split ? W2 + ulong(n - v.split) * v.k : W + ulong(n) * v.k;
++    const float acc = q4u_dot_f16(X, w, v, 0u, lane);
++    if (lane == 0) {
++      const ulong at = ulong(v.out_col) + n;
++      if (v.out_f32) reinterpret_cast<device float*>(OUT)[at] = acc;
++      else reinterpret_cast<device bfloat*>(OUT)[at] = bfloat(acc);
++    }
++    return;
++  }
++  uint u = 0;
++  while (u + 1u < a.units && tid_tg >= fa.u_off[u + 1u]) ++u;
++  const uint tx = tid_tg - fa.u_off[u];
++  q4f_mm1r_rot<false>(X, D, SUMS, a, jobs, list, OUT, CNT, nullptr, nullptr, nullptr, uint2(tx, u), t, sg, lane, part,
++                      xs, &flag);
++}
++
+ // Multi-row q4u_mm<M> (2..16 rows): last group of a 128-col block runs q4u_rot_out across rows; WB writes back.
+ template <uint M, bool WB>
+ inline void q4f_mm_rot(const device half* PLANE, const device TfExl3Expert* D, coherent(device) device float* SUMS,
+diff --git a/zig/kernels/metal/qwen4/gdn_batch1.metal b/zig/kernels/metal/qwen4/gdn_batch1.metal
+new file mode 100644
+index 000000000..1c9e359e9
+--- /dev/null
++++ b/zig/kernels/metal/qwen4/gdn_batch1.metal
+@@ -0,0 +1,119 @@
++// Batched 1-row GDN across B streams (tg.x = hv, tg.y = stream): 1 KB TG mem, bit-exact to qwen4_gdn_chain.
++struct Q4GdnSlot1 {
++  const device bfloat* cs;
++  const device float* s;
++  device bfloat* cso;
++  device float* so;
++};
++
++[[max_total_threads_per_threadgroup(1024)]]
++[[kernel]] void qwen4_gdn_batch1(
++    const device bfloat* P_ALL [[buffer(0)]],
++    const device float* CW [[buffer(1)]],
++    const device float* ALOG [[buffer(2)]],
++    const device float* DT [[buffer(3)]],
++    const device float* NW [[buffer(4)]],
++    const constant float* eps [[buffer(5)]],
++    device bfloat* OUT_ALL [[buffer(6)]],
++    constant Q4GdnSlot1* SLOTS [[buffer(7)]],
++    constant uint& NORM_ROUND [[buffer(8)]],
++    constant uint& CONV_ROUND [[buffer(9)]],
++    uint t [[thread_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]],
++    uint sg [[simdgroup_index_in_threadgroup]],
++    uint2 tg [[threadgroup_position_in_grid]]) {
++  constexpr int NK = GDN_NK, NV = GDN_NV, DK = GDN_DK, DV = GDN_DV, TAPS = GDN_TAPS, C = GDN_C, PW = GDN_PW;
++  constexpr int RPS = DV / 32;
++  const int hv = int(tg.x), hk = hv / (NV / NK);
++  const uint b_idx = tg.y;
++  const Q4GdnSlot1 slot = SLOTS[b_idx];
++  const device bfloat* P = P_ALL + size_t(b_idx) * PW;
++  const device bfloat* CS = slot.cs;
++  device bfloat* OUT = OUT_ALL + size_t(b_idx) * (NV * DV);
++  device bfloat* CSO = slot.cso;
++  threadgroup bfloat xq[DK], xk[DK], xv[DV], ys[DV];
++  threadgroup float inv[2], gates[2], red;
++  float state[RPS][4];
++  const device float4* S4 = (const device float4*)slot.s;
++  for (int j = 0; j < RPS; j++) {
++    const float4 v = S4[((size_t(hv) * DV + sg * RPS + j) * DK) / 4 + lane];
++    state[j][0] = v.x; state[j][1] = v.y; state[j][2] = v.z; state[j][3] = v.w;
++  }
++  const bool writes_qk = (hv % (NV / NK)) == 0;
++  if (int(t) == 1024 - 16) {
++    const float b = float(P[C + NV * DV + hv]);
++    const float a = float(P[C + NV * DV + NV + hv]);
++    gates[0] = metal::exp(-metal::exp(float(ALOG[hv])) * fsoftplus(a + float(DT[hv])));
++    gates[1] = bsig(b);
++  }
++  if (int(t) < 2 * DK + DV) {
++    const int j = int(t);
++    const int c = j < DK ? hk * DK + j : j < 2 * DK ? NK * DK + hk * DK + j - DK : 2 * NK * DK + hv * DV + j - 2 * DK;
++    float conv = 0.0f;
++    for (int tap = 0; tap < TAPS; tap++) {
++      const float x = tap < TAPS - 1 ? float(CS[tap * C + c]) : float(P[c]);
++      conv = fma(float(CW[c * TAPS + tap]), x, conv);
++    }
++    const bfloat act = bfloat(bsilu(CONV_ROUND ? float(bfloat(conv)) : conv));
++    if (j < DK) xq[j] = act; else if (j < 2 * DK) xk[j - DK] = act; else xv[j - 2 * DK] = act;
++    if (j < 2 * DK ? writes_qk : true) {
++      for (int q = 0; q < TAPS - 1; q++) {
++        const int at = 1 + q;
++        CSO[q * C + c] = at < TAPS - 1 ? CS[at * C + c] : P[c];
++      }
++    }
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (int(sg) < 2) {
++    const bool isq = int(sg) == 0;
++    threadgroup bfloat* x = isq ? xq : xk;
++    float ss = 0.0f;
++    for (int i = 0; i < DK / 32; i++) {
++      const float v = float(x[lane * (DK / 32) + i]);
++      ss = fma(v, v, ss);
++    }
++    ss = simd_sum(ss);
++    if (lane == 0) inv[isq ? 0 : 1] = metal::rsqrt(ss + 1e-6f) * (isq ? metal::rsqrt(float(DK)) : 1.0f);
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  device float4* SO4 = (device float4*)slot.so;
++  {
++    const float g = gates[0], beta = gates[1], iq = inv[0], ik = inv[1];
++    float kk[4], qq[4], kv[RPS], out[RPS];
++    for (int i = 0; i < 4; i++) { kk[i] = float(xk[lane * 4 + i]) * ik; qq[i] = float(xq[lane * 4 + i]) * iq; }
++    for (int j = 0; j < RPS; j++) {
++      kv[j] = 0.0f;
++      for (int i = 0; i < 4; i++) {
++        state[j][i] = state[j][i] * g;
++        kv[j] += state[j][i] * kk[i];
++      }
++    }
++    for (int j = 0; j < RPS; j++) kv[j] = simd_sum(kv[j]);
++    for (int j = 0; j < RPS; j++) {
++      const float delta = (float(xv[int(sg) * RPS + j]) - kv[j]) * beta;
++      out[j] = 0.0f;
++      for (int i = 0; i < 4; i++) {
++        state[j][i] = state[j][i] + kk[i] * delta;
++        out[j] += state[j][i] * qq[i];
++      }
++    }
++    for (int j = 0; j < RPS; j++) out[j] = simd_sum(out[j]);
++    if (lane == 0) for (int j = 0; j < RPS; j++) ys[int(sg) * RPS + j] = bfloat(out[j]);
++    for (int j = 0; j < RPS; j++) SO4[((size_t(hv) * DV + sg * RPS + j) * DK) / 4 + lane] = float4(state[j][0], state[j][1], state[j][2], state[j][3]);
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (int(sg) == 0) {
++    float ss = 0.0f;
++    for (int i = 0; i < DV / 32; i++) { const float v = float(ys[lane * (DV / 32) + i]); ss = fma(v, v, ss); }
++    ss = simd_sum(ss);
++    if (lane == 0) red = metal::rsqrt(ss / float(DV) + eps[0]);
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (int(t) < DV) {
++    const int d = int(t);
++    const float weighted = float(NW[d]) * float(bfloat(float(ys[d]) * red));
++    const float y = NORM_ROUND ? float(bfloat(weighted)) : weighted;
++    const float z = float(P[C + hv * DV + d]);
++    OUT[hv * DV + d] = bfloat(y * fsig(z));
++  }
++}
+diff --git a/zig/kernels/metal/qwen4/hc32.metal b/zig/kernels/metal/qwen4/hc32.metal
+index fa653c9b8..d7e37f7e2 100644
+--- a/zig/kernels/metal/qwen4/hc32.metal
++++ b/zig/kernels/metal/qwen4/hc32.metal
+@@ -25,10 +25,21 @@ inline float q4h_load(const device void* p, ulong i, uint f32) {
+ inline float q4h_rinv(const device void* H, uint h_f32, ulong base, uint hidden, float eps, uint t, uint sg, uint lane,
+                       threadgroup float* part) {
+   float ss = 0.0f;
+-  for (uint j = 0; j < 16; ++j) {
+-    const uint d = t + 256 * j;
+-    const float v = d < hidden ? q4h_load(H, base + d, h_f32) : 0.0f;
+-    ss = fma(v, v, ss);
++  const uint nstep = (hidden + 255u) / 256u;
++  if (h_f32) {
++    const device float* hf = reinterpret_cast<const device float*>(H) + base;
++    for (uint j = 0; j < nstep; ++j) {
++      const uint d = t + 256u * j;
++      const float v = d < hidden ? hf[d] : 0.0f;
++      ss = fma(v, v, ss);
++    }
++  } else {
++    const device bfloat* hb = reinterpret_cast<const device bfloat*>(H) + base;
++    for (uint j = 0; j < nstep; ++j) {
++      const uint d = t + 256u * j;
++      const float v = d < hidden ? float(hb[d]) : 0.0f;
++      ss = fma(v, v, ss);
++    }
+   }
+   ss = simd_sum(ss);
+   if (lane == 0) part[sg] = ss;
+@@ -70,22 +81,48 @@ inline void q4h_down_body(const device void* X, const device half* DOWN, const d
+   if (n >= outs) return;
+   const device half* w = n < a.low ? DOWN + ulong(n) * wide : INJECT + ulong(n - a.low) * wide;
+   float acc = 0.0f;
+-  for (uint k = k0 + lane * 8; k < k0 + span; k += 256) {
+-    const half4 w0 = *reinterpret_cast<const device half4*>(w + k);
+-    const half4 w1 = *reinterpret_cast<const device half4*>(w + k + 4);
+-    float x[8];
+-    if (FUSED) {
+-      for (uint i = 0; i < 8; ++i) x[i] = (q4h_load(X, row + k + i, a.h_f32) * rinv) * W[k + i];
++  if (FUSED) {
++    if (a.h_f32) {
++      const device float* xf = reinterpret_cast<const device float*>(X) + row;
++      for (uint k = k0 + lane * 8; k < k0 + span; k += 256) {
++        const half4 w0 = *reinterpret_cast<const device half4*>(w + k);
++        const half4 w1 = *reinterpret_cast<const device half4*>(w + k + 4);
++        const float4 nw0 = *reinterpret_cast<const device float4*>(W + k);
++        const float4 nw1 = *reinterpret_cast<const device float4*>(W + k + 4);
++        const float4 h0 = *reinterpret_cast<const device float4*>(xf + k);
++        const float4 h1 = *reinterpret_cast<const device float4*>(xf + k + 4);
++        acc = fma(float(w0.x), (h0.x * rinv) * nw0.x, acc); acc = fma(float(w0.y), (h0.y * rinv) * nw0.y, acc);
++        acc = fma(float(w0.z), (h0.z * rinv) * nw0.z, acc); acc = fma(float(w0.w), (h0.w * rinv) * nw0.w, acc);
++        acc = fma(float(w1.x), (h1.x * rinv) * nw1.x, acc); acc = fma(float(w1.y), (h1.y * rinv) * nw1.y, acc);
++        acc = fma(float(w1.z), (h1.z * rinv) * nw1.z, acc); acc = fma(float(w1.w), (h1.w * rinv) * nw1.w, acc);
++      }
+     } else {
+-      const device float* xr = reinterpret_cast<const device float*>(X) + row;
++      const device bfloat* xb = reinterpret_cast<const device bfloat*>(X) + row;
++      for (uint k = k0 + lane * 8; k < k0 + span; k += 256) {
++        const half4 w0 = *reinterpret_cast<const device half4*>(w + k);
++        const half4 w1 = *reinterpret_cast<const device half4*>(w + k + 4);
++        const float4 nw0 = *reinterpret_cast<const device float4*>(W + k);
++        const float4 nw1 = *reinterpret_cast<const device float4*>(W + k + 4);
++        const bfloat4 h0 = *reinterpret_cast<const device bfloat4*>(xb + k);
++        const bfloat4 h1 = *reinterpret_cast<const device bfloat4*>(xb + k + 4);
++        acc = fma(float(w0.x), (float(h0.x) * rinv) * nw0.x, acc); acc = fma(float(w0.y), (float(h0.y) * rinv) * nw0.y, acc);
++        acc = fma(float(w0.z), (float(h0.z) * rinv) * nw0.z, acc); acc = fma(float(w0.w), (float(h0.w) * rinv) * nw0.w, acc);
++        acc = fma(float(w1.x), (float(h1.x) * rinv) * nw1.x, acc); acc = fma(float(w1.y), (float(h1.y) * rinv) * nw1.y, acc);
++        acc = fma(float(w1.z), (float(h1.z) * rinv) * nw1.z, acc); acc = fma(float(w1.w), (float(h1.w) * rinv) * nw1.w, acc);
++      }
++    }
++  } else {
++    const device float* xr = reinterpret_cast<const device float*>(X) + row;
++    for (uint k = k0 + lane * 8; k < k0 + span; k += 256) {
++      const half4 w0 = *reinterpret_cast<const device half4*>(w + k);
++      const half4 w1 = *reinterpret_cast<const device half4*>(w + k + 4);
+       const float4 x0 = *reinterpret_cast<const device float4*>(xr + k);
+       const float4 x1 = *reinterpret_cast<const device float4*>(xr + k + 4);
+-      x[0] = x0.x; x[1] = x0.y; x[2] = x0.z; x[3] = x0.w; x[4] = x1.x; x[5] = x1.y; x[6] = x1.z; x[7] = x1.w;
++      acc = fma(float(w0.x), x0.x, acc); acc = fma(float(w0.y), x0.y, acc);
++      acc = fma(float(w0.z), x0.z, acc); acc = fma(float(w0.w), x0.w, acc);
++      acc = fma(float(w1.x), x1.x, acc); acc = fma(float(w1.y), x1.y, acc);
++      acc = fma(float(w1.z), x1.z, acc); acc = fma(float(w1.w), x1.w, acc);
+     }
+-    acc = fma(float(w0.x), x[0], acc); acc = fma(float(w0.y), x[1], acc);
+-    acc = fma(float(w0.z), x[2], acc); acc = fma(float(w0.w), x[3], acc);
+-    acc = fma(float(w1.x), x[4], acc); acc = fma(float(w1.y), x[5], acc);
+-    acc = fma(float(w1.z), x[6], acc); acc = fma(float(w1.w), x[7], acc);
+   }
+   acc = simd_sum(acc);
+   if (lane == 0) PART[(ulong(tg.y) * a.rows + r) * outs + n] = acc;
+@@ -178,6 +215,67 @@ inline void q4h_mix_body(PP PART, const device half* UP, const device void* NORM
+   q4h_mix_body<true>(PART, UP, H, MIXED, INJ, a, W, RINV, tg, t, sg, lane, act);
+ }
+ 
++// Fast 4-stream low=256 per=1 decode mix: 1 KB act[256] TG mem + 4-value butterfly across streams, bit-exact.
++[[kernel, max_total_threads_per_threadgroup(256)]] void q4h_mix_normed_4(
++    const device float* PART [[buffer(0)]], const device half* UP [[buffer(1)]], const device void* H [[buffer(2)]],
++    device void* MIXED [[buffer(3)]], device float* INJ [[buffer(4)]], constant Q4HcArgs& a [[buffer(5)]],
++    const device float* W [[buffer(6)]], const device float* RINV [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
++    uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float act[256];
++  const uint outs = a.low + a.inject, wide = a.streams * a.hidden, r = tg.y;
++  const float scale = 0.25f;
++  if (tg.x == 0 && t < a.inject) {
++    float v = 0.0f;
++    for (uint p = 0; p < a.splits; ++p) v += PART[(ulong(p) * a.rows + r) * outs + a.low + t];
++    INJ[ulong(r) * a.inject + t] = 2.0f * q4h_sigmoid(v * scale);
++  }
++  {
++    float v = 0.0f;
++    for (uint p = 0; p < a.splits; ++p) v += PART[(ulong(p) * a.rows + r) * outs + t];
++    act[t] = q4h_silu(v * scale);
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  const uint d = tg.x * 8u + sg;
++  if (d >= a.hidden) return;
++  const float4 x0 = *reinterpret_cast<const threadgroup float4*>(act + lane * 8u);
++  const float4 x1 = *reinterpret_cast<const threadgroup float4*>(act + lane * 8u + 4u);
++  float p[4];
++  #pragma clang loop unroll(full)
++  for (uint s = 0; s < 4u; ++s) {
++    const device half* w = UP + ulong(s * a.hidden + d) * 256u + lane * 8u;
++    const half4 w0 = *reinterpret_cast<const device half4*>(w);
++    const half4 w1 = *reinterpret_cast<const device half4*>(w + 4);
++    float v = 0.0f;
++    v = fma(float(w0.x), x0.x, v); v = fma(float(w0.y), x0.y, v);
++    v = fma(float(w0.z), x0.z, v); v = fma(float(w0.w), x0.w, v);
++    v = fma(float(w1.x), x1.x, v); v = fma(float(w1.y), x1.y, v);
++    v = fma(float(w1.z), x1.z, v); v = fma(float(w1.w), x1.w, v);
++    p[s] = v;
++  }
++  const bool hi1 = (lane & 1u) != 0;
++  p[0] = (hi1 ? p[1] : p[0]) + simd_shuffle_xor(hi1 ? p[0] : p[1], ushort(1));
++  p[1] = (hi1 ? p[3] : p[2]) + simd_shuffle_xor(hi1 ? p[2] : p[3], ushort(1));
++  const bool hi2 = (lane & 2u) != 0;
++  float sum = (hi2 ? p[1] : p[0]) + simd_shuffle_xor(hi2 ? p[0] : p[1], ushort(2));
++  sum += simd_shuffle_xor(sum, ushort(4));
++  sum += simd_shuffle_xor(sum, ushort(8));
++  sum += simd_shuffle_xor(sum, ushort(16));
++  if (lane < 4u) {
++    const ulong at = ulong(r) * wide + lane * a.hidden + d;
++    const float nrm = (q4h_load(H, at, a.h_f32) * RINV[ulong(r) * 4u + lane]) * W[lane * a.hidden + d];
++    const float g = q4h_sigmoid(sum);
++    float total = 0.0f;
++    if (lane == 0u) total += g * nrm;
++    #pragma clang loop unroll(full)
++    for (uint s = 1u; s < 4u; ++s) {
++      const float prev = simd_shuffle_up(total, ushort(1));
++      if (lane == s) { total = prev; total += g * nrm; }
++    }
++    if (lane == 3u) q4h_put(MIXED, ulong(r) * a.hidden + d, total * scale, a.x_f32);
++  }
++}
++
+ // h[r, s, d] += branch[r, d] inject[r, s], one rounding to h's type; branch bf16 or fp32 (x_f32).
+ [[kernel]] void q4h_writeback(device void* H [[buffer(0)]], const device void* BRANCH [[buffer(1)]],
+                               const device float* INJ [[buffer(2)]], constant Q4HcArgs& a [[buffer(3)]],
+diff --git a/zig/kernels/metal/qwen4/hc32_verify.metal b/zig/kernels/metal/qwen4/hc32_verify.metal
+index a459f4235..785cc0882 100644
+--- a/zig/kernels/metal/qwen4/hc32_verify.metal
++++ b/zig/kernels/metal/qwen4/hc32_verify.metal
+@@ -93,9 +93,10 @@ inline void q4v_hdown4_body(const device float* X, const device half* DOWN, cons
+   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+   threadgroup_barrier(mem_flags::mem_device);
+   if (t == 0) {
+-    const uint done = atomic_fetch_add_explicit(CNT + tg.x, 1u, memory_order_relaxed) + 1u;
++    device atomic_uint* cp = CNT + tg.z * 32u + tg.x;
++    const uint done = atomic_fetch_add_explicit(cp, 1u, memory_order_relaxed) + 1u;
+     const uint is_last = (done == a.splits) ? 1u : 0u;
+-    if (is_last) atomic_store_explicit(CNT + tg.x, 0u, memory_order_relaxed);
++    if (is_last) atomic_store_explicit(cp, 0u, memory_order_relaxed);
+     last_flag = is_last;
+   }
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+@@ -129,14 +130,32 @@ inline void q4v_hdown4_body(const device float* X, const device half* DOWN, cons
+ inline void q4v_rinv4(const device void* H, uint h_f32, uint r0, uint rows, uint wide, uint s, uint hidden, float eps,
+                       uint t, uint sg, uint lane, threadgroup float (*part)[8], thread float (&out)[4]) {
+   float ss[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+-  for (uint j = 0; j < 16; ++j) {
+-    const uint d = t + 256u * j;
+-    if (d < hidden) {
+-      Q4V_UNROLL
+-      for (uint r = 0; r < 4; ++r) {
+-        const ulong base = ulong(min(r0 + r, rows - 1u)) * wide + ulong(s) * hidden;
+-        const float v = q4h_load(H, base + d, h_f32);
+-        ss[r] = fma(v, v, ss[r]);
++  const uint nstep = (hidden + 255u) / 256u;
++  ulong bases[4];
++  Q4V_UNROLL
++  for (uint r = 0; r < 4; ++r) bases[r] = ulong(min(r0 + r, rows - 1u)) * wide + ulong(s) * hidden;
++  if (h_f32) {
++    const device float* hf = reinterpret_cast<const device float*>(H);
++    for (uint j = 0; j < nstep; ++j) {
++      const uint d = t + 256u * j;
++      if (d < hidden) {
++        Q4V_UNROLL
++        for (uint r = 0; r < 4; ++r) {
++          const float v = hf[bases[r] + d];
++          ss[r] = fma(v, v, ss[r]);
++        }
++      }
++    }
++  } else {
++    const device bfloat* hb = reinterpret_cast<const device bfloat*>(H);
++    for (uint j = 0; j < nstep; ++j) {
++      const uint d = t + 256u * j;
++      if (d < hidden) {
++        Q4V_UNROLL
++        for (uint r = 0; r < 4; ++r) {
++          const float v = float(hb[bases[r] + d]);
++          ss[r] = fma(v, v, ss[r]);
++        }
+       }
+     }
+   }
+@@ -204,11 +223,12 @@ inline void q4v_rinv4(const device void* H, uint h_f32, uint r0, uint rows, uint
+           x[4] = (h1.x * rinv[r]) * nw1.x; x[5] = (h1.y * rinv[r]) * nw1.y;
+           x[6] = (h1.z * rinv[r]) * nw1.z; x[7] = (h1.w * rinv[r]) * nw1.w;
+         } else {
+-          const device bfloat* hp = reinterpret_cast<const device bfloat*>(H) + row_off[r] + k;
+-          x[0] = (float(hp[0]) * rinv[r]) * nw0.x; x[1] = (float(hp[1]) * rinv[r]) * nw0.y;
+-          x[2] = (float(hp[2]) * rinv[r]) * nw0.z; x[3] = (float(hp[3]) * rinv[r]) * nw0.w;
+-          x[4] = (float(hp[4]) * rinv[r]) * nw1.x; x[5] = (float(hp[5]) * rinv[r]) * nw1.y;
+-          x[6] = (float(hp[6]) * rinv[r]) * nw1.z; x[7] = (float(hp[7]) * rinv[r]) * nw1.w;
++          const bfloat4 h0 = *reinterpret_cast<const device bfloat4*>(reinterpret_cast<const device bfloat*>(H) + row_off[r] + k);
++          const bfloat4 h1 = *reinterpret_cast<const device bfloat4*>(reinterpret_cast<const device bfloat*>(H) + row_off[r] + k + 4);
++          x[0] = (float(h0.x) * rinv[r]) * nw0.x; x[1] = (float(h0.y) * rinv[r]) * nw0.y;
++          x[2] = (float(h0.z) * rinv[r]) * nw0.z; x[3] = (float(h0.w) * rinv[r]) * nw0.w;
++          x[4] = (float(h1.x) * rinv[r]) * nw1.x; x[5] = (float(h1.y) * rinv[r]) * nw1.y;
++          x[6] = (float(h1.z) * rinv[r]) * nw1.z; x[7] = (float(h1.w) * rinv[r]) * nw1.w;
+         }
+         Q4V_UNROLL
+         for (uint i = 0; i < 2; ++i) {
+@@ -228,9 +248,10 @@ inline void q4v_rinv4(const device void* H, uint h_f32, uint r0, uint rows, uint
+   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+   threadgroup_barrier(mem_flags::mem_device);
+   if (t == 0) {
+-    const uint done = atomic_fetch_add_explicit(CNT + tg.x, 1u, memory_order_relaxed) + 1u;
++    device atomic_uint* cp = CNT + tg.z * 32u + tg.x;
++    const uint done = atomic_fetch_add_explicit(cp, 1u, memory_order_relaxed) + 1u;
+     const uint is_last = (done == a.splits) ? 1u : 0u;
+-    if (is_last) atomic_store_explicit(CNT + tg.x, 0u, memory_order_relaxed);
++    if (is_last) atomic_store_explicit(cp, 0u, memory_order_relaxed);
+     last_flag = is_last;
+   }
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+diff --git a/zig/qwen4_core_host.zig b/zig/qwen4_core_host.zig
+index f0eaaaadd..a837ea87b 100644
+--- a/zig/qwen4_core_host.zig
++++ b/zig/qwen4_core_host.zig
+@@ -1,6 +1,7 @@
+ //! Minimal shader-free public core surface for the Qwen4 host fixtures.
+ pub const safetensors = @import("src/core/safetensors.zig");
+ pub const checkpoint = @import("src/core/checkpoint.zig");
++pub const digest_cache = @import("src/core/digest_cache.zig");
+ pub const Checkpoint = checkpoint.Checkpoint;
+ pub const quant = @import("src/core/quant/quant.zig");
+ pub const replay_glue = @import("src/families/flashnext/replay_glue_source.zig").text;
+diff --git a/zig/src/core/contract/qwen4_units_records.zig b/zig/src/core/contract/qwen4_units_records.zig
+index 5a4a389d8..150a79c93 100644
+--- a/zig/src/core/contract/qwen4_units_records.zig
++++ b/zig/src/core/contract/qwen4_units_records.zig
+@@ -31,8 +31,8 @@ const units = [_]limits.MetalLaunch{
+     .{ .name = "qwen4-units q4u_mm1r_rot_wb", .threads = 256, .reserved = 256, .tg_memory = 8 * 32 * 4 + 4096 * 2 + 4, .offline = false },
+     .{ .name = "qwen4-units q4h_boundary_route1", .threads = 256, .reserved = 256, .tg_memory = 8 * 4 + 512 * 4 + 1024 * 4 + 16 * 4 + 16 * 4 + 4, .offline = false },
+     .{ .name = "qwen4-units q4m_route1", .threads = 256, .reserved = 256, .tg_memory = 1024 * 4 + 16 * 4 + 16 * 4 + 4, .offline = false },
+-    .{ .name = "qwen4-units q4m_down_comb", .threads = 256, .reserved = 256, .tg_memory = 8 * 32 * 4 + 2048 * 2 + 16 * 128 * 4 + 4, .offline = false },
++    .{ .name = "qwen4-units q4m_down_comb", .threads = 256, .reserved = 256, .tg_memory = 16 * 128 * 4 + 4, .offline = false },
+     .{ .name = "qwen4-units q4u_mm1r_rot_pair", .threads = 256, .reserved = 256, .tg_memory = 8 * 32 * 4 + 4096 * 2 + 4, .offline = false },
+-    .{ .name = "qwen4-units q4m_down_comb_wb", .threads = 256, .reserved = 256, .tg_memory = 8 * 32 * 4 + 2048 * 2 + 16 * 128 * 4 + 4, .offline = false },
++    .{ .name = "qwen4-units q4m_down_comb_wb", .threads = 256, .reserved = 256, .tg_memory = 16 * 128 * 4 + 4, .offline = false },
+ };
+ pub const metal = hc32 ++ units;
+diff --git a/zig/src/families/qwen4/auto_drafter.zig b/zig/src/families/qwen4/auto_drafter.zig
+index 311daa936..dc09e88e9 100644
+--- a/zig/src/families/qwen4/auto_drafter.zig
++++ b/zig/src/families/qwen4/auto_drafter.zig
+@@ -162,6 +162,10 @@ pub fn Auto(comptime A: type, comptime L: type) type {
+             var batch: [16]dr.Hold = undefined;
+             var with: [16]*Lane = undefined;
+             var nb: usize = 0;
++            var n_df: usize = 0;
++            for (items) |item| if (x.lanes.getPtr(item.stream)) |ln| if (ln.st.best_source == .dflash) {
++                n_df += 1;
++            };
+             for (items) |item| {
+                 const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+                 const depth = @min(item.depth, choice.max_drafts);
+@@ -179,7 +183,7 @@ pub fn Auto(comptime A: type, comptime L: type) type {
+                 var costs = x.costs;
+                 costs.measured = &x.clock;
+                 if (!alone) {
+-                    const nf: f64 = @floatFromInt(items.len);
++                    const nf: f64 = @floatFromInt(@max(@as(usize, 1), n_df));
+                     costs.dflash_pass = costs.dflash_pass * (1.0 + 0.12 * (nf - 1.0)) / nf;
+                 }
+                 const c = l.st.choose(costs, offer);
+diff --git a/zig/src/families/qwen4/device_weights.zig b/zig/src/families/qwen4/device_weights.zig
+index 1fe6fe0f7..8dfbf510c 100644
+--- a/zig/src/families/qwen4/device_weights.zig
++++ b/zig/src/families/qwen4/device_weights.zig
+@@ -152,6 +152,15 @@ pub fn Placed(comptime B: type) type {
+             _ = try wo.validate(p);
+             try self.matrices.put(mem, try mem.dupe(u8, name), .{ .weight = weight, .scales = scale, .biases = biases, .params = p });
+         }
++        /// Starts reading a lookup row's page from storage (MADV_WILLNEED) so several rows' reads overlap.
++        pub fn prefetch(self: *Self, name: []const u8, id: usize, width: usize) void {
++            if (self.c.quant.mode != .exl3) return;
++            const bytes = exl3.row(self, name, id, width) catch return;
++            const page = std.heap.page_size_min;
++            const at = @intFromPtr(bytes.ptr) & ~@as(usize, page - 1);
++            const span = std.mem.alignForward(usize, @intFromPtr(bytes.ptr) + bytes.len, page) - at;
++            std.posix.madvise(@ptrFromInt(at), span, std.posix.MADV.WILLNEED) catch {};
++        }
+         /// The checkpoint's row is a lookup, not a projection: only the selected row is decoded and staged.
+         pub fn lookup(self: *Self, name: []const u8, id: usize, out: []u16, problem: *cfg.Problem) !void {
+             if (self.c.quant.mode == .exl3) {
+diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
+index dabee7ab0..d602be409 100644
+--- a/zig/src/families/qwen4/engine.zig
++++ b/zig/src/families/qwen4/engine.zig
+@@ -18,7 +18,8 @@ pub fn Engine(comptime G: type) type {
+         pub const Segment = Batch.Segment;
+         pub const Tensor = Scratch.Tensor;
+         pub const Head = @import("mtp.zig").Head(B);
+-        pub const Slot = struct { state: State, last: B.Buffer, head: ?Head = null, leased: bool = false, has_logits: bool = false, taps_off: bool = false };
++        pub const Compact = struct { base_pos: usize, path: [16]u32 = undefined, len: u8 = 0, nonprefix: bool = false };
++        pub const Slot = struct { state: State, last: B.Buffer, head: ?Head = null, leased: bool = false, has_logits: bool = false, taps_off: bool = false, pending_compact: ?Compact = null };
+         const Stage = enum { empty, text, config, reader, weights, model, gpu, scratch, slots };
+         a: std.mem.Allocator,
+         backend: *B,
+@@ -226,6 +227,7 @@ pub fn Engine(comptime G: type) type {
+             const save_last = !@hasDecl(After, "skip_last");
+             const replay_ok = comptime @hasDecl(G, "flushGdn") and @hasDecl(After, "skip_last");
+             var want_replay: [128]bool = @splat(false);
++            for (items) |item| try e.flushCompact(try e.own(item.state));
+             if (comptime @hasDecl(G, "flushGdn")) for (items, 0..) |item, i| {
+                 const replay = replay_ok and e.gpu.canReplayGdn() and e.trace == null and item.state.window >= 3 and item.tokens.len <= item.state.window and (item.tokens.len >= 2 or item.state.gdnDeferred());
+                 want_replay[i] = replay;
+@@ -282,12 +284,19 @@ pub fn Engine(comptime G: type) type {
+             };
+             if (!all) slot.has_logits = false;
+         }
++        /// Encodes any deferred tree KV compaction / pool update into the caller's open GPU command buffer.
++        pub fn flushCompact(e: *Self, slot: *Slot) !void {
++            if (comptime @hasDecl(G, "compactKv")) if (slot.pending_compact) |pc| {
++                try e.gpu.compactKv(&e.model, &slot.state, pc.base_pos, pc.path[0..pc.len], pc.nonprefix);
++                slot.pending_compact = null;
++            };
++        }
+         pub fn keepPath(e: *Self, slot: *Slot, path: []const u32) !void {
+             var slots = [_]*Slot{slot};
+             var paths = [_][]const u32{path};
+             return e.keepPaths(&slots, &paths);
+         }
+-        /// Batches compactKv across all tree slots in one GPU command buffer, then updates every slot's state.
++        /// Defers tree compactKv/pool into next forward CB; non-prefix MTP head copies sync now.
+         pub fn keepPaths(e: *Self, slots: []const *Slot, paths: []const []const u32) !void {
+             if (!e.healthy()) return error.Qwen4EngineFailed;
+             if (slots.len != paths.len) return error.Qwen4VerifyShape;
+@@ -298,7 +307,7 @@ pub fn Engine(comptime G: type) type {
+                 e.gpu.discard();
+             };
+             if (comptime @hasDecl(G, "compactKv")) for (slots, paths) |slot, path| {
+-                if (!slot.state.is_tree or path.len == 0) continue;
++                if (!slot.state.is_tree or path.len == 0 or path.len > 16) continue;
+                 const base_pos = slot.state.base_pos;
+                 var nonprefix = false;
+                 for (path, 0..) |r, i| if (r != i) {
+@@ -307,15 +316,21 @@ pub fn Engine(comptime G: type) type {
+                 };
+                 const need_pool = (base_pos + path.len) / e.c.index_ratio > base_pos / e.c.index_ratio;
+                 const need_head = nonprefix and slot.head != null and slot.head.?.rows_n >= path.len;
+-                if (!nonprefix and !need_pool and !need_head) continue;
+-                if (!opened) {
+-                    e.gpu.begin() catch |err| {
+-                        e.fail();
+-                        return err;
+-                    };
+-                    opened = true;
++                if (slot.pending_compact != null or need_head) {
++                    if (!opened) {
++                        e.gpu.begin() catch |err| {
++                            e.fail();
++                            return err;
++                        };
++                        opened = true;
++                    }
++                    try e.flushCompact(slot);
++                }
++                if (nonprefix or need_pool) {
++                    var pc: Compact = .{ .base_pos = base_pos, .len = @intCast(path.len), .nonprefix = nonprefix };
++                    @memcpy(pc.path[0..path.len], path);
++                    slot.pending_compact = pc;
+                 }
+-                try e.gpu.compactKv(&e.model, &slot.state, base_pos, path, nonprefix);
+                 if (need_head) {
+                     const head = &slot.head.?;
+                     const w = e.c.wide() * 2;
+@@ -344,6 +359,7 @@ pub fn Engine(comptime G: type) type {
+         /// Releasing a stream retains its stable allocation for another request; teardown alone frees device storage.
+         pub fn release(e: *Self, slot: *Slot) !void {
+             _ = try e.own(&slot.state);
++            slot.pending_compact = null;
+             if (slot.state.rows != 0) try e.keep(slot, 0);
+             e.taps.forget(e.slotIndex(slot));
+             slot.leased = false;
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index ae37576c9..d7512bcab 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -221,7 +221,7 @@ pub fn Ops(comptime G: type) type {
+             for (plain) |m| width += @intCast(m.params.n);
+             const out = try o.scratch.take(x.rows, width, kind);
+             const mark = o.scratch.used;
+-            if (comptime @hasDecl(G, "unitsDensePair")) if (mats.len > 0 and wb == null and plain.len == 2 and x.rows <= 8) {
++            if (comptime @hasDecl(G, "unitsDensePair")) if (mats.len > 0 and wb == null and plain.len == 2 and x.rows <= 16) {
+                 var sums: usize = 0;
+                 for (mats) |m| sums += @intCast(m.params.n);
+                 const plane = try o.scratch.take(x.rows * mats.len, x.width / 2, .f32);
+@@ -313,11 +313,14 @@ pub fn Ops(comptime G: type) type {
+             const out = try o.take(x.rows, o.model.c.valueWidth());
+             const sums = try o.scratch.take(x.rows, o.model.c.valueWidth() / 32, .f32);
+             if (@hasDecl(@TypeOf(state.*), "segments")) {
+-                var off: usize = 0;
+-                for (state.segments()) |seg| {
+-                    const n = seg.tokens.len;
+-                    try o.gpu.delta(w, seg.state, layer, try input.subRows(off, n), try out.subRows(off, n), try sums.subRows(off, n));
+-                    off += n;
++                const batched = if (comptime @hasDecl(G, "deltaBatch1")) try o.gpu.deltaBatch1(w, state.segments(), layer, input, out) else false;
++                if (!batched) {
++                    var off: usize = 0;
++                    for (state.segments()) |seg| {
++                        const n = seg.tokens.len;
++                        try o.gpu.delta(w, seg.state, layer, try input.subRows(off, n), try out.subRows(off, n), try sums.subRows(off, n));
++                        off += n;
++                    }
+                 }
+             } else try o.gpu.delta(w, state, layer, input, out, sums);
+             try state.captured(layer);
+@@ -338,11 +341,14 @@ pub fn Ops(comptime G: type) type {
+             try o.note(layer, "self_attn", "projections", input);
+             const out = try o.take(x.rows, o.model.c.heads * o.model.c.head_dim);
+             if (@hasDecl(@TypeOf(state.*), "segments")) {
+-                var off: usize = 0;
+-                for (state.segments()) |seg| {
+-                    const n = seg.tokens.len;
+-                    try o.gpu.indexed(o.scratch, w, seg.state, layer, try input.subRows(off, n), try out.subRows(off, n));
+-                    off += n;
++                const batched = if (comptime @hasDecl(G, "indexedBatch1")) try o.gpu.indexedBatch1(o.scratch, w, state.segments(), layer, input, out) else false;
++                if (!batched) {
++                    var off: usize = 0;
++                    for (state.segments()) |seg| {
++                        const n = seg.tokens.len;
++                        try o.gpu.indexed(o.scratch, w, seg.state, layer, try input.subRows(off, n), try out.subRows(off, n));
++                        off += n;
++                    }
+                 }
+             } else try o.gpu.indexed(o.scratch, w, state, layer, input, out);
+             try state.captured(layer);
+@@ -357,11 +363,14 @@ pub fn Ops(comptime G: type) type {
+             const c = o.model.c;
+             const embedding = try o.take(tokens.len, c.ple_dim);
+             if (@hasDecl(@TypeOf(state.*), "segments")) {
++                const all = try o.host.alloc(u16, tokens.len * c.ple_dim);
++                defer o.host.free(all);
+                 var off: usize = 0;
+                 for (state.segments()) |seg| {
+-                    try o.lexicalRows(w, seg.state, seg.tokens, embedding, off);
++                    try o.lexicalFill(w, seg.state, seg.tokens, all[off * c.ple_dim ..][0 .. seg.tokens.len * c.ple_dim]);
+                     off += seg.tokens.len;
+                 }
++                try o.scratch.backend.write(embedding.buffer, embedding.offset, std.mem.sliceAsBytes(all));
+             } else try o.lexicalRows(w, state, tokens, embedding, 0);
+             try o.note(layer, "ple", "embedding", embedding);
+             const projections = if (o.units()) try o.packUnits(embedding, &.{}, &.{ w.key, w.value }, .bf16) else try o.pack(embedding, &.{ w.key, w.value });
+@@ -387,6 +396,13 @@ pub fn Ops(comptime G: type) type {
+             return h;
+         }
+         fn lexicalRows(o: *Self, w: Model.Ple, state: anytype, tokens: []const u32, embedding: Tensor, offset: usize) !void {
++            const c = o.model.c;
++            const rows = try o.host.alloc(u16, tokens.len * c.ple_dim);
++            defer o.host.free(rows);
++            try o.lexicalFill(w, state, tokens, rows);
++            try o.scratch.backend.write(embedding.buffer, embedding.offset + offset * c.ple_dim * 2, std.mem.sliceAsBytes(rows));
++        }
++        fn lexicalFill(o: *Self, w: Model.Ple, state: anytype, tokens: []const u32, rows: []u16) !void {
+             const history = state.history();
+             const c = o.model.c;
+             const heads = (c.ngram - 1) * c.ngram_heads;
+@@ -395,9 +411,11 @@ pub fn Ops(comptime G: type) type {
+             defer o.host.free(ids);
+             const tail = try o.host.alloc(u32, c.ngram - 1);
+             defer o.host.free(tail);
+-            // Every row's lookups staged on the host, then one write (one staging buffer and copy) for the segment.
+-            const rows = try o.host.alloc(u16, tokens.len * c.ple_dim);
+-            defer o.host.free(rows);
++            // After a slow lookup (evicted table pages) every row's page is requested first, so storage reads overlap.
++            const all = try o.host.alloc(usize, tokens.len * heads);
++            defer o.host.free(all);
++            const t0 = monoNs();
++            const cold = ple_cold.load(.monotonic);
+             if (@hasField(@TypeOf(state.*), "is_tree") and state.is_tree) {
+                 for (tokens, 0..) |token, r| {
+                     const depth: usize = state.tree_depth[r];
+@@ -412,7 +430,8 @@ pub fn Ops(comptime G: type) type {
+                             @intCast(c.ple_eos);
+                     }
+                     try w.policy.step(tail, token, ids);
+-                    for (ids, 0..) |id, j| try o.model.weights.lookup(w.table, id, rows[r * c.ple_dim + j * width ..][0..width], o.problem);
++                    @memcpy(all[r * heads ..][0..heads], ids);
++                    if (cold) for (ids) |id| o.model.weights.prefetch(w.table, id, width);
+                 }
+             } else {
+                 @memset(tail, @intCast(c.ple_eos));
+@@ -420,10 +439,12 @@ pub fn Ops(comptime G: type) type {
+                 @memcpy(tail[tail.len - kept ..], history[history.len - kept ..]);
+                 for (tokens, 0..) |token, r| {
+                     try w.policy.step(tail, token, ids);
+-                    for (ids, 0..) |id, j| try o.model.weights.lookup(w.table, id, rows[r * c.ple_dim + j * width ..][0..width], o.problem);
++                    @memcpy(all[r * heads ..][0..heads], ids);
++                    if (cold) for (ids) |id| o.model.weights.prefetch(w.table, id, width);
+                 }
+             }
+-            try o.scratch.backend.write(embedding.buffer, embedding.offset + offset * c.ple_dim * 2, std.mem.sliceAsBytes(rows));
++            for (all, 0..) |id, i| try o.model.weights.lookup(w.table, id, rows[i * width ..][0..width], o.problem);
++            ple_cold.store(monoNs() - t0 > ple_cold_ns * tokens.len, .monotonic);
+         }
+         /// The residual rows `readout` names, in order, as a tensor of their own (all rows when it is empty).
+         pub fn readoutRows(o: *Self, h: Tensor) !Tensor {
+@@ -553,3 +574,12 @@ pub fn Ops(comptime G: type) type {
+         }
+     };
+ }
++
++/// Whether the last PLE lookup was slow enough (a row's pages read from storage) to prefetch the next one's rows.
++var ple_cold: std.atomic.Value(bool) = .init(true);
++const ple_cold_ns = 150_000;
++fn monoNs() u64 {
++    var ts: std.c.timespec = undefined;
++    _ = std.c.clock_gettime(.MONOTONIC, &ts);
++    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
++}
+diff --git a/zig/src/families/qwen4/lane_snapshots.zig b/zig/src/families/qwen4/lane_snapshots.zig
+index a9bf3fc18..9276e6689 100644
+--- a/zig/src/families/qwen4/lane_snapshots.zig
++++ b/zig/src/families/qwen4/lane_snapshots.zig
+@@ -110,6 +110,7 @@ pub fn Hooks(comptime A: type, comptime PC: type) type {
+             errdefer self(p).retain(snap);
+             try l.e.gpu.begin();
+             errdefer l.e.gpu.discard();
++            try l.e.flushCompact(slot);
+             if (comptime @hasDecl(A.Engine.Gpu, "flushGdn")) if (slot.state.gdnDeferred()) try l.e.gpu.flushGdn(&l.e.model, &slot.state);
+             try snap.captureWithLogits(&slot.state, l.key, l.last(lane));
+             try l.e.gpu.submit();
+diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
+index 1a8c21a36..3629a51d8 100644
+--- a/zig/src/families/qwen4/lanes_adapter.zig
++++ b/zig/src/families/qwen4/lanes_adapter.zig
+@@ -119,6 +119,7 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+             const slot = lane.slot.?;
+             const s = lane.stream.?;
+             try snap.admitRestore(&slot.state, l.key);
++            slot.pending_compact = null;
+             if (!snap.last_valid or snap.at != s.reuse.at or snap.at > s.prompt_len or !std.mem.eql(u32, snap.tokens, s.prompt()[0..snap.at])) return error.Qwen4SnapshotPrefix;
+             try l.e.gpu.begin();
+             errdefer {
+@@ -313,6 +314,8 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+                 tokens: []const u32, // each window's pending row then its drafts, back to back
+                 pub fn encode(c: @This(), _: *E.Gpu, x: E.Tensor, _: []const E.Segment) !void {
+                     var off: usize = 0;
++                    var all_greedy = c.windows.len > 1 and x.rows <= 128;
++                    var all_pos: [128]u64 = undefined;
+                     for (c.windows) |w| {
+                         const rows = try x.subRows(off, w.rows());
+                         if (comptime penalizes) if (w.stream.penalties.active()) {
+@@ -320,6 +323,18 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+                             try c.l.pens.stageWindow(c.l.a, w, c.tokens[off + 1 ..][0 .. w.rows() - 1], 0); // the window's drafts follow its pending row
+                             try c.l.d.penalize(rows, &c.l.pens);
+                         };
++                        const greedy = if (w.stream.sampling) |s| s.temperature == 0 else true;
++                        if (!greedy or w.masks.len > 0) all_greedy = false;
++                        if (all_greedy) @memcpy(all_pos[off..][0..w.rows()], w.positions);
++                        off += w.rows();
++                    }
++                    if (all_greedy) {
++                        try c.l.d.draw(x, 0, all_pos[0..off], null, &.{});
++                        return;
++                    }
++                    off = 0;
++                    for (c.windows) |w| {
++                        const rows = try x.subRows(off, w.rows());
+                         try c.l.d.draw(rows, off * 4, w.positions, w.stream.sampling, w.masks);
+                         off += w.rows();
+                     }
+diff --git a/zig/src/families/qwen4/metal_attention.zig b/zig/src/families/qwen4/metal_attention.zig
+index 50fa857d3..0fe3cca4d 100644
+--- a/zig/src/families/qwen4/metal_attention.zig
++++ b/zig/src/families/qwen4/metal_attention.zig
+@@ -104,6 +104,8 @@ pub fn Kernels(comptime metal: type) type {
+         parts_merge: ?metal.Pipeline = null,
+         /// One-row scores whose last group selects (TF_QWEN4_FUSE bit 128); its counter is merge_counts' last word.
+         scores_select: ?metal.Pipeline = null,
++        /// Prep with direct K/V/index cache writes (1..16 rows, zero blits or copy launches).
++        prep_cache: ?metal.Pipeline = null,
+         merge_counts: ?metal.Buffer = null,
+         /// A prompt pass's parts on the tensor units (one group per KV head, row and part), for every row count.
+         nax: ?metal.Pipeline = null,
+@@ -114,6 +116,8 @@ pub fn Kernels(comptime metal: type) type {
+             defer a.free(fused);
+             const select = try Fused.scoresSelect(a, generated);
+             defer a.free(select);
++            const prep = try Fused.prepCache(a, generated);
++            defer a.free(prep);
+             // hc_pointwise's own text up to its kernels: the fused merge applies the output gate with its functions.
+             const Pw = @import("core").hc_pointwise_metal_adapter(@import("core").hc_pointwise, metal);
+             const pw = try Pw.source(a, @embedFile("../../../kernels/metal/core/weight_only.h"), @embedFile("../../../kernels/metal/core/hc_activation.h"), @embedFile("../../../kernels/metal/core/hc_pointwise.metal"), false);
+@@ -121,7 +125,7 @@ pub fn Kernels(comptime metal: type) type {
+             const prelude = pw[0 .. std.mem.indexOf(u8, pw, "struct TfHcPointwise") orelse return error.Qwen4AttentionFusedSource];
+             const tree_defs = try std.fmt.allocPrint(a, "constant constexpr int TREE_HI = {d}, TREE_RD = {d}, TREE_TOP = {d};\n", .{ g.index_heads, g.rotary, g.top });
+             defer a.free(tree_defs);
+-            const text = try std.mem.concat(a, u8, &.{ generated, "\n", copy_rows, "\n", tree_defs, tree_pool_score_body, "\n", prelude, "\n", fused, "\n", select });
++            const text = try std.mem.concat(a, u8, &.{ generated, "\n", copy_rows, "\n", tree_defs, tree_pool_score_body, "\n", prelude, "\n", fused, "\n", select, "\n", prep });
+             defer a.free(text);
+             const lib = try metal.Library.fromSource(device, text, metal.CompileOptions.mlx());
+             defer lib.deinit();
+@@ -134,6 +138,7 @@ pub fn Kernels(comptime metal: type) type {
+                 if (out.pipes[i].maxThreads() < n or out.pipes[i].simdWidth() != 32) return error.Qwen4AttentionThreads;
+             }
+             out.copy = metal.Pipeline.init(device, lib, "q4_copy_rows", false) catch null; // blits a row without it
++            out.prep_cache = metal.Pipeline.init(device, lib, Fused.prep_name, false) catch null;
+             out.tree_pool_score = metal.Pipeline.init(device, lib, "q4_tree_pool_score", false) catch null;
+             out.verify = Verify.load(metal, a, device, g) catch null; // likewise
+             out.verify_tree = Verify.loadTree(metal, a, device, g) catch null;
+@@ -169,6 +174,7 @@ pub fn Kernels(comptime metal: type) type {
+             if (k.tree_pool_score) |pipe| pipe.deinit();
+             if (k.parts_merge) |pipe| pipe.deinit();
+             if (k.scores_select) |pipe| pipe.deinit();
++            if (k.prep_cache) |pipe| pipe.deinit();
+             if (comptime @hasDecl(metal.Buffer, "deinit")) if (k.merge_counts) |b| b.deinit();
+             if (k.nax) |pipe| pipe.deinit();
+             k.* = undefined;
+@@ -239,40 +245,53 @@ pub fn Kernels(comptime metal: type) type {
+             const index_at = (2 * (g.heads + g.kv) * 256 + g.index_heads * g.index_dim) * 2;
+             const pack = g.projectionWidth() * 2;
+             const words = (v[0].offset + value_at) % 16 == 0 and (v[0].offset + index_at) % 16 == 0 and v[9].offset % 16 == 0 and v[11].offset % 16 == 0 and pack % 16 == 0 and kv_row <= 16 * 1024;
+-            // A verify window (2 .. copy_min_rows rows) writes its key rows with q4_copy_rows too: no blit at all.
+-            const window = p.rows >= 2 and p.rows <= copy_min_rows and words and kv_row % 16 == 0 and k.copy != null;
++            // Direct cache prep (1..copy_min_rows when untraced): writes K/V/index straight into caches, zero blits.
++            const direct_cache = gate != null and p.rows <= copy_min_rows and k.prep_cache != null;
++            const window = !direct_cache and p.rows >= 2 and p.rows <= copy_min_rows and words and kv_row % 16 == 0 and k.copy != null;
+             var e = try session.encoder();
+-            e.setPipeline(k.pipes[0]);
+-            bind(e, &.{ v[0], v[1], v[2], v[3], v[5], v[6], v[7], v[10] }, &.{ 0, 2, 3, 4, 6, 7, 8, 9 });
+-            ints(e, pos3[0 .. 3 * p.rows], 1);
+-            e.setBytes(std.mem.asBytes(&p.eps), 5);
+-            e.dispatchGroups(metal.Size.of(1, g.heads + g.kv + g.index_heads, p.rows), metal.Size.of(256, 1, 1));
+-            e.barrier();
+-            if (!window) try session.copy(v[8].buffer, v[8].offset + p.start * kv_row, v[7].buffer, v[7].offset, p.rows * kv_row);
+-            if ((p.rows > copy_min_rows or window) and words and k.copy != null) {
+-                if (!window) e = try session.encoder();
+-                e.setPipeline(k.copy.?);
+-                const Rows = struct { from: metal.Buffer, from_at: usize, stride: usize, to: metal.Buffer, to_at: usize, row: usize };
+-                const all = [_]Rows{
+-                    .{ .from = v[0].buffer, .from_at = v[0].offset + value_at, .stride = pack, .to = v[9].buffer, .to_at = v[9].offset + p.start * kv_row, .row = kv_row },
+-                    .{ .from = v[0].buffer, .from_at = v[0].offset + index_at, .stride = pack, .to = v[11].buffer, .to_at = v[11].offset + p.start * g.index_dim * 2, .row = g.index_dim * 2 },
+-                    .{ .from = v[7].buffer, .from_at = v[7].offset, .stride = kv_row, .to = v[8].buffer, .to_at = v[8].offset + p.start * kv_row, .row = kv_row },
+-                };
+-                for (all[0..if (window) 3 else 2]) |c| {
+-                    e.setBuffer(c.from, c.from_at, 0);
+-                    e.setBuffer(c.to, c.to_at, 1);
+-                    const shape = [4]u32{ @intCast(c.stride / 16), @intCast(c.row / 16), @intCast(c.row / 16), @intCast(p.rows) };
+-                    e.setBytes(std.mem.asBytes(&shape), 2);
+-                    e.dispatchGroups(metal.Size.of(1, p.rows, 1), metal.Size.of(c.row / 16, 1, 1));
+-                }
++            if (direct_cache) {
++                e.setPipeline(k.prep_cache.?);
++                bind(e, &.{ v[0], v[1], v[2], v[3], v[5], v[6], v[10] }, &.{ 0, 2, 3, 4, 6, 7, 9 });
++                e.setBuffer(v[8].buffer, v[8].offset + p.start * kv_row, 8);
++                e.setBuffer(v[9].buffer, v[9].offset + p.start * kv_row, 10);
++                e.setBuffer(v[11].buffer, v[11].offset + p.start * g.index_dim * 2, 11);
++                ints(e, pos3[0 .. 3 * p.rows], 1);
++                e.setBytes(std.mem.asBytes(&p.eps), 5);
++                e.dispatchGroups(metal.Size.of(1, g.heads + g.kv + g.index_heads + g.kv + 1, p.rows), metal.Size.of(256, 1, 1));
+                 e.barrier();
+             } else {
+-                for (0..p.rows) |r| {
+-                    const pack_row = v[0].offset + r * pack;
+-                    try session.copy(v[9].buffer, v[9].offset + (p.start + r) * kv_row, v[0].buffer, pack_row + value_at, kv_row);
+-                    try session.copy(v[11].buffer, v[11].offset + (p.start + r) * g.index_dim * 2, v[0].buffer, pack_row + index_at, g.index_dim * 2);
++                e.setPipeline(k.pipes[0]);
++                bind(e, &.{ v[0], v[1], v[2], v[3], v[5], v[6], v[7], v[10] }, &.{ 0, 2, 3, 4, 6, 7, 8, 9 });
++                ints(e, pos3[0 .. 3 * p.rows], 1);
++                e.setBytes(std.mem.asBytes(&p.eps), 5);
++                e.dispatchGroups(metal.Size.of(1, g.heads + g.kv + g.index_heads, p.rows), metal.Size.of(256, 1, 1));
++                e.barrier();
++                if (!window) try session.copy(v[8].buffer, v[8].offset + p.start * kv_row, v[7].buffer, v[7].offset, p.rows * kv_row);
++                if ((p.rows > copy_min_rows or window) and words and k.copy != null) {
++                    if (!window) e = try session.encoder();
++                    e.setPipeline(k.copy.?);
++                    const Rows = struct { from: metal.Buffer, from_at: usize, stride: usize, to: metal.Buffer, to_at: usize, row: usize };
++                    const all = [_]Rows{
++                        .{ .from = v[0].buffer, .from_at = v[0].offset + value_at, .stride = pack, .to = v[9].buffer, .to_at = v[9].offset + p.start * kv_row, .row = kv_row },
++                        .{ .from = v[0].buffer, .from_at = v[0].offset + index_at, .stride = pack, .to = v[11].buffer, .to_at = v[11].offset + p.start * g.index_dim * 2, .row = g.index_dim * 2 },
++                        .{ .from = v[7].buffer, .from_at = v[7].offset, .stride = kv_row, .to = v[8].buffer, .to_at = v[8].offset + p.start * kv_row, .row = kv_row },
++                    };
++                    for (all[0..if (window) 3 else 2]) |c| {
++                        e.setBuffer(c.from, c.from_at, 0);
++                        e.setBuffer(c.to, c.to_at, 1);
++                        const shape = [4]u32{ @intCast(c.stride / 16), @intCast(c.row / 16), @intCast(c.row / 16), @intCast(p.rows) };
++                        e.setBytes(std.mem.asBytes(&shape), 2);
++                        e.dispatchGroups(metal.Size.of(1, p.rows, 1), metal.Size.of(c.row / 16, 1, 1));
++                    }
++                    e.barrier();
++                } else {
++                    for (0..p.rows) |r| {
++                        const pack_row = v[0].offset + r * pack;
++                        try session.copy(v[9].buffer, v[9].offset + (p.start + r) * kv_row, v[0].buffer, pack_row + value_at, kv_row);
++                        try session.copy(v[11].buffer, v[11].offset + (p.start + r) * g.index_dim * 2, v[0].buffer, pack_row + index_at, g.index_dim * 2);
++                    }
++                    e = try session.encoder();
+                 }
+-                e = try session.encoder();
+             }
+             if (plan.pool_count > 0) {
+                 e.setPipeline(k.pipes[1]);
+diff --git a/zig/src/families/qwen4/metal_attention_batch.zig b/zig/src/families/qwen4/metal_attention_batch.zig
+new file mode 100644
+index 000000000..eeb185a05
+--- /dev/null
++++ b/zig/src/families/qwen4/metal_attention_batch.zig
+@@ -0,0 +1,191 @@
++//! Concurrent stage-batched 1-row QSA attention across 2..16 decode streams (bit-exact to per-stream QSA).
++const std = @import("std");
++const qsa = @import("cuda_attention.zig");
++const Plan = @import("attention_plan.zig").Plan;
++const Fused = @import("metal_attention_fused.zig");
++const generation = @import("metal_attention_source.zig");
++
++/// Dispatches 2..16 1-row QSA streams stage-by-stage on a concurrent compute encoder (1 barrier per stage).
++pub fn encodeBatch1(
++    comptime M: type,
++    comptime Attention: type,
++    comptime Scratch: type,
++    g: anytype,
++    scratch: *Scratch,
++    w: anytype,
++    segments: anytype,
++    layer: usize,
++    x: anytype,
++    y: anytype,
++) !bool {
++    const B = segments.len;
++    if (B < 2 or B > 16 or g.trace != null or g.prompt) return false;
++    const k = &(g.attention orelse return false);
++    const prep = k.prep_cache orelse return false;
++    const parts_merge = k.parts_merge orelse return false;
++    const scores_select = k.scores_select orelse return false;
++    const merge_counts = k.merge_counts orelse return false;
++    const geo = k.geometry;
++    if (x.width != geo.projectionWidth() or y.width != geo.heads * 256) return false;
++    if (B * geo.heads + B > Fused.counter_words) return false;
++    const session = g.backend.commands orelse return false;
++    if (session.queue.deviceId() != k.device.id) return false;
++
++    const Item = struct {
++        p: qsa.Call,
++        plan: Plan,
++        z: @import("metal_attention.zig").Sizes,
++        pos3: [3]i32,
++        pool: [1 + 3 * 16]i32,
++        v: [18]Attention.View,
++        y_view: Attention.View,
++        blocks: usize,
++    };
++    var items: [16]Item = undefined;
++    const mark = scratch.used;
++    defer scratch.rewind(mark) catch unreachable;
++
++    var any_pool = false;
++    var any_sparse = false;
++    for (segments, 0..) |seg, b| {
++        if (seg.tokens.len != 1) return false;
++        const st = seg.state;
++        const has_t = comptime @hasField(@TypeOf(st.*), "is_tree");
++        if (has_t and st.is_tree) return false;
++        const p: qsa.Call = .{ .rows = 1, .start = st.base_pos, .capacity = st.layout.capacity, .eps = g.c.eps };
++        const plan = Plan.init(geo, p) catch return false;
++        if (plan.pool_count > 16) return false;
++        const z = @import("metal_attention.zig").sizes(geo, p) catch return false;
++        const l = st.layout.layers[layer];
++        const xb = try x.subRows(b, 1);
++        const yb = try y.subRows(b, 1);
++        var v: [18]Attention.View = undefined;
++        v[0] = .{ .buffer = xb.buffer, .offset = xb.offset, .len = try xb.bytes() };
++        v[1] = .{ .buffer = w.qn.buffer, .len = w.qn.buffer.length() };
++        v[2] = .{ .buffer = w.kn.buffer, .len = w.kn.buffer.length() };
++        v[3] = .{ .buffer = w.iqn.buffer, .len = w.iqn.buffer.length() };
++        v[4] = .{ .buffer = w.ikn.buffer, .len = w.ikn.buffer.length() };
++        v[5] = .{ .buffer = g.rope.?, .len = g.rope.?.length() };
++        const kkv = try st.kv(l.key);
++        const vkv = try st.kv(l.value);
++        const ikv = try st.kv(l.index);
++        const pkv = try st.kv(l.pooled);
++        v[8] = .{ .buffer = kkv.buffer, .offset = kkv.offset, .len = kkv.len };
++        v[9] = .{ .buffer = vkv.buffer, .offset = vkv.offset, .len = vkv.len };
++        v[11] = .{ .buffer = ikv.buffer, .offset = ikv.offset, .len = ikv.len };
++        v[12] = .{ .buffer = pkv.buffer, .offset = pkv.offset, .len = pkv.len };
++        for ([_]usize{ 6, 7, 10, 13, 14, 15, 16, 17 }) |idx| {
++            const buf = scratch.take(1, (z.bytes[idx] + 3) / 4, .f32) catch return false;
++            v[idx] = .{ .buffer = buf.buffer, .offset = buf.offset, .len = try buf.bytes() };
++        }
++        var pool_arr: [1 + 3 * 16]i32 = undefined;
++        pool_arr[0] = @intCast(plan.first_pool);
++        for (0..plan.pool_count) |j| @memcpy(pool_arr[1 + 3 * j ..][0..3], &st.rope.position((plan.first_pool + j) * geo.ratio));
++        if (plan.pool_count > 0) any_pool = true;
++        if (plan.sparse[0] != 0) any_sparse = true;
++        const filled: usize = @intCast(@max(1, plan.complete[0]));
++        items[b] = .{
++            .p = p,
++            .plan = plan,
++            .z = z,
++            .pos3 = st.rope.position(p.start),
++            .pool = pool_arr,
++            .v = v,
++            .y_view = .{ .buffer = yb.buffer, .offset = yb.offset, .len = try yb.bytes() },
++            .blocks = @min(filled, z.score_stride),
++        };
++    }
++
++    const use_conc = g.times == null or g.times.?.mode == .step;
++    var e: M.ComputeEncoder = undefined;
++    if (use_conc) {
++        if (session.encoding) |enc| {
++            enc.end();
++            session.encoding = null;
++        }
++        e = session.active.?.compute(.concurrent);
++    } else {
++        e = try session.encoder();
++    }
++    defer if (use_conc) {
++        e.end();
++        if (g.units) |*u| u.resetEncoder();
++    };
++
++    const kv_row = geo.kv * 256 * 2;
++    // Stage 1: prep_cache for all B streams concurrently.
++    e.setPipeline(prep);
++    for (items[0..B]) |*it| {
++        const v = it.v;
++        for ([_]usize{ 0, 1, 2, 3, 5, 6, 10 }, [_]usize{ 0, 2, 3, 4, 6, 7, 9 }) |vi, bi| e.setBuffer(v[vi].buffer, v[vi].offset, bi);
++        e.setBuffer(v[8].buffer, v[8].offset + it.p.start * kv_row, 8);
++        e.setBuffer(v[9].buffer, v[9].offset + it.p.start * kv_row, 10);
++        e.setBuffer(v[11].buffer, v[11].offset + it.p.start * geo.index_dim * 2, 11);
++        e.setBytes(std.mem.sliceAsBytes(&it.pos3), 1);
++        e.setBytes(std.mem.asBytes(&it.p.eps), 5);
++        e.dispatchGroups(M.Size.of(1, geo.heads + geo.kv + geo.index_heads + geo.kv + 1, 1), M.Size.of(256, 1, 1));
++    }
++    e.barrier();
++
++    // Stage 2: pool for streams that completed an index block.
++    if (any_pool) {
++        e.setPipeline(k.pipes[1]);
++        for (items[0..B]) |*it| {
++            if (it.plan.pool_count == 0) continue;
++            const v = it.v;
++            e.setBuffer(v[11].buffer, v[11].offset, 0);
++            e.setBuffer(v[4].buffer, v[4].offset, 2);
++            e.setBuffer(v[5].buffer, v[5].offset, 4);
++            e.setBytes(std.mem.sliceAsBytes(it.pool[0 .. 1 + 3 * it.plan.pool_count]), 1);
++            e.setBytes(std.mem.asBytes(&it.p.eps), 3);
++            e.setBuffer(v[12].buffer, v[12].offset + it.plan.first_pool * geo.index_dim * 2, 5);
++            e.dispatchGroups(M.Size.of(1, it.plan.pool_count, 1), M.Size.of(128, 1, 1));
++        }
++        e.barrier();
++    }
++
++    // Stage 3: fused scores_select for sparse streams (disjoint select counter per stream).
++    if (any_sparse) {
++        e.setPipeline(scores_select);
++        for (items[0..B], 0..) |*it, b| {
++            if (it.plan.sparse[0] == 0) continue;
++            const v = it.v;
++            for ([_]usize{ 13, 14, 10, 12 }, [_]usize{ 0, 4, 5, 7 }) |vi, bi| e.setBuffer(v[vi].buffer, v[vi].offset, bi);
++            const shape = [_]i32{ 1, @intCast(it.z.score_stride) };
++            const one = [_]i32{1};
++            const stride = [_]i32{@intCast(it.z.score_stride)};
++            e.setBytes(std.mem.sliceAsBytes(&shape), 1);
++            e.setBytes(std.mem.sliceAsBytes(it.plan.complete[0..1]), 2);
++            e.setBytes(std.mem.sliceAsBytes(it.plan.ends[0..1]), 3);
++            e.setBytes(std.mem.sliceAsBytes(&one), 6);
++            e.setBytes(std.mem.sliceAsBytes(&stride), 8);
++            e.setBuffer(merge_counts, (Fused.select_at - b) * 4, 9);
++            e.dispatchGroups(M.Size.of(@max(1, (it.blocks + 31) / 32), 1, 1), M.Size.of(1024, 1, 1));
++        }
++        e.barrier();
++    }
++
++    // Stage 4: fused parts_merge + output gate for all B streams concurrently (disjoint merge counters).
++    e.setPipeline(parts_merge);
++    const ids_cap: i32 = @intCast(try geo.ids());
++    const scale: f32 = 0.0625;
++    const gate_cfg = [_]i32{ @intCast(geo.projectionWidth()), 1, @backingInt(g.rounding), 0 };
++    for (items[0..B], 0..) |*it, b| {
++        const v = it.v;
++        for ([_]usize{ 6, 8, 9, 14, 15, 16 }, [_]usize{ 0, 1, 3, 4, 9, 10 }) |vi, bi| e.setBuffer(v[vi].buffer, v[vi].offset, bi);
++        e.setBuffer(merge_counts, (b * geo.heads) * 4, 11);
++        e.setBuffer(it.y_view.buffer, it.y_view.offset, 12);
++        e.setBuffer(v[0].buffer, v[0].offset, 13);
++        e.setBytes(std.mem.sliceAsBytes(&gate_cfg), 14);
++        const kv_shape = [_]i32{ 1, @intCast(geo.kv), @intCast(it.p.capacity), 256 };
++        const id_shape = [_]i32{ 1, ids_cap };
++        e.setBytes(std.mem.sliceAsBytes(&kv_shape), 2);
++        e.setBytes(std.mem.sliceAsBytes(&id_shape), 5);
++        e.setBytes(std.mem.sliceAsBytes(it.plan.keys[0..1]), 6);
++        e.setBytes(std.mem.sliceAsBytes(it.plan.sparse[0..1]), 7);
++        e.setBytes(std.mem.asBytes(&scale), 8);
++        e.dispatchGroups(M.Size.of(geo.heads, 1, generation.parts), M.Size.of(256, 1, 1));
++    }
++    e.barrier();
++    return true;
++}
+diff --git a/zig/src/families/qwen4/metal_attention_fused.zig b/zig/src/families/qwen4/metal_attention_fused.zig
+index f8c8187ff..19dae230d 100644
+--- a/zig/src/families/qwen4/metal_attention_fused.zig
++++ b/zig/src/families/qwen4/metal_attention_fused.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ 
+ pub const name = "qwen4_attn_parts_merge";
+ pub const select_name = "qwen4_idx_scores_select";
++pub const prep_name = "qwen4_attn_prep_cache";
+ /// Counter words: one per head of the one row for the merge, then the select's.
+ pub const counter_words = 1024;
+ pub const select_at = counter_words - 1;
+@@ -125,6 +126,29 @@ pub fn scoresSelect(a: std.mem.Allocator, generated: []const u8) ![]u8 {
+     return std.mem.concat(a, u8, &.{ "inline void q4_scores_rows(", scores_params, s.body, "}\n", "[[kernel, max_total_threads_per_threadgroup(1024)]] void ", select_name, "(", head, select_head, body[1..], "}\n" });
+ }
+ 
++const prep_out_old = "  device bfloat16_t* IQ [[buffer(9)]],\n";
++const prep_out_new = prep_out_old ++ "  device bfloat16_t* Vout [[buffer(10)]],\n  device bfloat16_t* Iout [[buffer(11)]],\n";
++const prep_r_line = "  const int r = int(threadgroup_position_in_grid.z);\n";
++const prep_extra = prep_r_line ++
++    \\  if (head >= NQ + NKV + NI) {
++    \\    const int ex = head - (NQ + NKV + NI);
++    \\    if (ex < NKV) Vout[(size_t(r) * NKV + ex) * HD + d] = P[size_t(r) * PW + (2 * NQ + NKV + ex) * HD + d];
++    \\    else if (d < IHD) Iout[size_t(r) * IHD + d] = P[size_t(r) * PW + 2 * (NQ + NKV) * HD + NI * IHD + d];
++    \\    return;
++    \\  }
++    \\
++;
++
++/// Prep with K, V and index-key cache writes in the same launch (no blits or copy dispatches for 1..16 rows).
++pub fn prepCache(a: std.mem.Allocator, generated: []const u8) ![]u8 {
++    const p = try piece(generated, "void qwen4_attn_prep(");
++    const params = try swap(a, p.head, prep_out_old, prep_out_new);
++    defer a.free(params);
++    const body = try swap(a, p.body, prep_r_line, prep_extra);
++    defer a.free(body);
++    return std.mem.concat(a, u8, &.{ "[[kernel, max_total_threads_per_threadgroup(256)]] void ", prep_name, "(", params, body, "}\n" });
++}
++
+ test "the fused attention kernels keep the generated bodies: parts merge each head, scores select the row" {
+     const s = @import("metal_attention_source.zig");
+     const g: @import("cuda_attention.zig").Geometry = .{ .heads = 24, .kv = 4, .index_heads = 4, .index_dim = 128, .rotary = 64, .ratio = 8, .top = 128 };
+@@ -143,4 +167,8 @@ test "the fused attention kernels keep the generated bodies: parts merge each he
+     const kernel_at = std.mem.indexOf(u8, sel, "[[kernel").?;
+     try std.testing.expect(std.mem.indexOf(u8, sel[0..kernel_at], "[[") == null);
+     try std.testing.expect(std.mem.indexOf(u8, sel, "const int r = 0;") != null);
++    const prep = try prepCache(a, generated);
++    defer a.free(prep);
++    try std.testing.expect(std.mem.indexOf(u8, prep, "void qwen4_attn_prep_cache(") != null);
++    try std.testing.expect(std.mem.indexOf(u8, prep, "device bfloat16_t* Vout [[buffer(10)]]") != null);
+ }
+diff --git a/zig/src/families/qwen4/metal_draw.zig b/zig/src/families/qwen4/metal_draw.zig
+index 6313e1b9c..8a81dc46e 100644
+--- a/zig/src/families/qwen4/metal_draw.zig
++++ b/zig/src/families/qwen4/metal_draw.zig
+@@ -10,7 +10,13 @@ pub fn source(a: std.mem.Allocator, index: usize, replay: []const u8) ![]u8 {
+             defer a.free(wide);
+             const named = try std.mem.replaceOwned(u8, a, wide, "fz_argmax(", "fz_argmax_f32(");
+             defer a.free(named);
+-            return std.mem.concat(a, u8, &.{ "#include <metal_stdlib>\nusing namespace metal;\n", argmax, "\n", named });
++            const part = try edit.function(replay, "kernel void fz_argmax_part(");
++            const part_w = try std.mem.replaceOwned(u8, a, part, "bfloat", "float");
++            defer a.free(part_w);
++            const part_f32 = try std.mem.replaceOwned(u8, a, part_w, "fz_argmax_part(", "fz_argmax_part_f32(");
++            defer a.free(part_f32);
++            const join = try edit.function(replay, "kernel void fz_argmax_join(");
++            return std.mem.concat(a, u8, &.{ "#include <metal_stdlib>\nusing namespace metal;\n", argmax, "\n", named, "\n", part, "\n", part_f32, "\n", join });
+         },
+         2 => std.mem.concat(a, u8, &.{ @embedFile("../../../kernels/metal/core/grammar_mask.metal"), mask_f32 }),
+         3 => a.dupe(u8, penalize),
+@@ -67,6 +73,8 @@ pub fn Drawer(comptime M: type, comptime L: type, comptime B: type) type {
+         meta: B.Buffer = undefined,
+         /// bf16 sample, argmax, mask and penalties, then their fp32 forms.
+         pipes: [8]M.Pipeline = undefined,
++        /// Multi-TG argmax partials (bf16, f32) and join for large vocabularies.
++        argmax_parts: [3]?M.Pipeline = .{ null, null, null },
+         /// Bit i set once pipes[i] exists.
+         count: usize = 0,
+         buffers: usize = 0,
+@@ -91,6 +99,10 @@ pub fn Drawer(comptime M: type, comptime L: type, comptime B: type) type {
+                     out.count |= @as(usize, 1) << @intCast(at);
+                     if (out.pipes[at].maxThreads() < @as(usize, if (i < 2) 1024 else 256) or out.pipes[at].simdWidth() != 32) return error.Qwen4DrawThreads;
+                 }
++                if (i == 1) {
++                    const pnames = [_][]const u8{ "fz_argmax_part", "fz_argmax_part_f32", "fz_argmax_join" };
++                    for (pnames, 0..) |pn, k| out.argmax_parts[k] = M.Pipeline.init(b.device, lib, pn, false) catch null;
++                }
+             }
+             out.meta = try b.allocate(rows * (1 + out.words) * 4);
+             out.buffers = 1;
+@@ -102,6 +114,7 @@ pub fn Drawer(comptime M: type, comptime L: type, comptime B: type) type {
+             if (d.buffers == 2) d.backend.release(d.output);
+             if (d.buffers > 0) d.backend.release(d.meta);
+             for (d.pipes, 0..) |pipe, i| if (d.count & (@as(usize, 1) << @intCast(i)) != 0) pipe.deinit();
++            for (d.argmax_parts) |maybe| if (maybe) |pipe| pipe.deinit();
+             d.* = undefined;
+         }
+         pub fn close(d: *Self) !void {
+@@ -133,6 +146,31 @@ pub fn Drawer(comptime M: type, comptime L: type, comptime B: type) type {
+                 e.barrier();
+             }
+             const active = if (sampling) |s| s.temperature > 0 else false;
++            if (!active and d.vocab >= 4096) {
++                const part_pipe = d.argmax_parts[if (logits.kind == .f32) 1 else 0];
++                const join_pipe = d.argmax_parts[2];
++                const parts: u32 = if (n <= 4) 32 else if (n <= 16) 16 else 8;
++                if (part_pipe != null and join_pipe != null and n * @as(usize, parts) * 8 <= d.meta.length()) {
++                    const e = try d.backend.commands.?.encoder();
++                    const v: u32 = @intCast(d.vocab);
++                    e.setPipeline(part_pipe.?);
++                    e.setBuffer(logits.buffer, logits.offset, 0);
++                    e.setBuffer(d.meta, 0, 1);
++                    e.setBytes(std.mem.asBytes(&v), 2);
++                    e.dispatchGroups(M.Size.of(parts, n, 1), M.Size.of(256, 1, 1));
++                    e.barrier();
++                    const zero_map: u32 = 0;
++                    e.setPipeline(join_pipe.?);
++                    e.setBuffer(d.meta, 0, 0);
++                    e.setBuffer(d.output, offset, 1);
++                    e.setBytes(std.mem.asBytes(&parts), 2);
++                    e.setBuffer(d.output, offset, 3);
++                    e.setBytes(std.mem.asBytes(&zero_map), 4);
++                    e.dispatchGroups(M.Size.of(n, 1, 1), M.Size.of(32, 1, 1));
++                    e.barrier();
++                    return;
++                }
++            }
+             if (active) try d.backend.write(d.meta, 0, std.mem.sliceAsBytes(pos[0..n]));
+             const e = try d.backend.commands.?.encoder();
+             e.setPipeline(d.pipes[@as(usize, if (active) 0 else 1) + wide]);
+diff --git a/zig/src/families/qwen4/metal_gdn.zig b/zig/src/families/qwen4/metal_gdn.zig
+index 914dd2fe6..ae5a30fd1 100644
+--- a/zig/src/families/qwen4/metal_gdn.zig
++++ b/zig/src/families/qwen4/metal_gdn.zig
+@@ -28,6 +28,8 @@ pub fn Kernels(comptime metal: type) type {
+         replay: ?metal.Pipeline = null,
+         /// A whole prompt forward in one launch a layer (state in registers across rows), then its gated norm.
+         prompt: ?[2]metal.Pipeline = null,
++        /// Batched 1-row decode across up to 32 independent streams in one launch (1 KB TG mem).
++        batch1: ?metal.Pipeline = null,
+         /// Deferred replay + tree recurrence with branch checkpoints.
+         replay_tree: ?metal.Pipeline = null,
+         keys: usize,
+@@ -54,6 +56,7 @@ pub fn Kernels(comptime metal: type) type {
+                 out.replay_tree = replayTreePipe(a, device, controlled) catch null;
+             }
+             if (control == .production) out.prompt = promptPipes(a, device, controlled, gate) catch null; // pieces serve without it
++            if (control == .production) out.batch1 = batch1Pipe(a, device, controlled, gate) catch null;
+             return out;
+         }
+         fn lastOnly(a: std.mem.Allocator, device: metal.Device, text: []const u8) !metal.Pipeline {
+@@ -115,6 +118,43 @@ pub fn Kernels(comptime metal: type) type {
+             }
+             return .{ rec, norm };
+         }
++        fn batch1Pipe(a: std.mem.Allocator, device: metal.Device, text: []const u8, gate: gdn.Gate) !metal.Pipeline {
++            const extra = @embedFile("../../../kernels/metal/qwen4/gdn_batch1.metal");
++            const gated = if (gate == .sigmoid) try a.dupe(u8, extra) else try std.mem.replaceOwned(u8, a, extra, "bfloat(y * fsig(z))", "bfloat(y * fsilu(z))");
++            defer a.free(gated);
++            const both = try std.mem.concat(a, u8, &.{ text, "\n", gated });
++            defer a.free(both);
++            const lib = try metal.Library.fromSource(device, both, metal.CompileOptions.mlx());
++            defer lib.deinit();
++            const pipe = try metal.Pipeline.init(device, lib, "qwen4_gdn_batch1", false);
++            if (pipe.maxThreads() < 1024 or pipe.simdWidth() != 32) {
++                pipe.deinit();
++                return error.Qwen4GdnThreads;
++            }
++            return pipe;
++        }
++        pub const Slot1 = extern struct { cs: u64, s: u64, cso: u64, so: u64 };
++        pub fn encodeBatch1(self: *Self, encoder: metal.ComputeEncoder, p: gdn.Params, x: View, y: View, cw: View, alog: View, dt: View, norm: View, slots: []const Slot1, res_ids: []const metal.objc.Id) !void {
++            const pipe = self.batch1 orelse return error.Qwen4GdnShape;
++            if (slots.len == 0 or slots.len > 32 or p.weight_flags & 3 != 3 or p.keys != self.keys or p.values != self.values or p.gate != self.gate) return error.Qwen4GdnShape;
++            if (encoder.deviceId() != self.device.id) return error.Qwen4GdnContext;
++            encoder.useResources(res_ids, metal.ResourceUsage.read | metal.ResourceUsage.write);
++            encoder.setPipeline(pipe);
++            encoder.setBuffer(x.buffer, x.offset, 0);
++            encoder.setBuffer(cw.buffer, cw.offset, 1);
++            encoder.setBuffer(alog.buffer, alog.offset, 2);
++            encoder.setBuffer(dt.buffer, dt.offset, 3);
++            encoder.setBuffer(norm.buffer, norm.offset, 4);
++            encoder.setBytes(std.mem.asBytes(&p.eps), 5);
++            encoder.setBuffer(y.buffer, y.offset, 6);
++            encoder.setBytes(std.mem.sliceAsBytes(slots), 7);
++            const norm_round: u32 = if (p.weight_flags & 4 == 0) 1 else 0;
++            encoder.setBytes(std.mem.asBytes(&norm_round), 8);
++            const conv_round: u32 = @intFromBool(p.weight_flags & 8 != 0);
++            encoder.setBytes(std.mem.asBytes(&conv_round), 9);
++            encoder.dispatchGroups(metal.Size.of(p.values, slots.len, 1), metal.Size.of(1024, 1, 1));
++            encoder.barrier();
++        }
+         const prompt_cols = 64; // state columns a threadgroup holds, 4 a simdgroup
+         const prompt_threads = 8 * prompt_cols;
+         /// All of a prompt forward's rows: views as `encode`'s, the conv and state outputs being the last row's frame.
+@@ -194,6 +234,7 @@ pub fn Kernels(comptime metal: type) type {
+             if (self.last) |p| p.deinit();
+             if (self.replay) |p| p.deinit();
+             if (self.prompt) |ps| for (ps) |p| p.deinit();
++            if (self.batch1) |p| p.deinit();
+             if (self.replay_tree) |p| p.deinit();
+             self.* = undefined;
+         }
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index ce6ca6b46..7b9e50da1 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -490,6 +490,37 @@ pub fn Gpu(comptime M: type) type {
+             };
+             state.resetReplay();
+         }
++        /// Batches up to 32 single-row non-replay GDN streams in one launch (32 x B groups, 1 KB TG mem).
++        pub fn deltaBatch1(g: *Self, w: Model.Linear, segments: anytype, layer: usize, x: Tensor, y: Tensor) !bool {
++            if (g.trace != null or g.gdn == null or g.gdn.?.batch1 == null or segments.len == 0 or segments.len > 32) return false;
++            var slots: [32]Gdn.Slot1 = undefined;
++            var ids: [32]M.objc.Id = undefined;
++            var n_ids: usize = 0;
++            for (segments, 0..) |seg, i| {
++                const st = seg.state;
++                if (seg.tokens.len != 1 or st.gdn_replayed or st.window == 0) return false;
++                const l = st.layout.layers[layer];
++                const cs = try st.current(l.conv);
++                const s = try st.current(l.recurrent);
++                const cso = try st.pieceSpan(0, 1, l.conv);
++                const so = try st.pieceSpan(0, 1, l.recurrent);
++                slots[i] = .{
++                    .cs = cs.buffer.gpuAddress() + cs.offset,
++                    .s = s.buffer.gpuAddress() + s.offset,
++                    .cso = cso.buffer.gpuAddress() + cso.offset,
++                    .so = so.buffer.gpuAddress() + so.offset,
++                };
++                const bid = st.buffer.id;
++                if (std.mem.indexOfScalar(M.objc.Id, ids[0..n_ids], bid) == null) {
++                    ids[n_ids] = bid;
++                    n_ids += 1;
++                }
++            }
++            const p: @import("cuda_gdn.zig").Params = .{ .rows = 1, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16) };
++            try g.gdn.?.encodeBatch1(try g.encoder(), p, try view(Gdn.View, x), try view(Gdn.View, y), raw(Gdn.View, w.conv), raw(Gdn.View, w.alog), raw(Gdn.View, w.dt), raw(Gdn.View, w.norm.buffer), slots[0..segments.len], ids[0..n_ids]);
++            try g.lap("gdn", segments.len, 0, 0);
++            return true;
++        }
+         /// Past the window, half-window pieces chain through alternating frames: each starts from the row before it.
+         pub fn delta(g: *Self, w: Model.Linear, state: anytype, layer: usize, x: Tensor, y: Tensor, _: Tensor) !void {
+             const l = state.layout.layers[layer];
+@@ -544,6 +575,13 @@ pub fn Gpu(comptime M: type) type {
+                 try g.note(layer, "linear_attn", "recurrent", recurrent, 1, recurrent.len / 4, .f32, r);
+             };
+         }
++        /// Concurrent stage-batched 1-row QSA attention across 2..16 streams.
++        pub fn indexedBatch1(g: *Self, scratch: *Scratch, w: Model.Indexed, segments: anytype, layer: usize, x: Tensor, y: Tensor) !bool {
++            try g.settle();
++            if (!try @import("metal_attention_batch.zig").encodeBatch1(M, Attention, Scratch, g, scratch, w, segments, layer, x, y)) return false;
++            try g.lap("attention", segments.len, 0, 0);
++            return true;
++        }
+         /// Wider forwards run it in pieces of `attention_rows`, each after the keys of those before it.
+         pub fn indexed(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, x: Tensor, y: Tensor) !void {
+             try g.settle();
+diff --git a/zig/src/families/qwen4/metal_hc32.zig b/zig/src/families/qwen4/metal_hc32.zig
+index 487837175..40c0eb069 100644
+--- a/zig/src/families/qwen4/metal_hc32.zig
++++ b/zig/src/families/qwen4/metal_hc32.zig
+@@ -15,7 +15,7 @@ pub const fold_rows = 2;
+ pub fn Kernels(comptime M: type) type {
+     return struct {
+         const Self = @This();
+-        pub const names = [_][:0]const u8{ "q4h_norm", "q4h_down", "q4h_mix", "q4h_writeback", "q4h_down_normed", "q4h_mix_normed", "q4h_boundary1" };
++        pub const names = [_][:0]const u8{ "q4h_norm", "q4h_down", "q4h_mix", "q4h_writeback", "q4h_down_normed", "q4h_mix_normed", "q4h_boundary1", "q4h_mix_normed_4" };
+         pipes: [names.len]M.Pipeline = undefined,
+         count: usize = 0,
+         /// q4h_boundary1's device barrier (count, generation), zeroed once; each launch leaves the count at zero.
+@@ -103,7 +103,8 @@ pub fn Kernels(comptime M: type) type {
+         }
+         /// mix with normed rebuilt from h, rinv and the norm weights: the same bits norm would have stored.
+         pub fn mixNormed(k: *const Self, e: M.ComputeEncoder, a: Args, part: anytype, uw: M.Buffer, h: anytype, w: M.Buffer, rinv: anytype, mixed: anytype, inject: anytype) void {
+-            e.setPipeline(k.pipes[5]);
++            const fast4 = a.streams == 4 and a.low == 256 and a.per == 1;
++            e.setPipeline(k.pipes[if (fast4) 7 else 5]);
+             bind(e, part, 0);
+             e.setBuffer(uw, 0, 1);
+             bind(e, h, 2);
+diff --git a/zig/src/families/qwen4/metal_hc32_verify.zig b/zig/src/families/qwen4/metal_hc32_verify.zig
+index 0d1f3d04b..8eefd9f76 100644
+--- a/zig/src/families/qwen4/metal_hc32_verify.zig
++++ b/zig/src/families/qwen4/metal_hc32_verify.zig
+@@ -6,7 +6,7 @@ const source = @embedFile("../../../kernels/metal/qwen4/hc32.metal") ++ "\n" ++
+ /// Verify-width boundaries (3..63 rows, 4 streams, 256 low-rank rows) take these 4-row kernels.
+ pub const min_rows = 3;
+ pub const max_rows = 63;
+-pub const fold_max_rows = 4;
++pub const fold_max_rows = 8;
+ pub fn takes(a: hc32.Args) bool {
+     return a.rows >= min_rows and a.rows <= max_rows and a.low == 256 and a.streams == 4 and a.inject % 4 == 0;
+ }
+@@ -41,8 +41,8 @@ pub fn Kernels(comptime M: type) type {
+             errdefer mix4_pipe.deinit();
+             const mix4_normed_pipe = try M.Pipeline.init(device, lib, "q4v_hmix4_normed", false);
+             errdefer mix4_normed_pipe.deinit();
+-            const cnt = try device.buffer(32 * 4, M.ResourceOptions.shared);
+-            @memset(cnt.contents()[0 .. 32 * 4], 0);
++            const cnt = try device.buffer(64 * 4, M.ResourceOptions.shared);
++            @memset(cnt.contents()[0 .. 64 * 4], 0);
+             return .{ .down4_pipe = down4_pipe, .down4_act_pipe = down4_act_pipe, .down4_normed_act_pipe = down4_normed_act_pipe, .act_pipe = act_pipe, .mix4_pipe = mix4_pipe, .mix4_normed_pipe = mix4_normed_pipe, .cnt = cnt };
+         }
+         pub fn deinit(k: *Self) void {
+@@ -129,7 +129,8 @@ test "verify hyper-connection kernels take 3..63 rows with 256 low-rank rows" {
+     try std.testing.expect(takes(try hc32.args(4, 4, 2048, 256, 4, 1e-6)));
+     try std.testing.expect(takesFolded(try hc32.args(3, 4, 2048, 256, 4, 1e-6)));
+     try std.testing.expect(takesFolded(try hc32.args(4, 4, 2048, 256, 4, 1e-6)));
+-    try std.testing.expect(!takesFolded(try hc32.args(5, 4, 2048, 256, 4, 1e-6)));
++    try std.testing.expect(takesFolded(try hc32.args(8, 4, 2048, 256, 4, 1e-6)));
++    try std.testing.expect(!takesFolded(try hc32.args(9, 4, 2048, 256, 4, 1e-6)));
+     try std.testing.expect(takes(try hc32.args(16, 4, 2048, 256, 4, 1e-6)));
+     try std.testing.expect(!takes(try hc32.args(64, 4, 2048, 256, 4, 1e-6)));
+ }
+diff --git a/zig/src/families/qwen4/metal_ple.zig b/zig/src/families/qwen4/metal_ple.zig
+index c82315cfe..ac9ee09a4 100644
+--- a/zig/src/families/qwen4/metal_ple.zig
++++ b/zig/src/families/qwen4/metal_ple.zig
+@@ -50,8 +50,40 @@ pub fn treeSource(a: std.mem.Allocator, c: *const cfg.Config) ![]u8 {
+         \\    tout[size_t(s) * W + c] = CIN[size_t(src) * W + c];
+         \\  }}
+         \\}}
++        \\[[kernel]] void qwen4_ple_conv_direct(
++        \\  const device bfloat16_t* TAIL [[buffer(0)]],
++        \\  const device bfloat16_t* NORMED [[buffer(1)]],
++        \\  const device float* CW [[buffer(2)]],
++        \\  const device bfloat16_t* GATED [[buffer(3)]],
++        \\  device bfloat16_t* H [[buffer(4)]],
++        \\  device bfloat16_t* TAIL_OUT [[buffer(5)]],
++        \\  constant ulong& TAIL_STRIDE_EL [[buffer(6)]],
++        \\  uint3 thread_position_in_grid [[thread_position_in_grid]]) {{
++        \\  constexpr int S = {d};
++        \\  constexpr int D = {d};
++        \\  constexpr int TAPS = {d};
++        \\  constexpr int DIL = {d};
++        \\  constexpr int W = S * D;
++        \\  constexpr int TAIL_ROWS = (TAPS - 1) * DIL;
++        \\  const int c = int(thread_position_in_grid.x), r = int(thread_position_in_grid.y);
++        \\  float y = 0.0f;
++        \\  for (int j = 0; j < TAPS; j++) {{
++        \\    const int src = r + DIL * j;
++        \\    const float xv = src < TAIL_ROWS ? float(TAIL[size_t(src) * W + c]) : float(NORMED[size_t(src - TAIL_ROWS) * W + c]);
++        \\    y = fma(CW[c * TAPS + j], xv, y);
++        \\  }}
++        \\  const float yb = float(bfloat(y));
++        \\  const float silu = float(bfloat(yb >= 0.0f ? yb / (1.0f + metal::precise::exp(-yb)) : (yb * metal::precise::exp(yb)) / (1.0f + metal::precise::exp(yb))));
++        \\  const size_t at = size_t(r) * W + c;
++        \\  H[at] = bfloat(float(H[at]) + float(bfloat(float(GATED[at]) + silu)));
++        \\  device bfloat16_t* tout = TAIL_OUT + size_t(r) * TAIL_STRIDE_EL;
++        \\  for (int s = 0; s < TAIL_ROWS; s++) {{
++        \\    const int src = r + 1 + s;
++        \\    tout[size_t(s) * W + c] = src < TAIL_ROWS ? TAIL[size_t(src) * W + c] : NORMED[size_t(src - TAIL_ROWS) * W + c];
++        \\  }}
++        \\}}
+         \\
+-    , .{ c.streams, c.hidden, c.ple_conv, c.ngram });
++    , .{ c.streams, c.hidden, c.ple_conv, c.ngram, c.streams, c.hidden, c.ple_conv, c.ngram });
+ }
+ pub fn from(a: std.mem.Allocator, c: *const cfg.Config, original: []const u8, conv: []const u8) ![]u8 {
+     try (hc.Geometry{ .hidden = c.hidden, .streams = c.streams }).validate();
+@@ -83,6 +115,7 @@ pub fn Kernels(comptime metal: type) type {
+         c: *const cfg.Config,
+         pipes: [2]metal.Pipeline = undefined,
+         conv_tree: ?metal.Pipeline = null,
++        conv_direct: ?metal.Pipeline = null,
+         count: usize = 0,
+         control: @import("ple_control_source.zig").Control = .production,
+         pub fn load(a: std.mem.Allocator, d: metal.Device, c: *const cfg.Config) !Self {
+@@ -110,6 +143,9 @@ pub fn Kernels(comptime metal: type) type {
+                 if (metal.Pipeline.init(d, lib, "qwen4_ple_conv_tree", false)) |p| {
+                     if (p.maxThreads() >= 256 and p.simdWidth() == 32) out.conv_tree = p else p.deinit();
+                 } else |_| {}
++                if (metal.Pipeline.init(d, lib, "qwen4_ple_conv_direct", false)) |p| {
++                    if (p.maxThreads() >= 256 and p.simdWidth() == 32) out.conv_direct = p else p.deinit();
++                } else |_| {}
+             }
+             return out;
+         }
+@@ -117,6 +153,7 @@ pub fn Kernels(comptime metal: type) type {
+         pub fn deinit(k: *Self) void {
+             for (k.pipes[0..k.count]) |pipe| pipe.deinit();
+             if (k.conv_tree) |p| p.deinit();
++            if (k.conv_direct) |p| p.deinit();
+             k.* = undefined;
+         }
+         pub fn encode(k: *const Self, session: anytype, rows: usize, v: [11]View, tail_stride: usize) !void {
+@@ -167,6 +204,16 @@ pub fn Kernels(comptime metal: type) type {
+             e.setBuffer(v[6].buffer, v[6].offset, 7);
+             e.dispatchGroups(metal.Size.of(c.streams, rows, 1), metal.Size.of(256, 1, 1));
+             e.barrier();
++            if (tree == null and !last_only and rows <= 16 and k.control == .production and k.conv_direct != null) {
++                e.setPipeline(k.conv_direct.?);
++                const bind = [_]View{ v[9], v[6], v[8], v[5], v[1], v[10] };
++                for (bind, 0..) |view, i| e.setBuffer(view.buffer, view.offset, i);
++                const stride_el: u64 = @intCast(tail_stride / 2);
++                e.setBytes(std.mem.asBytes(&stride_el), 6);
++                e.dispatchThreads(metal.Size.of(wide, rows, 1), metal.Size.of(256, 1, 1));
++                e.barrier();
++                return;
++            }
+             try session.copy(v[7].buffer, v[7].offset, v[9].buffer, v[9].offset, tail);
+             try session.copy(v[7].buffer, v[7].offset + tail, v[6].buffer, v[6].offset, rows * wide * 2);
+             e = try session.encoder();
+diff --git a/zig/src/families/qwen4/metal_tree_gate.zig b/zig/src/families/qwen4/metal_tree_gate.zig
+index 16bf053a4..d6e187ff2 100644
+--- a/zig/src/families/qwen4/metal_tree_gate.zig
++++ b/zig/src/families/qwen4/metal_tree_gate.zig
+@@ -281,14 +281,14 @@ fn gateAttn(comptime M: type, a: std.mem.Allocator, device: M.Device, queue: M.Q
+         for (0..base) |pos| {
+             try session.begin();
+             const vs = buildViews(x_pre, pos * pw * 2, pw * 2, qn, kn, iqn, ikn, rope_buf, kv_p, scr);
+-            _ = try k.encodeGated(&session, .{ .rows = 1, .start = pos, .capacity = cap, .eps = 1e-6 }, vs, &rope, .{ .y = mk.v(y_1, 0, y_1.length()), .round = 0 });
++            _ = try k.encodeGated(&session, .{ .rows = 1, .start = pos, .capacity = cap, .eps = 1e-6 }, vs, &rope, .{ .y = mk.v(y_1, 0, y_1.length()), .round = 0 }, false);
+             try session.submit();
+             try session.drain();
+         }
+         for (kv_t, kv_p) |dst, src| @memcpy(dst.contents()[0..dst.length()], src.contents()[0..src.length()]);
+         try session.begin();
+         const tvs = buildViews(x_tree, 0, 7 * pw * 2, qn, kn, iqn, ikn, rope_buf, kv_t, scr);
+-        const gated = try k.encodeGatedTree(&session, .{ .rows = 7, .start = base, .capacity = cap, .eps = 1e-6 }, tvs, &rope, .{ .y = mk.v(y_tree, 0, y_tree.length()), .round = 0 }, .{ .base = base, .depth = &topo.depth, .anc = &topo.anc });
++        const gated = try k.encodeGatedTree(&session, .{ .rows = 7, .start = base, .capacity = cap, .eps = 1e-6 }, tvs, &rope, .{ .y = mk.v(y_tree, 0, y_tree.length()), .round = 0 }, false, .{ .base = base, .depth = &topo.depth, .anc = &topo.anc });
+         if (!gated) return error.Qwen4TreeAttnNotGated;
+         try session.submit();
+         try session.drain();
+@@ -299,7 +299,7 @@ fn gateAttn(comptime M: type, a: std.mem.Allocator, device: M.Device, queue: M.Q
+                 const anc: usize = @intCast(topo.anc[r * 16 + d]);
+                 try session.begin();
+                 const vs = buildViews(x_tree, anc * pw * 2, pw * 2, qn, kn, iqn, ikn, rope_buf, kv_r, scr);
+-                const g1 = try k.encodeGated(&session, .{ .rows = 1, .start = base + d, .capacity = cap, .eps = 1e-6 }, vs, &rope, .{ .y = mk.v(y_1, 0, y_1.length()), .round = 0 });
++                const g1 = try k.encodeGated(&session, .{ .rows = 1, .start = base + d, .capacity = cap, .eps = 1e-6 }, vs, &rope, .{ .y = mk.v(y_1, 0, y_1.length()), .round = 0 }, false);
+                 if (!g1) return error.Qwen4TreeAttnNotGated;
+                 try session.submit();
+                 try session.drain();
+@@ -309,7 +309,7 @@ fn gateAttn(comptime M: type, a: std.mem.Allocator, device: M.Device, queue: M.Q
+                 // Reference next token after non-prefix kept path [0, 3, 4] at pos = 8.
+                 try session.begin();
+                 const rvs = buildViews(x_next, 0, pw * 2, qn, kn, iqn, ikn, rope_buf, kv_r, scr);
+-                _ = try k.encodeGated(&session, .{ .rows = 1, .start = base + 3, .capacity = cap, .eps = 1e-6 }, rvs, &rope, .{ .y = mk.v(y_1, 0, y_1.length()), .round = 0 });
++                _ = try k.encodeGated(&session, .{ .rows = 1, .start = base + 3, .capacity = cap, .eps = 1e-6 }, rvs, &rope, .{ .y = mk.v(y_1, 0, y_1.length()), .round = 0 }, false);
+                 try session.submit();
+                 try session.drain();
+                 // Compact kv_t for path [0, 3, 4] and re-pool blocks [2, 4), then run next token at pos = 8.
+@@ -324,7 +324,7 @@ fn gateAttn(comptime M: type, a: std.mem.Allocator, device: M.Device, queue: M.Q
+                 };
+                 try k.encodePool(&session, mk.v(kv_t[2], 0, idx_b), mk.v(ikn, 0, ikn.length()), mk.v(rope_buf, 0, rope_buf.length()), mk.v(kv_t[3], 0, pool_b), base / g.ratio, (base + 3) / g.ratio - base / g.ratio, 1e-6, &rope);
+                 const nvs = buildViews(x_next, 0, pw * 2, qn, kn, iqn, ikn, rope_buf, kv_t, scr);
+-                _ = try k.encodeGated(&session, .{ .rows = 1, .start = base + 3, .capacity = cap, .eps = 1e-6 }, nvs, &rope, .{ .y = mk.v(y_tree, 0, y_1.length()), .round = 0 });
++                _ = try k.encodeGated(&session, .{ .rows = 1, .start = base + 3, .capacity = cap, .eps = 1e-6 }, nvs, &rope, .{ .y = mk.v(y_tree, 0, y_1.length()), .round = 0 }, false);
+                 try session.submit();
+                 try session.drain();
+                 if (!std.mem.eql(u16, y_1.slice(u16, g.heads * 256), y_tree.slice(u16, g.heads * 256))) return error.Qwen4TreeCompactMismatch;
+diff --git a/zig/src/families/qwen4/metal_units.zig b/zig/src/families/qwen4/metal_units.zig
+index 4ec3d20a9..6da0b6caf 100644
+--- a/zig/src/families/qwen4/metal_units.zig
++++ b/zig/src/families/qwen4/metal_units.zig
+@@ -1,11 +1,12 @@
+ //! EXL3 on the M5 tensor units: fused dense projection groups and the routed layer, each matrix one descriptor.
+ const std = @import("std");
+ const core = @import("core");
++const decode = @import("metal_units_decode.zig");
+ const proj = core.exl3_projection;
+ // hc32.metal compiles under Metal's default contraction, as in its own library, not exl3_units.metal's contract(off).
+ pub const source = @embedFile("../../../kernels/metal/core/exl3_projection.metal") ++ @embedFile("../../../kernels/metal/nax.h") ++
+     @embedFile("../../../kernels/metal/qwen4/exl3_units.metal") ++ "\n" ++ @embedFile("../../../kernels/metal/qwen4/exl3_units_moe.metal") ++ "\n" ++
+-    @embedFile("../../../kernels/metal/qwen4/exl3_units_fused.metal") ++ "\n" ++ @embedFile("../../../kernels/metal/qwen4/mtp_head.metal") ++ "\n" ++
++    @embedFile("../../../kernels/metal/qwen4/exl3_units_fused.metal") ++ "\n" ++ @embedFile("../../../kernels/metal/qwen4/exl3_units_batch.metal") ++ "\n" ++ @embedFile("../../../kernels/metal/qwen4/mtp_head.metal") ++ "\n" ++
+     "\n#pragma METAL fp contract(on)\n" ++ @embedFile("../../../kernels/metal/qwen4/hc32.metal") ++ "\n" ++ @embedFile("../../../kernels/metal/qwen4/exl3_units_hc.metal");
+ 
+ pub const Args = extern struct { k: u32, mode: u32, rows: u32, blocks: u32, x_f32: u32, out_f32: u32, out_stride: u32, units: u32 };
+@@ -34,7 +35,7 @@ const counter_words = mtp_prob_offset + 16;
+ /// TF_QWEN4_FUSE when unset: every fusion but 16 (hc boundary) and 32 (boundary route), which slow one-row decode.
+ pub const fuse_default: u32 = ~@as(u32, 16 | 32);
+ /// Routed layers group their pairs by expert from this many rows a forward; fewer rows keep a unit a pair.
+-pub const group_rows = 3;
++pub const group_rows = 2;
+ /// Grouped forwards up to this many rows pick and sort in one launch (q4m_select_group).
+ pub const window_rows = 16;
+ /// Entries of a routed layer's unit list a pair: gate and up rot_in, gate, up and down products.
+@@ -43,9 +44,10 @@ pub const moe_units = 5;
+ pub fn Kernels(comptime M: type) type {
+     return struct {
+         const Self = @This();
+-        const names = [_][:0]const u8{ "q4u_rot_in", "q4u_rot_out", "q4u_mm1", "q4u_mm4", "q4u_mm8", "q4u_mm16", "q4u_f16mv", "q4m_select", "q4m_swiglu_rot", "q4m_combine", "q4u_mm1r", "q4m_group", "q4m_combine_wb", "q4t_rms", "q4t_add", "q4t_gather", "q4u_rot_out_wb", "q4m_down_glu", "q4m_select_group", "q4u_mm1r_rot", "q4u_mm1r_rot_wb", "q4m_route1", "q4m_down_comb", "q4m_down_comb_wb", "q4u_mm1r_rot_pair", "q4h_boundary_route1", "q4m_route_group", "q4m_gu_glu4", "q4m_gu_glu8", "q4m_gu_glu16", "q4u_mm4_rot", "q4u_mm4_rot_wb", "q4u_mm4_rot_pair", "q4u_mm8_rot", "q4u_mm8_rot_wb", "q4u_mm8_rot_pair", "q4u_mm16_rot", "q4u_mm16_rot_wb", "q4u_mm16_rot_pair", "q4t_argmax_prob" };
++        const names = [_][:0]const u8{ "q4u_rot_in", "q4u_rot_out", "q4u_mm1", "q4u_mm4", "q4u_mm8", "q4u_mm16", "q4u_f16mv", "q4m_select", "q4m_swiglu_rot", "q4m_combine", "q4u_mm1r", "q4m_group", "q4m_combine_wb", "q4t_rms", "q4t_add", "q4t_gather", "q4u_rot_out_wb", "q4m_down_glu", "q4m_select_group", "q4u_mm1r_rot", "q4u_mm1r_rot_wb", "q4m_route1", "q4m_down_comb", "q4m_down_comb_wb", "q4u_mm1r_rot_pair", "q4h_boundary_route1", "q4m_route_group", "q4m_gu_glu4", "q4m_gu_glu8", "q4m_gu_glu16", "q4u_mm4_rot", "q4u_mm4_rot_wb", "q4u_mm4_rot_pair", "q4u_mm8_rot", "q4u_mm8_rot_wb", "q4u_mm8_rot_pair", "q4u_mm16_rot", "q4u_mm16_rot_wb", "q4u_mm16_rot_pair", "q4t_argmax_prob", "q4u_mm1r_rot_flat", "q4u_mm1r_rot_pair_flat", "q4m_route_plain1", "q4m_gu_sel1", "q4m_down_comb_wb_s", "q4u_mm4_rot_flat", "q4u_mm4_rot_pair_flat", "q4u_mm8_rot_flat", "q4u_mm8_rot_pair_flat", "q4u_mm16_rot_flat", "q4u_mm16_rot_pair_flat" };
+         /// A kernel's pipeline index, by name.
+         fn pipe(comptime name: []const u8) usize {
++            @setEvalBranchQuota(10000);
+             for (names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
+             @compileError("no qwen4 units kernel " ++ name);
+         }
+@@ -234,8 +236,19 @@ pub fn Kernels(comptime M: type) type {
+                 e = try stage.next(e, "dense_rot_in");
+                 k.declare(e);
+             }
++            // One-row multi-matrix / pair dense (k <= 2048): 1D flat grid with zero idle threadgroups and xs[2048].
++            if (fold and kk <= 2048 and wb == null and (mats.len > 1 or pair != null) and widest / 128 <= 2048) {
++                const fp = k.pipes[if (pair != null) comptime pipe("q4u_mm1r_rot_pair_flat") else comptime pipe("q4u_mm1r_rot_flat")];
++                decode.dispatchFlatDense(e, fp, k.dense_table.?, k.counters.?, dense_counters * 4, a, job_bytes, mats, kk, x, plane, sums, out, out_stride, pair, VArgs, mm_threads);
++                return;
++            }
+             // 1..16 rows: each 128-col block's last matmul group rotates out (and writes back or runs the fp16 pair).
+             const fuse_multi = !fold and rows >= 2 and rows <= 16 and widest / 128 <= 2048 and (if (pair != null) k.fuse & 8 != 0 else k.fuse & 1 != 0);
++            if (fuse_multi and wb == null and (mats.len > 1 or pair != null)) {
++                const fp = k.pipes[if (rows <= 4) (if (pair != null) comptime pipe("q4u_mm4_rot_pair_flat") else comptime pipe("q4u_mm4_rot_flat")) else if (rows <= 8) (if (pair != null) comptime pipe("q4u_mm8_rot_pair_flat") else comptime pipe("q4u_mm8_rot_flat")) else (if (pair != null) comptime pipe("q4u_mm16_rot_pair_flat") else comptime pipe("q4u_mm16_rot_flat"))];
++                decode.dispatchFlatMulti(e, fp, k.dense_table.?, k.counters.?, dense_counters * 4, a, job_bytes, mats, kk, rows, x, plane, sums, out, out_stride, pair, VArgs, mm_threads);
++                return;
++            }
+             if (fold or fuse_multi) {
+                 const p_idx: usize = if (fold) (if (pair != null) comptime pipe("q4u_mm1r_rot_pair") else if (wb != null) comptime pipe("q4u_mm1r_rot_wb") else comptime pipe("q4u_mm1r_rot")) else if (rows <= 4) (if (pair != null) comptime pipe("q4u_mm4_rot_pair") else if (wb != null) comptime pipe("q4u_mm4_rot_wb") else comptime pipe("q4u_mm4_rot")) else if (rows <= 8) (if (pair != null) comptime pipe("q4u_mm8_rot_pair") else if (wb != null) comptime pipe("q4u_mm8_rot_wb") else comptime pipe("q4u_mm8_rot")) else (if (pair != null) comptime pipe("q4u_mm16_rot_pair") else if (wb != null) comptime pipe("q4u_mm16_rot_wb") else comptime pipe("q4u_mm16_rot"));
+                 e.setPipeline(k.pipes[p_idx]);
+@@ -379,31 +392,8 @@ pub fn Kernels(comptime M: type) type {
+         /// One row: q4h_boundary1's work (`a` its hc32 args), then the router's logits and picks into t (q4m_route1's).
+         pub fn boundaryRoute(k: *Self, e: M.ComputeEncoder, a: anytype, h: anytype, nw: M.Buffer, dw: M.Buffer, iw: ?M.Buffer, part: anytype, rinv: anytype, uw: M.Buffer, mixed: anytype, inject: anytype, router: M.Buffer, experts: usize, topk: usize, hidden: usize, inter: usize, t: Moe) bool {
+             if (k.fuse & 32 == 0 or experts > 1024 or topk > 15 or mixed.rows != 1 or mixed.width != hidden or f32of(mixed) == 0) return false;
+-            const e1 = experts + 1;
+             k.declare(e);
+-            e.setPipeline(k.pipes[comptime pipe("q4h_boundary_route1")]);
+-            bind1(e, h, 0);
+-            e.setBuffer(dw, 0, 1);
+-            e.setBuffer(iw orelse dw, 0, 2);
+-            bind1(e, part, 3);
+-            e.setValue(a, 4);
+-            e.setBuffer(nw, 0, 5);
+-            bind1(e, rinv, 6);
+-            e.setBuffer(uw, 0, 7);
+-            bind1(e, mixed, 8);
+-            bind1(e, inject, 9);
+-            e.setBuffer(k.counters.?, hc_counters * 4, 10);
+-            e.setBuffer(router, 0, 11);
+-            bind1(e, t.logits, 12);
+-            e.setValue(VArgs{ .k = @intCast(hidden), .n = @intCast(e1), .rows = 1, .x_f32 = 1, .out_f32 = 1, .out_stride = @intCast(e1), .out_col = 0 }, 13);
+-            bind1(e, t.picks, 14);
+-            bind1(e, t.weights, 15);
+-            bind1(e, t.units, 16);
+-            e.setValue(MArgs{ .experts = @intCast(experts), .topk = @intCast(topk), .pairs = @intCast(topk + 1), .e1 = @intCast(e1), .inter = @intCast(inter), .hidden = @intCast(hidden), .out_f32 = 1 }, 17);
+-            bind1(e, t.order, 18);
+-            e.setBuffer(k.counters.?, (hc_counters + 4) * 4, 19);
+-            e.dispatchGroups(.{ .width = 64 }, .{ .width = 256 });
+-            e.barrier();
++            decode.dispatchBoundaryRoute(e, k.pipes[comptime pipe("q4h_boundary_route1")], k.counters.?, hc_counters, a, h, nw, dw, iw, part, rinv, uw, mixed, inject, router, experts, topk, hidden, inter, t, VArgs, MArgs);
+             return true;
+         }
+         /// The routed layer (router, picks, experts, combine; `wb` writes back); `routed`: picks already in t.
+@@ -418,104 +408,109 @@ pub fn Kernels(comptime M: type) type {
+             const logits: Out = .{ .buffer = t.logits.buffer, .offset = t.logits.offset, .rows = rows, .width = e1, .kind = .f32 };
+             const ma: MArgs = .{ .experts = @intCast(experts), .topk = @intCast(topk), .pairs = @intCast(pairs), .e1 = @intCast(e1), .inter = @intCast(inter), .hidden = @intCast(hidden), .out_f32 = f32of(y) };
+             const grouped = rows >= group_rows;
+-            const routed1 = (rows == 1 or (!grouped and rows <= 64)) and k.fuse & 2 != 0;
++            const fast_route1 = !routed and rows == 1 and experts <= 256 and topk < 16 and hidden <= 2048 and folds(1, hidden) and k.fuse & 2 != 0;
++            const routed1 = !fast_route1 and (rows == 1 or (!grouped and rows <= 64)) and k.fuse & 2 != 0;
+             const route_multi = grouped and rows <= window_rows and experts <= 256 and topk < 16 and k.fuse & 2 != 0;
+-            if (routed) {
+-                if (rows != 1 or f32of(y) == 0) return error.Qwen4UnitsShape;
+-            } else if (routed1 or route_multi) {
+-                e.setPipeline(k.pipes[if (route_multi) comptime pipe("q4m_route_group") else comptime pipe("q4m_route1")]);
+-                bind1(e, x, 0);
+-                e.setBuffer(router, 0, 1);
+-                bind1(e, t.logits, 2);
+-                e.setValue(VArgs{ .k = @intCast(hidden), .n = @intCast(e1), .rows = @intCast(rows), .x_f32 = f32of(x), .out_f32 = 1, .out_stride = @intCast(e1), .out_col = 0 }, 3);
+-                bind1(e, t.picks, 4);
+-                bind1(e, t.weights, 5);
+-                bind1(e, t.units, 6);
+-                e.setValue(ma, 7);
+-                bind1(e, t.order, 8);
+-                e.setBuffer(k.counters.?, route_counters * 4, 9);
+-                e.dispatchGroups(.{ .width = (e1 + 7) / 8, .height = rows }, .{ .width = 256 });
+-                e.barrier();
+-                e = try stage.next(e, "moe_route");
+-                k.declare(e);
+-            } else {
+-                try k.plain(e, router, e1, hidden, x, logits, 0);
+-                e = try stage.next(e, "moe_router");
+-                k.declare(e);
+-            }
+-            const window = grouped and rows <= window_rows and experts <= 256 and topk < 16;
+-            if (routed or routed1 or route_multi) {} else {
+-                e.setPipeline(k.pipes[if (window) comptime pipe("q4m_select_group") else 7]);
+-                bind1(e, t.logits, 0);
+-                bind1(e, t.picks, 1);
+-                bind1(e, t.weights, 2);
+-                bind1(e, t.units, 3);
+-                e.setValue(ma, 4);
+-                bind1(e, t.order, 5);
+-                e.dispatchGroups(.{ .width = if (window) 1 else rows }, .{ .width = if (window) 256 else 32 });
+-                e.barrier();
+-                e = try stage.next(e, "moe_select");
+-                k.declare(e);
+-            }
+-            if (grouped and !window and !route_multi) {
+-                e.setPipeline(k.pipes[11]);
+-                bind1(e, t.picks, 0);
+-                bind1(e, t.order, 1);
+-                bind1(e, t.units, 2);
+-                e.setValue(ma, 3);
+-                e.dispatchGroups(.{ .width = 1 }, .{ .width = 1024 });
+-                e.barrier();
+-                e = try stage.next(e, "moe_group");
+-                k.declare(e);
+-            }
++            var a: Args = .{ .k = @intCast(hidden), .mode = 1, .rows = @intCast(rows), .blocks = 1, .x_f32 = f32of(x), .out_f32 = 0, .out_stride = 0, .units = @intCast(2 * pairs) };
+             const list = struct {
+                 fn at(u: T, i: usize) T {
+                     return .{ .buffer = u.buffer, .offset = u.offset + i * @sizeOf(Unit) };
+                 }
+             }.at;
+-            var a: Args = .{ .k = @intCast(hidden), .mode = 1, .rows = @intCast(rows), .blocks = 1, .x_f32 = f32of(x), .out_f32 = 0, .out_stride = 0, .units = @intCast(2 * pairs) };
+             const none: [8]u32 = @splat(0);
+-            const fold = !grouped and folds(1, hidden);
+-            if (!fold) {
+-                e.setPipeline(k.pipes[0]);
+-                bind1(e, x, 0);
+-                e.setBuffer(table, 0, 1);
+-                bind1(e, t.plane_gu, 2);
+-                e.setValue(a, 3);
+-                e.setBytes(std.mem.asBytes(&none), 4);
+-                bind1(e, if (grouped) t.units else list(t.units, 2 * pairs), 5);
+-                e.dispatchGroups(.{ .width = hidden / 128, .height = 1, .depth = 2 * pairs }, .{ .width = 32 });
+-                e.barrier();
+-                e = try stage.next(e, "moe_rot_in");
+-                k.declare(e);
+-            }
++            const use_ind = comptime @hasDecl(M.ComputeEncoder, "dispatchIndirect");
+             const width: usize = if (grouped) @min(rows, unit_rows) else 1;
+             const gu_glu = grouped and width <= 16 and inter <= 2048 and pairs * (inter / 128) <= moe_gu_words and k.fuse & 4 != 0;
+-            const use_ind = comptime @hasDecl(M.ComputeEncoder, "dispatchIndirect");
+-            if (gu_glu) {
+-                e.setPipeline(k.pipes[if (width <= 4) comptime pipe("q4m_gu_glu4") else if (width <= 8) comptime pipe("q4m_gu_glu8") else comptime pipe("q4m_gu_glu16")]);
+-                bind1(e, t.plane_gu, 0);
+-                e.setBuffer(table, 0, 1);
+-                bind1(e, t.sums_gu, 2);
+-                bind1(e, t.plane_d, 3);
+-                e.setValue(a, 4);
+-                e.setValue(ma, 5);
+-                bind1(e, list(t.units, 2 * pairs), 6);
+-                e.setBuffer(k.counters.?, moe_gu_counters * 4, 7);
+-                if (use_ind and route_multi) e.dispatchIndirect(k.counters.?, (route_counters + 16) * 4, .{ .width = mm_threads }) else e.dispatchGroups(.{ .width = inter / 32, .height = pairs, .depth = 2 }, .{ .width = mm_threads });
++            if (fast_route1) {
++                e = try decode.dispatchMoeRouteGu1(e, stage, k.pipes[comptime pipe("q4m_route_plain1")], k.pipes[comptime pipe("q4m_gu_sel1")], table, router, e1, hidden, inter, pairs, x, t, a, ma, VArgs, Self.declare, k);
+             } else {
+-                e.setPipeline(k.pipes[if (fold) 10 else mm(width)]);
+-                if (fold) bind1(e, x, 0) else bind1(e, t.plane_gu, 0);
+-                e.setBuffer(table, 0, 1);
+-                bind1(e, t.sums_gu, 2);
+-                e.setValue(a, 3);
+-                e.setBytes(std.mem.asBytes(&none), 4);
+-                bind1(e, list(t.units, 2 * pairs), 5);
+-                e.dispatchGroups(.{ .width = inter / 32, .height = 2 * pairs }, .{ .width = 256 });
++                if (routed) {
++                    if (rows != 1 or f32of(y) == 0) return error.Qwen4UnitsShape;
++                } else if (routed1 or route_multi) {
++                    e.setPipeline(k.pipes[if (route_multi) comptime pipe("q4m_route_group") else comptime pipe("q4m_route1")]);
++                    bind1(e, x, 0);
++                    e.setBuffer(router, 0, 1);
++                    bind1(e, t.logits, 2);
++                    e.setValue(VArgs{ .k = @intCast(hidden), .n = @intCast(e1), .rows = @intCast(rows), .x_f32 = f32of(x), .out_f32 = 1, .out_stride = @intCast(e1), .out_col = 0 }, 3);
++                    bind1(e, t.picks, 4);
++                    bind1(e, t.weights, 5);
++                    bind1(e, t.units, 6);
++                    e.setValue(ma, 7);
++                    bind1(e, t.order, 8);
++                    e.setBuffer(k.counters.?, route_counters * 4, 9);
++                    e.dispatchGroups(.{ .width = (e1 + 7) / 8, .height = rows }, .{ .width = 256 });
++                    e.barrier();
++                    e = try stage.next(e, "moe_route");
++                    k.declare(e);
++                } else {
++                    try k.plain(e, router, e1, hidden, x, logits, 0);
++                    e = try stage.next(e, "moe_router");
++                    k.declare(e);
++                }
++                const window = grouped and rows <= window_rows and experts <= 256 and topk < 16;
++                if (routed or routed1 or route_multi) {} else {
++                    e.setPipeline(k.pipes[if (window) comptime pipe("q4m_select_group") else 7]);
++                    bind1(e, t.logits, 0);
++                    bind1(e, t.picks, 1);
++                    bind1(e, t.weights, 2);
++                    bind1(e, t.units, 3);
++                    e.setValue(ma, 4);
++                    bind1(e, t.order, 5);
++                    e.dispatchGroups(.{ .width = if (window) 1 else rows }, .{ .width = if (window) 256 else 32 });
++                    e.barrier();
++                    e = try stage.next(e, "moe_select");
++                    k.declare(e);
++                }
++                if (grouped and !window and !route_multi) {
++                    e.setPipeline(k.pipes[11]);
++                    bind1(e, t.picks, 0);
++                    bind1(e, t.order, 1);
++                    bind1(e, t.units, 2);
++                    e.setValue(ma, 3);
++                    e.dispatchGroups(.{ .width = 1 }, .{ .width = 1024 });
++                    e.barrier();
++                    e = try stage.next(e, "moe_group");
++                    k.declare(e);
++                }
++                const fold = !grouped and folds(1, hidden);
++                if (!fold) {
++                    e.setPipeline(k.pipes[0]);
++                    bind1(e, x, 0);
++                    e.setBuffer(table, 0, 1);
++                    bind1(e, t.plane_gu, 2);
++                    e.setValue(a, 3);
++                    e.setBytes(std.mem.asBytes(&none), 4);
++                    bind1(e, if (grouped) t.units else list(t.units, 2 * pairs), 5);
++                    e.dispatchGroups(.{ .width = hidden / 128, .height = 1, .depth = 2 * pairs }, .{ .width = 32 });
++                    e.barrier();
++                    e = try stage.next(e, "moe_rot_in");
++                    k.declare(e);
++                }
++                if (gu_glu) {
++                    e.setPipeline(k.pipes[if (width <= 4) comptime pipe("q4m_gu_glu4") else if (width <= 8) comptime pipe("q4m_gu_glu8") else comptime pipe("q4m_gu_glu16")]);
++                    bind1(e, t.plane_gu, 0);
++                    e.setBuffer(table, 0, 1);
++                    bind1(e, t.sums_gu, 2);
++                    bind1(e, t.plane_d, 3);
++                    e.setValue(a, 4);
++                    e.setValue(ma, 5);
++                    bind1(e, list(t.units, 2 * pairs), 6);
++                    e.setBuffer(k.counters.?, moe_gu_counters * 4, 7);
++                    if (use_ind and route_multi) e.dispatchIndirect(k.counters.?, (route_counters + 16) * 4, .{ .width = mm_threads }) else e.dispatchGroups(.{ .width = inter / 32, .height = pairs, .depth = 2 }, .{ .width = mm_threads });
++                } else {
++                    e.setPipeline(k.pipes[if (fold) 10 else mm(width)]);
++                    if (fold) bind1(e, x, 0) else bind1(e, t.plane_gu, 0);
++                    e.setBuffer(table, 0, 1);
++                    bind1(e, t.sums_gu, 2);
++                    e.setValue(a, 3);
++                    e.setBytes(std.mem.asBytes(&none), 4);
++                    bind1(e, list(t.units, 2 * pairs), 5);
++                    e.dispatchGroups(.{ .width = inter / 32, .height = 2 * pairs }, .{ .width = 256 });
++                }
++                e.barrier();
++                e = try stage.next(e, "moe_gate_up");
++                k.declare(e);
+             }
+-            e.barrier();
+-            e = try stage.next(e, "moe_gate_up");
+-            k.declare(e);
+             a.k = @intCast(inter);
+             a.units = @intCast(pairs);
+             if (grouped or inter > 2048) {
+@@ -538,9 +533,10 @@ pub fn Kernels(comptime M: type) type {
+                 bind1(e, t.sums_d, 2);
+                 e.setValue(a, 3);
+                 e.setBytes(std.mem.asBytes(&none), 4);
+-            } else if (rows == 1 and hidden / 128 <= 64 and k.fuse & 4 != 0) {
+-                // One row: the down product's last group of each block combines it (q4m_down_comb), no combine launch.
+-                e.setPipeline(k.pipes[if (wb != null) comptime pipe("q4m_down_comb_wb") else comptime pipe("q4m_down_comb")]);
++            } else if (rows * (hidden / 128) <= 64 and k.fuse & 4 != 0) {
++                // 1..2 rows: the down product's last group of each block combines its row (q4m_down_comb), no combine launch.
++                const down_pipe = if (wb != null) (if (rows == 1 and inter <= 512 and topk <= 8) comptime pipe("q4m_down_comb_wb_s") else comptime pipe("q4m_down_comb_wb")) else comptime pipe("q4m_down_comb");
++                e.setPipeline(k.pipes[down_pipe]);
+                 bind1(e, t.sums_gu, 0);
+                 e.setBuffer(table, 0, 1);
+                 bind1(e, t.sums_d, 2);
+diff --git a/zig/src/families/qwen4/metal_units_decode.zig b/zig/src/families/qwen4/metal_units_decode.zig
+new file mode 100644
+index 000000000..9cbc8961a
+--- /dev/null
++++ b/zig/src/families/qwen4/metal_units_decode.zig
+@@ -0,0 +1,245 @@
++//! One-row decode dispatch helpers for Metal EXL3 tensor-unit kernels (keeps metal_units.zig under 600 lines).
++const std = @import("std");
++
++pub const FlatArgs = extern struct {
++    u_off: [5]u32,
++    total_dense: u32,
++    pair_tgs: u32,
++    pad: u32 = 0,
++};
++
++fn bind1(e: anytype, t: anytype, i: usize) void {
++    e.setBuffer(t.buffer, t.offset, i);
++}
++
++fn f32of(t: anytype) u32 {
++    return @intFromBool(t.kind == .f32);
++}
++
++/// Dispatches a 1D packed grid over one-row dense units (k <= 2048) with zero idle threadgroups.
++pub fn dispatchFlatDense(
++    e: anytype,
++    pipeline: anytype,
++    dense_table: anytype,
++    counters: anytype,
++    counter_offset: usize,
++    a: anytype,
++    job_bytes: []const u8,
++    mats: anytype,
++    kk: usize,
++    x: anytype,
++    plane: anytype,
++    sums: anytype,
++    out: anytype,
++    out_stride: usize,
++    pair: anytype,
++    comptime VArgs: type,
++    comptime mm_threads: usize,
++) void {
++    var fa: FlatArgs = .{ .u_off = @splat(0), .total_dense = 0, .pair_tgs = 0 };
++    var acc: u32 = 0;
++    for (mats, 0..) |m, i| {
++        fa.u_off[i] = acc;
++        acc += @intCast(m.n / 32);
++    }
++    fa.u_off[mats.len] = acc;
++    fa.total_dense = acc;
++    e.setPipeline(pipeline);
++    bind1(e, x, 0);
++    e.setBuffer(dense_table, 0, 1);
++    bind1(e, sums, 2);
++    e.setValue(a, 3);
++    e.setBytes(job_bytes, 4);
++    bind1(e, plane, 5);
++    bind1(e, out, 6);
++    e.setBuffer(counters, counter_offset, 7);
++    if (pair) |p| {
++        fa.pair_tgs = @intCast((p.n + p.n2 + mm_threads / 32 - 1) / (mm_threads / 32));
++        e.setBuffer(p.w, 0, 8);
++        e.setBuffer(p.w2, 0, 9);
++        e.setValue(VArgs{
++            .k = @intCast(kk),
++            .n = @intCast(p.n + p.n2),
++            .rows = 1,
++            .x_f32 = f32of(x),
++            .out_f32 = f32of(out),
++            .out_stride = @intCast(out_stride),
++            .out_col = @intCast(p.col),
++            .split = @intCast(p.n),
++        }, 10);
++        e.setValue(fa, 11);
++    } else {
++        e.setValue(fa, 8);
++    }
++    e.dispatchGroups(.{ .width = fa.total_dense + fa.pair_tgs }, .{ .width = mm_threads });
++    e.barrier();
++}
++
++/// Dispatches a 1D packed grid over multi-row (2..16) dense units with zero idle threadgroups.
++pub fn dispatchFlatMulti(
++    e: anytype,
++    pipeline: anytype,
++    dense_table: anytype,
++    counters: anytype,
++    counter_offset: usize,
++    a: anytype,
++    job_bytes: []const u8,
++    mats: anytype,
++    kk: usize,
++    rows: usize,
++    x: anytype,
++    plane: anytype,
++    sums: anytype,
++    out: anytype,
++    out_stride: usize,
++    pair: anytype,
++    comptime VArgs: type,
++    comptime mm_threads: usize,
++) void {
++    var fa: FlatArgs = .{ .u_off = @splat(0), .total_dense = 0, .pair_tgs = 0 };
++    var acc: u32 = 0;
++    for (mats, 0..) |m, i| {
++        fa.u_off[i] = acc;
++        acc += @intCast(m.n / 32);
++    }
++    fa.u_off[mats.len] = acc;
++    fa.total_dense = acc;
++    e.setPipeline(pipeline);
++    bind1(e, plane, 0);
++    e.setBuffer(dense_table, 0, 1);
++    bind1(e, sums, 2);
++    e.setValue(a, 3);
++    e.setBytes(job_bytes, 4);
++    bind1(e, plane, 5);
++    bind1(e, out, 6);
++    e.setBuffer(counters, counter_offset, 7);
++    if (pair) |p| {
++        const cols_tg = (p.n + p.n2 + mm_threads / 32 - 1) / (mm_threads / 32);
++        fa.pair_tgs = @intCast(rows * cols_tg);
++        e.setBuffer(p.w, 0, 8);
++        e.setBuffer(p.w2, 0, 9);
++        e.setValue(VArgs{
++            .k = @intCast(kk),
++            .n = @intCast(p.n + p.n2),
++            .rows = @intCast(rows),
++            .x_f32 = f32of(x),
++            .out_f32 = f32of(out),
++            .out_stride = @intCast(out_stride),
++            .out_col = @intCast(p.col),
++            .split = @intCast(p.n),
++        }, 10);
++        bind1(e, x, 11);
++        e.setValue(fa, 12);
++    } else {
++        e.setValue(fa, 8);
++    }
++    e.dispatchGroups(.{ .width = fa.total_dense + fa.pair_tgs }, .{ .width = mm_threads });
++    e.barrier();
++}
++
++/// Dispatches fused one-row HC boundary + router (q4h_boundary_route1).
++pub fn dispatchBoundaryRoute(
++    e: anytype,
++    pipeline: anytype,
++    counters: anytype,
++    hc_counters: usize,
++    a: anytype,
++    h: anytype,
++    nw: anytype,
++    dw: anytype,
++    iw: anytype,
++    part: anytype,
++    rinv: anytype,
++    uw: anytype,
++    mixed: anytype,
++    inject: anytype,
++    router: anytype,
++    experts: usize,
++    topk: usize,
++    hidden: usize,
++    inter: usize,
++    t: anytype,
++    comptime VArgs: type,
++    comptime MArgs: type,
++) void {
++    const e1 = experts + 1;
++    e.setPipeline(pipeline);
++    bind1(e, h, 0);
++    e.setBuffer(dw, 0, 1);
++    e.setBuffer(iw orelse dw, 0, 2);
++    bind1(e, part, 3);
++    e.setValue(a, 4);
++    e.setBuffer(nw, 0, 5);
++    bind1(e, rinv, 6);
++    e.setBuffer(uw, 0, 7);
++    bind1(e, mixed, 8);
++    bind1(e, inject, 9);
++    e.setBuffer(counters, hc_counters * 4, 10);
++    e.setBuffer(router, 0, 11);
++    bind1(e, t.logits, 12);
++    e.setValue(VArgs{ .k = @intCast(hidden), .n = @intCast(e1), .rows = 1, .x_f32 = 1, .out_f32 = 1, .out_stride = @intCast(e1), .out_col = 0 }, 13);
++    bind1(e, t.picks, 14);
++    bind1(e, t.weights, 15);
++    bind1(e, t.units, 16);
++    e.setValue(MArgs{ .experts = @intCast(experts), .topk = @intCast(topk), .pairs = @intCast(topk + 1), .e1 = @intCast(e1), .inter = @intCast(inter), .hidden = @intCast(hidden), .out_f32 = 1 }, 17);
++    bind1(e, t.order, 18);
++    e.setBuffer(counters, (hc_counters + 4) * 4, 19);
++    e.dispatchGroups(.{ .width = 64 }, .{ .width = 256 });
++    e.barrier();
++}
++
++/// Dispatches non-coherent 1-sg/row router + oMLX-style fused top-k gate+up for one-row decode.
++pub fn dispatchMoeRouteGu1(
++    e0: anytype,
++    stage: anytype,
++    route_pipe: anytype,
++    gu_pipe: anytype,
++    table: anytype,
++    router: anytype,
++    e1: usize,
++    hidden: usize,
++    inter: usize,
++    pairs: usize,
++    x: anytype,
++    t: anytype,
++    a: anytype,
++    ma: anytype,
++    comptime VArgs: type,
++    declare_fn: anytype,
++    k: anytype,
++) !@TypeOf(e0) {
++    var e = e0;
++    e.setPipeline(route_pipe);
++    bind1(e, x, 0);
++    e.setBuffer(router, 0, 1);
++    bind1(e, t.logits, 2);
++    e.setValue(VArgs{
++        .k = @intCast(hidden),
++        .n = @intCast(e1),
++        .rows = 1,
++        .x_f32 = f32of(x),
++        .out_f32 = 1,
++        .out_stride = @intCast(e1),
++        .out_col = 0,
++    }, 3);
++    e.dispatchGroups(.{ .width = e1, .height = 1 }, .{ .width = 32 });
++    e.barrier();
++    e = try stage.next(e, "moe_route");
++    declare_fn(k, e);
++    e.setPipeline(gu_pipe);
++    bind1(e, x, 0);
++    e.setBuffer(table, 0, 1);
++    bind1(e, t.sums_gu, 2);
++    e.setValue(a, 3);
++    bind1(e, t.logits, 4);
++    bind1(e, t.picks, 5);
++    bind1(e, t.weights, 6);
++    bind1(e, t.units, 7);
++    e.setValue(ma, 8);
++    bind1(e, t.order, 9);
++    e.dispatchGroups(.{ .width = inter / 32, .height = 2 * pairs }, .{ .width = 256 });
++    e.barrier();
++    e = try stage.next(e, "moe_gate_up");
++    declare_fn(k, e);
++    return e;
++}
+diff --git a/zig/src/families/qwen4/mtp.zig b/zig/src/families/qwen4/mtp.zig
+index bba7efb11..283ab90f2 100644
+--- a/zig/src/families/qwen4/mtp.zig
++++ b/zig/src/families/qwen4/mtp.zig
+@@ -113,11 +113,12 @@ pub fn runLogits(o: anytype, head: anytype, hidden: anytype, tokens: anytype, lo
+     head.base_pos = head.pos;
+     const attention = try o.hyper(layer, .attention, h, c.eps, true);
+     _ = try o.indexedWriteback(layer, head, attention.mixed, h, attention.injection.?);
+-    const mlp = try o.hyper(layer, .mlp, h, c.eps, true);
+-    _ = try o.routedWriteback(layer, mlp.mixed, h, mlp.injection.?);
+     head.pos += rows;
+     const from = logits_from orelse return .{ .logits = null, .streams = h };
+-    const out = try o.hyper(layer, .readout, try h.subRows(from, rows - from), c.eps, false);
++    const h_out = try h.subRows(from, rows - from);
++    const mlp = try o.hyper(layer, .mlp, h_out, c.eps, true);
++    _ = try o.routedWriteback(layer, mlp.mixed, h_out, mlp.injection.?);
++    const out = try o.hyper(layer, .readout, h_out, c.eps, false);
+     return .{ .logits = if (m.draft_head) |d| try o.draftHead(d, out.mixed) else try o.head(out.mixed), .streams = h };
+ }
+ 
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index 1230bb876..a0e8a3518 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -302,6 +302,8 @@ pub const valid = [_]Case{
+     .{ .name = "TF_QWEN4_INT8_DENSE", .raw = "1", .n = 1 },
+     .{ .name = "TF_QWEN4_OP_TIME", .raw = "3", .n = 3 },
+     .{ .name = "TF_QWEN4_FUSE", .raw = "5", .n = 5 },
++    .{ .name = "TF_QWEN4_MTP_TREE", .raw = "0", .n = 0 },
++    .{ .name = "TF_QWEN4_MTP_TREE", .raw = "1", .n = 1 },
+     .{ .name = "TF_QWEN4_MTP_PROBE", .raw = "/tmp/qwen4 mtp rows", .n = 0 },
+     .{ .name = "TF_NCCL_LIB", .raw = "/fixture/nccl/libnccl.so.2", .n = 0 },
+     .{ .name = "TF_Q35_DFLASH_TRACE", .raw = "/fixture/dflash/trace.jsonl", .n = 0 },

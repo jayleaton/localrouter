@@ -24,6 +24,7 @@ test {
     _ = @import("router.zig");
     _ = @import("speech.zig");
     _ = @import("chat.zig");
+    _ = @import("subframe.zig");
     _ = @import("responses.zig");
     _ = @import("decide.zig");
     _ = @import("jarvis.zig");

@@ -69,6 +69,29 @@
   `POST /v1/tools/idol-native/settings`. `pins.json` adds the timm `dinov3/config.json`
   that the native loader reads. The Mac install keeps the PyTorch worker until a TensorFold release ships
   `tf-idol-generate`.
+- Idol native promoted: `idol-native` is the Mac's `image_to_3d` default in `config.example.json` (the PyTorch
+  `idol` stays as the disabled fallback). The worker's `preprocess: native` passes the raw picture to
+  `tf-idol-generate` (`--mode`), which runs BiRefNet background removal and the crop on Metal, so the worker imports
+  no torch and holds no model weights: load 0.03 s and 13 MB resident against 2.14 s and 2.77 GB; peak footprint
+  2.78–2.98 GB against 6.49–7.13 GB (2.78 GB at 32,768, 2.79 GB at 262,144 avocado, 2.98 GB at 262,144 real photo,
+  2.83 GB at 1,048,576); 30.6 / 30.7 / 32.7 s an asset at 32,768 / 262,144 / 1,048,576 (cold-start total 30.6 s
+  against 32.4 s), with cancel settling in
+  0.04 s. It books 0.25 + 3 GiB instead of 3 + 4.5 GiB. `tools/asset3d/idol/patches/0001-birefnet-alpha-bilinear-fma.patch`
+  makes the native alpha bilinear use fma as torch MPS does, so the `tf-idol-birefnet` alpha and picture gates pass
+  on both the square avocado and the 600 x 400 coffee photo (4 pixels differ by at most 1 against the SDK). The
+  `preprocess: pytorch` path remains for warm-job throughput (30.2 s, 7.13 GB peak).
+- Qwen-Image 2.1 Turbo on the Mac: MLX-Serve 26.12.6 (was 26.10.3), pinned by sha256 `0fc4cddd…5fdf` and source
+  `a00efdb9`, with the 4-bit pack and `--w8a8` off. On the M5 Ultra it is faster on edits (edit1 10.02 vs 10.81 s,
+  edit2 12.63 vs 13.63 s, edit5 22.21 vs 23.35 s, mask 10.13 vs 10.86 s), the same on 1024² text to image (8.33 vs
+  8.32 s), lower in memory (resident 9.87 vs 9.97 GB, load footprint 11.30 vs 12.09 GB, t2i peak 18.05 vs 18.15 GB),
+  and faster to load (cold 1.97 vs 2.06 s, warm 1.10 vs 1.24 s). `--w8a8` on is a throughput option: 4.73 s t2i
+  (1.76x), 8.45 / 10.38 / 19.47 s edits, mask 8.21 s, at +3 GB resident and +3.5 GB peak (12.93 GB resident, 21.50 GB
+  t2i peak, 30.83 GB edit5 peak); the Mac profile keeps it off so the 4-bit pack fits beside the warm set. The mask
+  keeps every opaque pixel exactly, and the 26.12.6 images agree closely with 26.10.3 (PSNR 37.95 dB t2i, 45.44 dB
+  edit1, 37.81 dB edit2, 20.96 dB edit5, 48.17 dB mask). `baseline.py` now defaults to the 4-bit pack and measures
+  the worker + server physical footprint and `/props`; `fetch.sh` accepts the `(fast)` version suffix. Native
+  TensorFold Metal `tf-qwen-image` is the denoiser only (no Qwen3-VL prompt encoder, VAE decoder/encoder or edit
+  path), so MLX-Serve stays the Mac engine.
 - `/voice`'s 3D view shows a perspective camera more than 20 bounds-radii away as an orthographic one with the same
   frame. Idol can predict a camera 130 units off at half a degree, and the splats' depth order banded across the
   model.

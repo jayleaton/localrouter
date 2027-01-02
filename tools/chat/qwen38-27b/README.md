@@ -81,3 +81,36 @@ python3 -I tools/chat/qwen38-27b/bench_macos.py serve --config ~/.local/share/lo
 python3 -I tools/chat/qwen38-27b/bench_macos.py daemon --bin zig-out/bin/localrouter \
   --config ~/.local/share/localrouter/chat/config.json --out /tmp/qwen-mac-daemon
 ```
+
+## SubFrame Metal Zig core (macOS)
+
+The same checkpoint and drafter on a standalone SubFrame Metal Zig core
+(`tools/chat/qwen38-27b/subframe/`): TensorFold's native MLX 4-bit GDN + attention
+kernels and DFlash2 runtime behind the SubFrame C11 Model Core ABI, served by
+`subframe serve` through LocalRouter's `openai_server` engine. The core runs
+DFlash2 tree verification as native MTP (`SF_STEP_DECODE | SF_STEP_FLAG_USE_MTP`)
+and keeps the KV/recurrent prefix cache behind `slot_clone_cow` and
+`slot_commit_batch`.
+
+| File | Does |
+| --- | --- |
+| `subframe/src/core.zig` | Zig 0.17 Metal core: ABI vtable, slot lifecycle, hybrid GDN/KV state, DFlash2 MTP, prefix-cache clone/commit, top-K logits |
+| `subframe/build_subframe.zig`, `subframe/build.sh` | Builds `libqwen38_27b_subframe.dylib` against a TensorFold checkout (Zig 0.17.0) |
+| `subframe/subframe.toml.in`, `subframe/setup-macos.sh` | Writes `subframe.toml` and the think-off model view for this Mac's core, checkpoint and drafter paths |
+| `subframe/chat_template.jinja` | Qwen3.8-27B chat template with thinking off by default |
+| `subframe/hardware/m5-ultra-96gb.toml` | Measured M5 Ultra hardware profile with roofline receipt |
+| `subframe/smoke.sh` | Boots `subframe serve` and checks one short completion |
+| `subframe/GAP.md` | Baseline, roofline gap, candidate results and hill-climb log |
+| `subframe/README.md` | Pinned inputs, build/serve commands, verification receipts and credits |
+| `config.subframe.macos.example.json` | LocalRouter tool config running `subframe serve --manifest subframe.toml` as the `qwen3.8-27b` server |
+
+```sh
+tools/chat/qwen38-27b/subframe/build.sh /path/to/TensorFold /path/to/out
+tools/chat/qwen38-27b/subframe/setup-macos.sh --core /path/to/out/libqwen38_27b_subframe.dylib \
+  --model ~/.cache/huggingface/hub/models--TensorFold--Qwen3.8-27B-MLX-4bit/snapshots/22d8d538154e0e5b6f8dcb1fcc74a60a0798104c \
+  --drafter ~/.cache/huggingface/hub/models--z-lab--Qwen3.8-27B-DFlash2/snapshots/50307d4c4cde6860d4eee73e2547cd786fe8e8a4
+subframe serve --manifest tools/chat/qwen38-27b/subframe/subframe.toml
+```
+
+Measured receipts and the before/after comparison are in
+`tools/chat/qwen38-27b/subframe/receipts/` and `tools/chat/qwen38-27b/subframe/GAP.md`.

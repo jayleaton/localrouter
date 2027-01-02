@@ -158,3 +158,18 @@ python3 -I tools/decide/knowline/macos/bench.py compare REF.json /tmp/bf16.json
 # a Spark reference for the same corpus, from its running server:
 python3 -I tools/decide/knowline/macos/bench.py run /tmp/spark.json --url http://127.0.0.1:PORT --model knowline-4b
 ```
+
+### SubFrame Metal Zig core (served)
+
+The Mac tool now runs the native SubFrame Metal Zig core in [`macos/subframe/`](macos/subframe/README.md) through
+`macos/subframe/serve_systemone.py`, with the authors' unchanged front end (SHA-256 verified) and the same
+`/v1/systemone` shape. The MLX bf16 numbers above remain the reference baseline.
+
+- **ABI:** `subframe check-abi` passes (vtable, probe_caps, create/load, describe/capabilities, slot lifecycle,
+  prefill/decode/verify, step geometry, unknown flags, commit atomicity, logits_topk).
+- **Corpus parity vs MLX bf16:** 54/54 same top answer; max |Δp| median 0.0001 / p90 0.0013 / max 0.0200;
+  KL mean 0.00008 / max 0.00112; expected answers right 52/53 (same as MLX); deterministic.
+- **Performance (M5 Ultra, 96 GiB, macOS 27.3.1):** warm request median **71.2 ms**, p90 **77 ms**, max **545 ms**
+  (long-twice, 4,638 tokens); loaded **9.10 GiB**, peak **9.20 GiB**. Meets <137 ms/decision and <10 GiB; the
+  remaining ~10–13% gap to MLX on long prompts is the sequential GDN recurrence.
+- **Booking:** `resident_bytes` 10,151,058,272 B (peak 9.20 GiB + 256 MiB), updated in `macos/config.example.json`.

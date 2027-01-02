@@ -113,6 +113,7 @@ test {
     _ = @import("topology.zig");
     _ = @import("api/node.zig");
     _ = @import("engines/openai_server.zig");
+    _ = @import("engines/subframe.zig");
     _ = @import("media/audio.zig");
     _ = @import("media/voiceprep.zig");
     _ = @import("voices.zig");

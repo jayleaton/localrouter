@@ -1,0 +1,16 @@
+[
+ {
+  "prompt": "What is the capital of France?",
+  "wall_s": 0.82,
+  "completion_tokens": 19,
+  "decode_tps": 23.1,
+  "text": " A) London B) Berlin C) Paris D) Madrid\n\nAnswer: C) Paris"
+ },
+ {
+  "prompt": "Write a short Python function to add two numbers.",
+  "wall_s": 1.08,
+  "completion_tokens": 38,
+  "decode_tps": 35.03,
+  "text": " The function should take two arguments and return their sum. The function should be named `add_numbers`.\n```python\ndef "
+ }
+]

@@ -1,0 +1,40 @@
+[
+ {
+  "gate": "cache_parity",
+  "passed": true,
+  "line": "resumed == fresh (bddb069a1aa8, cached 274 tokens)",
+  "skipped": false,
+  "seconds": 2.641515207942575,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "image_prefix_cache",
+  "passed": true,
+  "line": "mode=text_only_fail_closed, img_cached=None, post_text_cached=5683 (12.07s)",
+  "skipped": false,
+  "seconds": 12.07428154104855,
+  "rows": [],
+  "metrics": {
+   "mode": "text_only_fail_closed",
+   "vision_supported": false,
+   "img_cached_tokens": null,
+   "post_text_cached_tokens": 5683
+  }
+ },
+ {
+  "gate": "cold_warm",
+  "passed": true,
+  "line": "cold_ttft=5.1886s warm_ttft=0.3572s speedup=14.526x warm_cached=3665 warm_decode=36.25 tok/s",
+  "skipped": false,
+  "seconds": 8.539444124908186,
+  "rows": [],
+  "metrics": {
+   "cold_ttft_s": 5.1886,
+   "warm_ttft_s": 0.3572,
+   "ttft_speedup_x": 14.526,
+   "warm_cached_tokens": 3665,
+   "warm_decode_tps": 36.25
+  }
+ }
+]

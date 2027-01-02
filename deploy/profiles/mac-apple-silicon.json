@@ -17,10 +17,27 @@
   "STEPS": "bash $REPO/tools/install/steps.sh",
   "IMAGE_ROOT": "$J/image-mac",
   "CHAT_ROOT": "$J/chat",
+  "HF_HUB": "${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}",
   "INKLING_ROOT": "$J/inkling2-mini",
+  "INKLING_MODEL": "$HOME/models/hf/Inkling-2-Mini",
+  "INKLING_CORE": "$J/inkling2-mini/engine/zig-out/lib/libinkling2_core.dylib",
+  "INKLING_DRAFTER_DIR": "${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}/models--incoai--Inkling-2-Mini-DFlash2/snapshots/$(jq -r .drafter.revision $REPO/tools/chat/inkling2-mini/pins.json)",
+  "SUBFRAME_BIN": "$(command -v subframe || echo \"$HOME/subframe-localrouter/subframe/target/release/subframe\")",
+  "QWEN38_SUBFRAME_DIR": "$J/chat/subframe",
+  "QWEN38_CORE": "$J/chat/subframe/libqwen38_27b_subframe.dylib",
+  "QWEN38_MANIFEST": "$J/chat/subframe/subframe.toml",
+  "QWEN38_TF_SRC": "$J/chat/tensorfold-1.1.4-src",
+  "QWEN4_MODEL": "$HOME/models/Qwen4-35B-A3B-EXL3",
+  "QWEN4_DRAFTER": "$HOME/models/Qwen4-35B-A3B-Dflash2",
+  "QWEN4_CORE": "$J/qwen4-35b/libqwen4_35b_a3b_metal.dylib",
+  "QWEN4_MANIFEST": "$J/qwen4-35b/subframe.toml",
+  "QWEN4_TF_SRC": "$J/qwen4-35b/tensorfold-rc13",
+  "IDOL_NATIVE_BIN": "$J/engines/tf-idol-generate/tf-idol-generate",
+  "IDOL_TF_SRC": "$J/engines/tensorfold-idol-src",
+  "KNOWLINE_CORE": "$J/decide-subframe/libknowline_core.dylib",
   "DRAMA_ROOT": "$J/qualify-drama3/root",
   "DRAMA_MARKER": "$J/qualify-drama3/drama3-macos-qualification.json",
-  "DRAMA_RESIDENT": "30870077440",
+  "DRAMA_RESIDENT": "31406948352",
   "DRAMA_PORT": "$((PORT + 10603))",
   "QWEN4_ROOT": "$J/qwen4-35b"
  },
@@ -123,7 +140,7 @@
    "download_bytes": 1876250000,
    "disk_bytes": 2800000000,
    "memory_bytes": 3489660928,
-   "working_bytes": 1342177280,
+   "working_bytes": 805306368,
    "steps": [
     {
      "id": "venv",
@@ -160,7 +177,7 @@
    "key": "decide",
    "id": "knowline-4b",
    "warm": false,
-   "title": "KnowLine-4B Gen5.5 typed decisions (/v1/systemone, MCP decide): the authors' front end on MLX, bf16",
+   "title": "KnowLine-4B Gen5.5 typed decisions (/v1/systemone, MCP decide): the authors' front end on the SubFrame Metal Zig core, bf16",
    "licence": {
     "name": "Apache-2.0",
     "url": "https://huggingface.co/PelaAI/KnowLine-4B-Gen5.5"
@@ -168,7 +185,7 @@
    "pins": "tools/decide/knowline/macos/pins-macos.json",
    "download_bytes": 9342902390,
    "disk_bytes": 10000000000,
-   "memory_bytes": 10724056240,
+   "memory_bytes": 10151058272,
    "skip": "leave decide out of --models; /v1/systemone and MCP decide then answer that no decision model is configured",
    "steps": [
     {
@@ -179,6 +196,13 @@
      "run": "JARVIS=$J bash $REPO/tools/decide/knowline/macos/fetch.sh && $STEPS stamp decide-fetch $REPO/tools/decide/knowline/macos/pins-macos.json $REPO/tools/decide/knowline/macos/uv.lock",
      "done": "$STEPS stamped decide-fetch $REPO/tools/decide/knowline/macos/pins-macos.json $REPO/tools/decide/knowline/macos/uv.lock && [ -x $J/venvs/decide-mlx/bin/python ]",
      "fix": "network: run again (the download resumes). \"do not match SHA256SUMS\": delete $J/models/decide/knowline-4b-gen5.5 and run again"
+    },
+    {
+     "id": "build",
+     "title": "the SubFrame Metal Zig core for KnowLine-4B (zig build in tools/decide/knowline/macos/subframe, copied to $KNOWLINE_CORE)",
+     "run": "mkdir -p $(dirname $KNOWLINE_CORE) && (cd $REPO/tools/decide/knowline/macos/subframe && zig build -Doptimize=ReleaseFast) && cp $REPO/tools/decide/knowline/macos/subframe/zig-out/lib/libknowline_core.dylib $KNOWLINE_CORE",
+     "done": "[ -f $KNOWLINE_CORE ] && [ $KNOWLINE_CORE -nt $REPO/tools/decide/knowline/macos/subframe/src/core.zig ]",
+     "fix": "a build error names the Zig or Metal compiler line; needs zig 0.17.0 and Xcode's Metal toolchain (xcrun metal)"
     }
    ]
   },
@@ -204,12 +228,12 @@
    "steps": [
     {
      "id": "fetch",
-     "title": "the MLX-Serve 26.10.3 binary, the 4-bit Qwen-Image 2.1 Turbo pack (10.5 GB, every file against its pin) and the worker's Python",
+     "title": "the MLX-Serve 26.12.6 binary, the 4-bit Qwen-Image 2.1 Turbo pack (10.5 GB, every file against its pin) and the worker's Python",
      "download_bytes": 10628459115,
      "disk_bytes": 11500000000,
      "needs_accept": true,
      "run": "bash $REPO/tools/image/qwen-mlx/fetch.sh $IMAGE_ROOT --pack q4",
-     "done": "[ -x $IMAGE_ROOT/venv/bin/python ] && $IMAGE_ROOT/mlx-serve-macos-arm64/mlx-serve --version 2> /dev/null | grep -qx 'mlx-serve 26.10.3' && python3 -I $REPO/tools/package/verify_assets.py --quick $REPO/tools/image/qwen-mlx/pins-macos-q4.json $IMAGE_ROOT/qwen-image-2.1-turbo-mlx-q4",
+     "done": "[ -x $IMAGE_ROOT/venv/bin/python ] && $IMAGE_ROOT/mlx-serve-macos-arm64/mlx-serve --version 2> /dev/null | grep -Eq '^mlx-serve 26\\.12\\.6( |$)' && python3 -I $REPO/tools/package/verify_assets.py --quick $REPO/tools/image/qwen-mlx/pins-macos-q4.json $IMAGE_ROOT/qwen-image-2.1-turbo-mlx-q4",
      "fix": "network: run again (finished files are kept, a partial one resumes). 'sha256 … pinned' or 'differs from': delete the named file and run again"
     }
    ],
@@ -220,7 +244,7 @@
    "id": "qwen3.8-27b",
    "warm": true,
    "warm_unless": ["qwen4-35b-a3b"],
-   "title": "Qwen3.8 27B chat: TensorFold 1.1.4 native Metal server, MLX 4-bit weights with the DFlash2 drafter",
+   "title": "Qwen3.8 27B chat: SubFrame Metal Zig core, MLX 4-bit weights with the DFlash2 drafter (4 streams, 33792 context)",
    "licence": {
     "name": "Apache-2.0 (checkpoint, drafter and TensorFold)",
     "url": "https://huggingface.co/TensorFold/Qwen3.8-27B-MLX-4bit"
@@ -228,7 +252,8 @@
    "pins": "tools/chat/qwen38-27b/pins-macos.json",
    "download_bytes": 19936084561,
    "disk_bytes": 21000000000,
-   "memory_bytes": 28723101696,
+   "memory_bytes": 17985126400,
+   "working_bytes": 14229518336,
    "skip": "leave chat out of --models; the voice loop then has no model to answer with",
    "steps": [
     {
@@ -239,6 +264,13 @@
      "run": "bash $REPO/tools/chat/qwen38-27b/fetch-macos.sh $CHAT_ROOT",
      "done": "[ -x $CHAT_ROOT/tensorfold-1.1.4/bin/tensorfold-native ] && [ \"$(cat $CHAT_ROOT/tensorfold-1.1.4.archive-sha256)\" = \"$(jq -r '.tensorfold.archives[\"macos-arm64\"].sha256' $REPO/tools/chat/qwen38-27b/pins-macos.json)\" ]",
      "fix": "network: run again (partial files resume). \"exists with another size or hash\": delete the named file and run again. HF_TOKEN, if huggingface.co asks for one"
+    },
+    {
+     "id": "subframe",
+     "title": "the Qwen3.8-27B SubFrame Metal Zig core (TensorFold 1.1.4 source + build.sh) and its Mac subframe.toml",
+     "run": "d=$QWEN38_TF_SRC; [ -d \"$d/.git\" ] || git clone -q https://github.com/ashhart/TensorFold.git \"$d\"; git -C \"$d\" -c advice.detachedHead=false checkout -q --detach $(jq -r .tensorfold.commit $REPO/tools/chat/qwen38-27b/pins-macos.json) && bash $REPO/tools/chat/qwen38-27b/subframe/build.sh \"$d\" \"$QWEN38_SUBFRAME_DIR\" && sh $REPO/tools/chat/qwen38-27b/subframe/setup-macos.sh --core \"$QWEN38_CORE\" --model \"$HF_HUB/models--TensorFold--Qwen3.8-27B-MLX-4bit/snapshots/$(jq -r .checkpoint.revision $REPO/tools/chat/qwen38-27b/pins-macos.json)\" --drafter \"$HF_HUB/models--z-lab--Qwen3.8-27B-DFlash2/snapshots/$(jq -r .drafter.revision $REPO/tools/chat/qwen38-27b/pins-macos.json)\" --model-dir \"$QWEN38_SUBFRAME_DIR/model\" --out \"$QWEN38_MANIFEST\"",
+     "done": "[ -f \"$QWEN38_CORE\" ] && [ -f \"$QWEN38_MANIFEST\" ]",
+     "fix": "a build error names the Zig or Metal compiler line; needs zig 0.17.0 and Xcode's Metal toolchain (xcrun metal); network: run again"
     },
     {
      "id": "setup",
@@ -263,7 +295,7 @@
    "id": "Inkling-2-Mini",
    "optional": true,
    "warm": false,
-   "title": "Inkling 2 Mini chat: TensorFold native Metal server built by the recipe kit (upstream main + the recipe's patches/metal; NVFP4/MXFP8 + DFlash2 drafter, vision, 128k context, 2 streams)",
+   "title": "Inkling 2 Mini chat: SubFrame Metal Zig core on the recipe's TensorFold engine (NVFP4/MXFP8 + DFlash2 drafter, vision, 128k context, 8 streams)",
    "licence": {
     "name": "Apache-2.0 (checkpoint, drafter, TensorFold and the recipe)",
     "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini"
@@ -282,6 +314,13 @@
      "run": "bash $REPO/tools/chat/inkling2-mini/fetch.sh $INKLING_ROOT --engine metal --models $HOME/models/hf && $STEPS stamp inkling-prepare $REPO/tools/chat/inkling2-mini/pins.json $REPO/tools/chat/inkling2-mini/fetch.sh",
      "done": "$STEPS stamped inkling-prepare $REPO/tools/chat/inkling2-mini/pins.json $REPO/tools/chat/inkling2-mini/fetch.sh && [ -x $INKLING_ROOT/engine/zig-out/native/bin/tensorfold-native ] && [ -f $INKLING_ROOT/serve-mac.json ]",
      "fix": "git clone or a download failed: the network; run again (partial files resume). 'differs from the pins': delete the named files and run again. A build error: the log's recipe prepare lines (zig 0.17.0, Xcode's Metal Toolchain); report it with the log"
+    },
+    {
+     "id": "subframe",
+     "title": "the Inkling-2-Mini SubFrame Metal Zig core (build.sh on the recipe's TensorFold engine) and the Mac SubFrame launch JSON",
+     "run": "bash $REPO/tools/chat/inkling2-mini/subframe/build.sh $INKLING_ROOT/subframe --engine $INKLING_ROOT/engine && python3 -I $REPO/tools/chat/inkling2-mini/subframe/make_launch.py $INKLING_ROOT/serve-mac-subframe.json \"$SUBFRAME_BIN\" \"$INKLING_CORE\" \"$INKLING_MODEL\" \"$INKLING_DRAFTER_DIR\"",
+     "done": "[ -f $INKLING_CORE ] && [ -f $INKLING_ROOT/serve-mac-subframe.json ]",
+     "fix": "a build error names the Zig or Metal compiler line; needs zig 0.17.0 and Xcode's Metal toolchain (xcrun metal)"
     }
    ]
   },
@@ -290,15 +329,16 @@
    "id": "qwen4-35b-a3b",
    "optional": true,
    "warm": true,
-   "title": "Qwen4 35B-A3B chat: EXL3 4.08 bpw on a locally built TensorFold with Qwen4 EXL3 Metal support (images, DFlash2 drafter, 32k context, 1 stream)",
+   "title": "Qwen4 35B-A3B chat: EXL3 4.08 bpw on the SubFrame Metal Zig core (images, DFlash2 drafter, 32k context, 8 streams)",
    "licence": {
     "name": "Apache-2.0 (the checkpoint)",
     "url": "https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3"
    },
-   "pins": "tools/chat/qwen4-35b/pins-macos.json (the checkpoint and the drafter by revision, every file by size and sha256; the engine is not public and is built locally: QWEN4_BIN)",
+   "pins": "tools/chat/qwen4-35b/pins-macos.json (the checkpoint and the drafter by revision, every file by size and sha256; the SubFrame core is built locally from the recipe: QWEN4_CORE)",
    "download_bytes": 62841941764,
    "disk_bytes": 64000000000,
-   "memory_bytes": 33285996544,
+   "memory_bytes": 36507222016,
+   "working_bytes": 9663676416,
    "skip": "leave qwen4 out of --models; qwen3.8-27b is then the default chat model",
    "steps": [
     {
@@ -311,11 +351,18 @@
      "fix": "network: run again (partial files resume). 'exists with ... bytes' or 'differs from the pins': delete the named files and run again. HF_TOKEN, if huggingface.co asks for one"
     },
     {
+     "id": "subframe",
+     "title": "the Qwen4-35B-A3B SubFrame Metal Zig core (recipe build.sh on TensorFold RC13) and its Mac subframe.toml",
+     "run": "TF=$QWEN4_TF_SRC bash $REPO/tools/chat/qwen4-35b/recipe/build.sh && mkdir -p $(dirname $QWEN4_CORE) && cp $REPO/tools/chat/qwen4-35b/recipe/zig-out/lib/libqwen4_35b_a3b_metal.dylib $QWEN4_CORE && sed -e \"s|^library = .*|library = \\\"$QWEN4_CORE\\\"|\" -e \"s|^model = .*|model = \\\"$QWEN4_MODEL\\\"|\" -e \"s|^drafter = .*|drafter = \\\"$QWEN4_DRAFTER\\\"|\" $REPO/tools/chat/qwen4-35b/recipe/subframe.toml > $QWEN4_MANIFEST",
+     "done": "[ -f \"$QWEN4_CORE\" ] && [ -f \"$QWEN4_MANIFEST\" ]",
+     "fix": "a build error names the Zig or Metal compiler line; needs zig 0.17.0 and Xcode's Metal toolchain (xcrun metal); network: run again"
+    },
+    {
      "id": "setup",
-     "title": "the engine (QWEN4_BIN, default $QWEN4_ROOT/engine/zig-out/native/bin/tensorfold-native: built locally, its source is not public) runs here, reports Metal and qwen4 EXL3 and has libtfgrammar; the tool config",
-     "run": "bash $REPO/tools/chat/qwen4-35b/setup-macos.sh $QWEN4_ROOT --models $HOME/models --engine ${QWEN4_BIN:-$QWEN4_ROOT/engine/zig-out/native/bin/tensorfold-native}",
+     "title": "the SubFrame CLI and the Qwen4-35B-A3B core (QWEN4_CORE) run here and the tool config is written",
+     "run": "bash $REPO/tools/chat/qwen4-35b/setup-macos.sh $QWEN4_ROOT --models $HOME/models --engine \"$SUBFRAME_BIN\" --core \"$QWEN4_CORE\"",
      "done": "[ -f $QWEN4_ROOT/config.json ] && [ $QWEN4_ROOT/config.json -nt $REPO/tools/chat/qwen4-35b/config.macos.example.json ]",
-     "fix": "'is missing or not executable': build the engine (zig build native, then zig build grammar) and set QWEN4_BIN to its zig-out/native/bin/tensorfold-native; any other check names what failed"
+     "fix": "'is missing or not executable': build the SubFrame core (recipe/build.sh) and set SUBFRAME_BIN to the subframe CLI; any other check names what failed"
     }
    ]
   },
@@ -336,7 +383,7 @@
    "pins": "tools/speech/drama3/pins-macos.json",
    "download_bytes": 22600000000,
    "disk_bytes": 24500000000,
-   "memory_bytes": 30870077440,
+   "memory_bytes": 31406948352,
    "skip": "leave tts out of --models; the Mac then has no speech model and the voice loop cannot speak",
    "steps": [
     {
@@ -369,9 +416,9 @@
   },
   {
    "key": "asset3d",
-   "id": "idol",
+   "id": "idol-native",
    "warm": false,
-   "title": "Idol image to 3D Gaussian splat (PyTorch cmd worker, loaded on demand; Mac baseline: PyTorch MPS eager, about 98 s an asset)",
+   "title": "Idol image to 3D Gaussian splat (TensorFold Metal tf-idol-generate, native preprocessing, loaded on demand; 0.03 s load, about 30 s an asset)",
    "licence": {
     "name": "Apache-2.0 (Idol, its BiRefNet copy, the FLUX.2 autoencoder) + DINOv3 License (the image encoder: Meta's custom licence; redistribution allowed under the Agreement)",
     "url": "https://github.com/facebookresearch/dinov3/blob/6876159a11b4df116f30f667f8c9888617df0751/LICENSE.md"
@@ -379,12 +426,12 @@
    "accept": [
     "the DINOv3 License (link below; Last Updated August 19, 2025) for timm/vit_huge_plus_patch16_dinov3.lvd1689m, Idol's image encoder: use, copying, redistribution and derivatives are allowed, but redistribute the weights or anything derived from them only under the Agreement with a copy of it (kept as dinov3/LICENSE.md beside the weights); acknowledge DINOv3 in publications; no reverse engineering; laws, privacy and Trade Controls apply; no ITAR or prohibited end uses (military, nuclear, espionage, ...). Idol (speridlabs/idol) and the FLUX.2 autoencoder (black-forest-labs/FLUX.2-klein-4B vae/) are Apache-2.0; nothing here is non-commercial"
    ],
-   "pins": "tools/asset3d/idol/pins.json, tools/asset3d/idol/uv.lock",
+   "pins": "tools/asset3d/idol/pins.json, tools/asset3d/idol/uv.lock, tools/asset3d/idol/patches/0001-birefnet-alpha-bilinear-fma.patch (TensorFold f0490dad5)",
    "download_bytes": 6809205212,
    "disk_bytes": 7700000000,
-   "memory_bytes": 5368709120,
-   "working_bytes": 8053063680,
-   "tool": "tools/asset3d/idol/config.example.json: cmd $J/venvs/asset3d-idol/bin/python -I $REPO/tools/asset3d/idol/worker.py, weights $J/models/idol",
+   "memory_bytes": 268435456,
+   "working_bytes": 3221225472,
+   "tool": "tools/asset3d/idol/config.example.json: idol-native, cmd $J/venvs/asset3d-idol/bin/python -I $REPO/tools/asset3d/idol/worker.py, weights $J/models/idol, options backend tensorfold, preprocess native, tf_idol_generate $IDOL_NATIVE_BIN",
    "skip": "leave asset3d out of --models; image to 3D requests then fail with no image_to_3d model",
    "steps": [
     {
@@ -405,6 +452,13 @@
      "run": "bash $REPO/tools/asset3d/idol/fetch.sh $J/models/idol && $STEPS stamp asset3d-idol-fetch $REPO/tools/asset3d/idol/pins.json",
      "done": "$STEPS stamped asset3d-idol-fetch $REPO/tools/asset3d/idol/pins.json && python3 -I $REPO/tools/package/verify_assets.py --quick $REPO/tools/asset3d/idol/pins.json $J/models/idol > /dev/null",
      "fix": "network (huggingface.co): run again (finished files are kept, a partial one resumes). 'is N bytes, pinned M' or 'does not match pins.json': delete the named file and run again"
+    },
+    {
+     "id": "engine",
+     "title": "TensorFold's tf-idol-generate at f0490dad5 with the native BiRefNet patch, installed as IDOL_NATIVE_BIN",
+     "run": "d=$IDOL_TF_SRC; [ -d \"$d/.git\" ] || git clone -q https://github.com/ashhart/TensorFold.git \"$d\"; git -C \"$d\" fetch -q origin pull/1787/head && [ \"$(git -C \"$d\" rev-parse FETCH_HEAD)\" = f0490dad52f3b28805dbe8772adddf46856ebdd4 ] && git -C \"$d\" checkout -q --detach FETCH_HEAD && (git -C \"$d\" apply --reverse --check \"$REPO/tools/asset3d/idol/patches/0001-birefnet-alpha-bilinear-fma.patch\" 2> /dev/null || git -C \"$d\" apply \"$REPO/tools/asset3d/idol/patches/0001-birefnet-alpha-bilinear-fma.patch\") && (cd \"$d\" && zig build tf-idol-generate tf-idol-birefnet -Dcpu=apple_m1 -Doptimize=ReleaseFast) && mkdir -p $(dirname \"$IDOL_NATIVE_BIN\") && cp \"$d/zig-out/bin/tf-idol-generate\" \"$IDOL_NATIVE_BIN\"",
+     "done": "[ -x \"$IDOL_NATIVE_BIN\" ]",
+     "fix": "a build error names the Zig or Metal compiler line; needs zig 0.17.0 and Xcode's Metal toolchain (xcrun metal); network: run again"
     }
    ]
   }

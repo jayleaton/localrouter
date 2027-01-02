@@ -1,0 +1,398 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:30:21 +0800
+Subject: [PATCH 03/23] qwen4 metal: presence and frequency penalties
+
+The lanes adapter applies OpenAI's presence_penalty and frequency_penalty
+before each draw, greedy or sampled, over the reply's tokens only; drafted
+replies equal undrafted ones with them.
+---
+ docs/api.md                                   |  2 +-
+ .../families/qwen4/draw_recording_test.zig    | 35 ++++++++--
+ zig/src/families/qwen4/lanes_adapter.zig      | 25 +++++--
+ zig/src/families/qwen4/lanes_penalty_test.zig | 70 +++++++++++++++++++
+ zig/src/families/qwen4/metal_draw.zig         | 55 +++++++++++++--
+ zig/src/families/qwen4/native_host.zig        |  2 +-
+ zig/src/families/qwen4/qwen4.zig              |  1 +
+ 7 files changed, 172 insertions(+), 18 deletions(-)
+ create mode 100644 zig/src/families/qwen4/lanes_penalty_test.zig
+
+diff --git a/docs/api.md b/docs/api.md
+index 4b9b61c17..3c02e8851 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -601,7 +601,7 @@ delete runs gets 503, an id that is not a number 400, and an id the graph does n
+ | `parallel_tool_calls` | False returns at most one completed call | Both |
+ | `max_tokens`, `max_completion_tokens` | Explicit reply limit; rejected if prompt plus reply exceeds the window | Both |
+ | `temperature`, `top_p`, `top_k`, `min_p` | Sampling overrides; zero temperature is greedy | Both |
+-| `presence_penalty`, `frequency_penalty` | OpenAI's, from -2 to 2: before each draw, greedy or sampled, a token the reply already holds loses `presence_penalty` from its logit and `frequency_penalty` once for each time it holds it; the prompt's tokens do not count. Drafted replies equal undrafted ones with them. Applied by Qwen3.8-27B and Qwen3.5-MoE on CUDA, and Qwen3.8-27B and Qwen3.8-Flash-Next on Metal; other engines refuse nonzero values with 400; zero, null and omitted values keep working | Native |
++| `presence_penalty`, `frequency_penalty` | OpenAI's, from -2 to 2: before each draw, greedy or sampled, a token the reply already holds loses `presence_penalty` from its logit and `frequency_penalty` once for each time it holds it; the prompt's tokens do not count. Drafted replies equal undrafted ones with them. Applied by Qwen3.8-27B and Qwen3.5-MoE on CUDA, and Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B (EXL3) on Metal; other engines refuse nonzero values with 400; zero, null and omitted values keep working | Native |
+ | `seed` | Explicit sampling key; native fallback uses configured defaults, then a fresh key (see below) | Both |
+ | `stream` | Server-sent events; the last event carries usage | Both |
+ | `stream_options.include_usage` | Usage in its own final event with `"choices": []`, not on the finish event | Both |
+diff --git a/zig/src/families/qwen4/draw_recording_test.zig b/zig/src/families/qwen4/draw_recording_test.zig
+index f816ee66d..e7465951f 100644
+--- a/zig/src/families/qwen4/draw_recording_test.zig
++++ b/zig/src/families/qwen4/draw_recording_test.zig
+@@ -40,6 +40,7 @@ const R = struct {
+     var sizes: [8]usize = @splat(0);
+     var positions: [2][2]u32 = undefined;
+     var samples: usize = 0;
++    var penalized: usize = 0;
+     pub const Library = struct {
+         text: []const u8,
+         pub fn fromSource(_: Device, text: []const u8, _: CompileOptions) !@This() {
+@@ -50,7 +51,7 @@ const R = struct {
+     pub const Pipeline = struct {
+         index: usize,
+         pub fn init(_: Device, lib: Library, name: []const u8, _: bool) !@This() {
+-            const names = [_][]const u8{ "tf_sample_full", "fz_argmax", "tf_grammar_mask", "tf_sample_full_f32", "fz_argmax_f32", "q4_grammar_mask_f32" };
++            const names = [_][]const u8{ "tf_sample_full", "fz_argmax", "tf_grammar_mask", "q4_penalize", "tf_sample_full_f32", "fz_argmax_f32", "q4_grammar_mask_f32", "q4_penalize_f32" };
+             for (names, 0..) |n, i| if (std.mem.eql(u8, n, name)) {
+                 if (fail_pipe == i) return error.PlantedDrawPipeline;
+                 try t.expect(std.mem.indexOf(u8, lib.text, n) != null);
+@@ -60,7 +61,7 @@ const R = struct {
+             return error.BadSymbol;
+         }
+         pub fn maxThreads(p: @This()) usize {
+-            return if (p.index % 3 == 2) 256 else 1024;
++            return if (p.index % 4 >= 2) 256 else 1024;
+         }
+         pub fn simdWidth(_: @This()) usize {
+             return 32;
+@@ -84,7 +85,11 @@ const R = struct {
+             calls += 1;
+         }
+         pub fn dispatchThreads(_: @This(), grid: Size, threads: Size) void {
+-            std.debug.assert(selected == 2 and grid.width == 2 and grid.height == 2 and threads.width == 256);
++            if (selected % 4 == 3) { // penalties: entries inline at 1, (vocab, count) at 2
++                std.debug.assert(threads.width == 64 and sizes[1] == 12 * grid.width and sizes[2] == 8);
++                std.debug.assert(std.mem.bytesToValue(u32, inline_bytes[2][4..8]) == grid.width);
++                penalized += grid.width;
++            } else std.debug.assert(selected == 2 and grid.width == 2 and grid.height == 2 and threads.width == 256);
+             calls += 1;
+         }
+         pub fn dispatchGroups(_: @This(), grid: Size, threads: Size) void {
+@@ -163,20 +168,36 @@ test "Qwen4 drawer recording: Metal rules, absolute positions, output offsets, m
+     var ids: [2]u32 = undefined;
+     try d.read(16, &ids);
+     try t.expectEqualSlices(u32, &.{ 5, 6 }, &ids);
+-    // fp32 logits (EXL3) take the fp32 forms, three pipes on.
++    // fp32 logits (EXL3) take the fp32 forms, four pipes on.
+     const wide = try b.allocate(2 * 33 * 4);
+     try d.draw(.{ .buffer = wide, .offset = 0, .rows = 2, .width = 33, .kind = .f32 }, 0, &.{ 7, 19 }, null, &.{});
+-    try t.expectEqual(@as(usize, 4), R.selected);
++    try t.expectEqual(@as(usize, 5), R.selected);
++    // penalties lower their rows in place: bf16 and fp32 forms, 341 entries a dispatch
++    var e: L.penalty_rows.Entries = .{};
++    defer e.deinit(a);
++    for (0..400) |i| {
++        try e.rows.append(a, @intCast(i % 2));
++        try e.toks.append(a, @intCast(i % 33));
++        try e.subs.append(a, 1.5);
++    }
++    R.penalized = 0;
++    try d.penalize(tensor, &e);
++    try t.expectEqual(@as(usize, 3), R.selected);
++    try t.expectEqual(@as(usize, 400), R.penalized);
++    try d.penalize(.{ .buffer = wide, .offset = 0, .rows = 2, .width = 33, .kind = .f32 }, &e);
++    try t.expectEqual(@as(usize, 7), R.selected);
++    e.rows.items[0] = 2; // a row past the tensor's is refused before anything encodes
++    try t.expectError(error.Qwen4PenaltyEntry, d.penalize(tensor, &e));
+     b.release(wide);
+     const held = b.held;
+     b.fail_drain = true;
+     try t.expectError(error.PlantedDrawDrain, d.close());
+     try t.expectEqual(held, b.held);
+-    try t.expectEqual(@as(usize, 6), R.pipes);
++    try t.expectEqual(@as(usize, 8), R.pipes);
+     b.fail_drain = false;
+     try d.close();
+     try t.expectEqual(@as(usize, 0), R.pipes);
+-    for (0..6) |i| {
++    for (0..8) |i| {
+         R.fail_pipe = i;
+         try t.expectError(error.PlantedDrawPipeline, D.load(a, &b, 33, 4, 2));
+         try t.expectEqual(input.bytes.len, b.held);
+diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
+index 870286bc7..031a64c37 100644
+--- a/zig/src/families/qwen4/lanes_adapter.zig
++++ b/zig/src/families/qwen4/lanes_adapter.zig
+@@ -10,6 +10,8 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime V: type) type {
+     const be = L.backend;
+     const B = E.Storage;
++    // presence and frequency penalties where the drawer lowers rows (Metal); elsewhere a request for them is refused
++    const penalizes = @hasDecl(D, "penalize");
+     return struct {
+         const Self = @This();
+         pub const Stream = L.Stream;
+@@ -23,6 +25,7 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+         key: [32]u8,
+         vision: if (V == void) void else ?*V = if (V == void) {} else null,
+         image_fill: ?*const L.Stream = null, // the prompt pass whose images the vision rows hold, until it ends
++        pens: L.penalty_rows.Entries = .{}, // a draw's presence and frequency entries
+         pub fn init(a: std.mem.Allocator, e: *E, d: *D) !Self {
+             const lanes = try a.alloc(Lane, e.o.streams);
+             @memset(lanes, .{});
+@@ -32,6 +35,7 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+             return .{ .a = a, .e = e, .d = d, .lanes = lanes, .key = h.finalResult() };
+         }
+         pub fn deinitDrained(l: *Self) void {
++            l.pens.deinit(l.a);
+             l.a.free(l.lanes);
+             l.* = undefined;
+         }
+@@ -39,7 +43,7 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+             return .{ .exact_width = @intCast(l.e.o.window), .hidden_rows = true, .batch_rows = @intCast(l.e.plan.rows), .max_streams = @intCast(l.lanes.len), .streams_exact = true, .copy_drafts = true };
+         }
+         pub fn backend(l: *Self) be.Backend {
+-            return .{ .ptr = l, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true } };
++            return .{ .ptr = l, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true }, .penalties = penalizes };
+         }
+         fn self(p: *anyopaque) *Self {
+             return @ptrCast(@alignCast(p));
+@@ -210,11 +214,18 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+                 l: *Self,
+                 lane: *Lane,
+                 position: u64,
++                fed: u32,
+                 pub fn encode(c: @This(), _: *E.Gpu, x: E.Tensor, _: []const E.Segment) !void {
+-                    try c.l.d.draw(x, c.l.outputOffset(c.lane), &.{c.position}, c.lane.stream.?.sampling, &.{});
++                    const st = c.lane.stream.?;
++                    if (comptime penalizes) if (st.penalties.active()) {
++                        c.l.pens.clear();
++                        try c.l.pens.stageOne(c.l.a, st, @intCast(c.position - 1), c.fed, 0); // the reply before the fed token, then it
++                        try c.l.d.penalize(x, &c.l.pens);
++                    };
++                    try c.l.d.draw(x, c.l.outputOffset(c.lane), &.{c.position}, st.sampling, &.{});
+                 }
+             };
+-            try l.e.forward(&.{.{ .state = &lane.slot.?.state, .tokens = &tokens }}, Draw{ .l = l, .lane = lane, .position = pos }, &problem);
++            try l.e.forward(&.{.{ .state = &lane.slot.?.state, .tokens = &tokens }}, Draw{ .l = l, .lane = lane, .position = pos, .fed = value }, &problem);
+             try l.e.keep(lane.slot.?, 1);
+             return handle;
+         }
+@@ -267,7 +278,13 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+                 pub fn encode(c: @This(), _: *E.Gpu, x: E.Tensor, _: []const E.Segment) !void {
+                     var off: usize = 0;
+                     for (c.windows) |w| {
+-                        try c.l.d.draw(try x.subRows(off, w.rows()), off * 4, w.positions, w.stream.sampling, w.masks);
++                        const rows = try x.subRows(off, w.rows());
++                        if (comptime penalizes) if (w.stream.penalties.active()) {
++                            c.l.pens.clear();
++                            try c.l.pens.stageWindow(c.l.a, w, w.tokens, 0); // the window's drafts follow its pending row
++                            try c.l.d.penalize(rows, &c.l.pens);
++                        };
++                        try c.l.d.draw(rows, off * 4, w.positions, w.stream.sampling, w.masks);
+                         off += w.rows();
+                     }
+                 }
+diff --git a/zig/src/families/qwen4/lanes_penalty_test.zig b/zig/src/families/qwen4/lanes_penalty_test.zig
+new file mode 100644
+index 000000000..5550a10df
+--- /dev/null
++++ b/zig/src/families/qwen4/lanes_penalty_test.zig
+@@ -0,0 +1,70 @@
++//! Presence and frequency entries through the actual adapter and engine: what each draw's rows lose, and where.
++const std = @import("std");
++const t = std.testing;
++const a = t.allocator;
++const L = @import("core").lanes;
++const support = @import("engine_test.zig");
++const E = @import("engine.zig").Engine(support.G);
++const Base = @import("lanes_adapter_test.zig").D;
++
++/// The test drawer, and every entry it was asked to lower: (row, token, amount).
++const D = struct {
++    base: Base = .{},
++    rows: usize = 16,
++    got: [64][3]f32 = undefined,
++    n: usize = 0,
++    pub fn bytes(vocab: usize, rows: usize, streams: usize) !usize {
++        return Base.bytes(vocab, rows, streams);
++    }
++    pub fn deinitDrained(_: *D) void {}
++    pub fn draw(d: *D, x: E.Tensor, off: usize, positions: []const u64, sampling: ?L.Sampling, bits: []const u32) !void {
++        return d.base.draw(x, off, positions, sampling, bits);
++    }
++    pub fn read(d: *D, off: usize, out: []u32) !void {
++        return d.base.read(off, out);
++    }
++    pub fn penalize(d: *D, x: E.Tensor, e: *const L.penalty_rows.Entries) !void {
++        for (e.rows.items, e.toks.items, e.subs.items) |r, tok, sub| {
++            try t.expect(r < x.rows);
++            d.got[d.n] = .{ @floatFromInt(r), @floatFromInt(tok), sub };
++            d.n += 1;
++        }
++    }
++};
++const A = @import("lanes_adapter.zig").Adapter(E, D, L);
++
++test "Qwen4 lanes: penalties lower the reply's tokens by presence plus frequency x count; none, nothing" {
++    var f = try @import("lanes_adapter_test.zig").Fixture.open();
++    defer f.close();
++    var d: D = .{};
++    var v = try A.init(a, f.e, &d);
++    defer v.deinitDrained();
++    const b = v.backend();
++    try t.expect(b.penalties);
++    var s = try L.Stream.init(a, .{ .id = "pens", .prompt = &.{ 1, 2, 3 }, .max_new = 8, .penalties = .{ .presence = 1.5, .frequency = 0.5 } });
++    defer s.deinit(a);
++    try b.prefill(&s);
++    // the first token reads the prompt's last logits: no reply yet, nothing lowered
++    try t.expectEqual(@as(u32, 0), try b.read(try b.first(&s, 3)));
++    try t.expectEqual(@as(usize, 0), d.n);
++    // fed 7 (the reply's first token): the next row loses 1.5 + 0.5 at 7
++    try s.context.append(a, 7);
++    _ = try b.read(try b.queue(&s, .{ .value = 7 }, 4));
++    try t.expectEqual(@as(usize, 1), d.n);
++    try t.expectEqual([3]f32{ 0, 7, 2.0 }, d.got[0]);
++    // fed 7 again: 7 held twice loses 1.5 + 1.0
++    try s.context.append(a, 7);
++    _ = try b.read(try b.queue(&s, .{ .value = 7 }, 5));
++    try t.expectEqual(@as(usize, 2), d.n);
++    try t.expectEqual([3]f32{ 0, 7, 2.5 }, d.got[1]);
++    b.release(&s);
++    // without penalties the drawer is never asked
++    var plain = try L.Stream.init(a, .{ .id = "plain", .prompt = &.{ 1, 2, 3 }, .max_new = 8 });
++    defer plain.deinit(a);
++    try b.prefill(&plain);
++    _ = try b.read(try b.first(&plain, 3));
++    try plain.context.append(a, 4);
++    _ = try b.read(try b.queue(&plain, .{ .value = 4 }, 4));
++    try t.expectEqual(@as(usize, 2), d.n);
++    b.release(&plain);
++}
+diff --git a/zig/src/families/qwen4/metal_draw.zig b/zig/src/families/qwen4/metal_draw.zig
+index c8c428201..6313e1b9c 100644
+--- a/zig/src/families/qwen4/metal_draw.zig
++++ b/zig/src/families/qwen4/metal_draw.zig
+@@ -13,6 +13,7 @@ pub fn source(a: std.mem.Allocator, index: usize, replay: []const u8) ![]u8 {
+             return std.mem.concat(a, u8, &.{ "#include <metal_stdlib>\nusing namespace metal;\n", argmax, "\n", named });
+         },
+         2 => std.mem.concat(a, u8, &.{ @embedFile("../../../kernels/metal/core/grammar_mask.metal"), mask_f32 }),
++        3 => a.dupe(u8, penalize),
+         else => error.Qwen4DrawSource,
+     };
+ }
+@@ -32,6 +33,28 @@ const mask_f32 =
+     \\}
+     \\
+ ;
++/// Presence and frequency entries (core/lanes/penalty_rows.zig): row r's token t loses `sub`, in fp32, before the draw.
++const penalize =
++    \\#include <metal_stdlib>
++    \\using namespace metal;
++    \\struct q4_pen { uint row; uint tok; float sub; };
++    \\// bf16 rows: one rounding, as penalty_rows.lower and Flash Next's fz_penalize_rows
++    \\kernel void q4_penalize(device bfloat* logits [[buffer(0)]], constant q4_pen* e [[buffer(1)]],
++    \\    constant uint2& c [[buffer(2)]], uint i [[thread_position_in_grid]]) {
++    \\  if (i >= c.y) return;
++    \\  device bfloat* x = logits + ulong(e[i].row) * c.x + e[i].tok;
++    \\  *x = bfloat(float(*x) - e[i].sub);
++    \\}
++    \\kernel void q4_penalize_f32(device float* logits [[buffer(0)]], constant q4_pen* e [[buffer(1)]],
++    \\    constant uint2& c [[buffer(2)]], uint i [[thread_position_in_grid]]) {
++    \\  if (i >= c.y) return;
++    \\  device float* x = logits + ulong(e[i].row) * c.x + e[i].tok;
++    \\  *x = *x - e[i].sub;
++    \\}
++    \\
++;
++/// Entries one dispatch takes inline (setBytes' 4 KiB): copied at encode, so a later round's never races it.
++const pens_per_dispatch = 4096 / 12;
+ pub fn Drawer(comptime M: type, comptime L: type, comptime B: type) type {
+     const Tensor = @import("arena.zig").Arena(B).Tensor;
+     return struct {
+@@ -42,8 +65,8 @@ pub fn Drawer(comptime M: type, comptime L: type, comptime B: type) type {
+         words: usize,
+         output: B.Buffer = undefined,
+         meta: B.Buffer = undefined,
+-        /// bf16 sample, argmax and mask, then their fp32 forms.
+-        pipes: [6]M.Pipeline = undefined,
++        /// bf16 sample, argmax, mask and penalties, then their fp32 forms.
++        pipes: [8]M.Pipeline = undefined,
+         /// Bit i set once pipes[i] exists.
+         count: usize = 0,
+         buffers: usize = 0,
+@@ -56,14 +79,14 @@ pub fn Drawer(comptime M: type, comptime L: type, comptime B: type) type {
+             _ = try bytes(vocab, rows, streams);
+             var out: Self = .{ .backend = b, .vocab = vocab, .rows = rows, .words = (vocab + 31) / 32 };
+             errdefer out.deinitDrained();
+-            const names = [_][2][]const u8{ .{ "tf_sample_full", "tf_sample_full_f32" }, .{ "fz_argmax", "fz_argmax_f32" }, .{ "tf_grammar_mask", "q4_grammar_mask_f32" } };
++            const names = [_][2][]const u8{ .{ "tf_sample_full", "tf_sample_full_f32" }, .{ "fz_argmax", "fz_argmax_f32" }, .{ "tf_grammar_mask", "q4_grammar_mask_f32" }, .{ "q4_penalize", "q4_penalize_f32" } };
+             for (names, 0..) |pair, i| {
+                 const text = try source(a, i, @import("core").replay_glue);
+                 defer a.free(text);
+                 const lib = try M.Library.fromSource(b.device, text, M.CompileOptions.mlx());
+                 defer lib.deinit();
+                 for (pair, 0..) |name, j| {
+-                    const at = i + 3 * j;
++                    const at = i + 4 * j;
+                     out.pipes[at] = try M.Pipeline.init(b.device, lib, name, false);
+                     out.count |= @as(usize, 1) << @intCast(at);
+                     if (out.pipes[at].maxThreads() < @as(usize, if (i < 2) 1024 else 256) or out.pipes[at].simdWidth() != 32) return error.Qwen4DrawThreads;
+@@ -92,7 +115,7 @@ pub fn Drawer(comptime M: type, comptime L: type, comptime B: type) type {
+             if (logits.buffer.deviceId() != d.backend.device.id or logits.offset > logits.buffer.length() or input > logits.buffer.length() - logits.offset) return error.Qwen4DrawBuffer;
+             if (bits.len != 0 and bits.len != n * d.words) return error.Qwen4DrawMask;
+             try @import("draw_inputs.zig").check(d.vocab, positions, sampling, bits);
+-            const wide: usize = if (logits.kind == .f32) 3 else 0;
++            const wide: usize = if (logits.kind == .f32) 4 else 0;
+             var pos: [128]u32 = undefined;
+             for (positions, 0..) |p, i| {
+                 if (p > std.math.maxInt(i32)) return error.Qwen4DrawPosition;
+@@ -139,6 +162,28 @@ pub fn Drawer(comptime M: type, comptime L: type, comptime B: type) type {
+             e.dispatchGroups(M.Size.of(n, 1, 1), M.Size.of(1024, 1, 1));
+             e.barrier();
+         }
++        /// `entries` (rows of `logits`) lowered in place, before this round's draw reads them.
++        pub fn penalize(d: *Self, logits: Tensor, entries: *const L.penalty_rows.Entries) !void {
++            const n = entries.len();
++            if (n == 0) return;
++            if (logits.width != d.vocab or logits.buffer.deviceId() != d.backend.device.id) return error.Qwen4DrawShape;
++            for (entries.rows.items, entries.toks.items) |r, t| if (r >= logits.rows or t >= d.vocab) return error.Qwen4PenaltyEntry;
++            const Pen = extern struct { row: u32, tok: u32, sub: f32 };
++            var chunk: [pens_per_dispatch]Pen = undefined;
++            const e = try d.backend.commands.?.encoder();
++            e.setPipeline(d.pipes[3 + @as(usize, if (logits.kind == .f32) 4 else 0)]);
++            e.setBuffer(logits.buffer, logits.offset, 0);
++            var at: usize = 0;
++            while (at < n) : (at += pens_per_dispatch) {
++                const m = @min(pens_per_dispatch, n - at);
++                for (chunk[0..m], at..) |*x, i| x.* = .{ .row = entries.rows.items[i], .tok = entries.toks.items[i], .sub = entries.subs.items[i] };
++                e.setBytes(std.mem.sliceAsBytes(chunk[0..m]), 1);
++                const c = [2]u32{ @intCast(d.vocab), @intCast(m) };
++                e.setBytes(std.mem.asBytes(&c), 2);
++                e.dispatchThreads(M.Size.of(m, 1, 1), M.Size.of(64, 1, 1));
++            }
++            e.barrier();
++        }
+         pub fn read(d: *Self, offset: usize, out: []u32) !void {
+             if (offset % 4 != 0 or offset > d.output.length() or out.len * 4 > d.output.length() - offset) return error.Qwen4DrawBuffer;
+             try d.backend.drain();
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index b82a0cd67..283b0ab51 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -164,7 +164,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             h.core_ready = true;
+             var state = e.slots[0].state;
+             state.pos = 1;
+-            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = @intCast(e.plan.prefill), .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.c.experts > 0) "Qwen4 MoE, EXL3 trellis weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations", .vision = if (comptime V != void) (if (h.vision) |v| v.offer(o.vision.?) else null) else null });
++            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = @intCast(e.plan.prefill), .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.c.experts > 0) "Qwen4 MoE, EXL3 trellis weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations", .penalties = @hasDecl(D, "penalize"), .vision = if (comptime V != void) (if (h.vision) |v| v.offer(o.vision.?) else null) else null });
+             h.host.health = .{ .ctx = h, .read = healthy };
+             h.host.explain = .{ .ctx = h, .text = explain };
+             h.host.cache = if (cache > 0) &h.store else null;
+diff --git a/zig/src/families/qwen4/qwen4.zig b/zig/src/families/qwen4/qwen4.zig
+index 84abb7972..ebed6e2ae 100644
+--- a/zig/src/families/qwen4/qwen4.zig
++++ b/zig/src/families/qwen4/qwen4.zig
+@@ -77,6 +77,7 @@ test {
+     _ = @import("device_gate_test.zig");
+     _ = @import("lanes_adapter_test.zig");
+     _ = @import("lanes_vision_test.zig");
++    _ = @import("lanes_penalty_test.zig");
+     _ = @import("lane_snapshots_test.zig");
+     _ = @import("native_host_test.zig");
+     _ = @import("draw_inputs.zig");

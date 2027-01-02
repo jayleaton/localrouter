@@ -32,6 +32,7 @@ Audited 2026-10-31 against the latest upstream default branches:
 | 13 | Wan worker: one large module on the GPU at a time under model CPU offload (forward pre-hooks) | huggingface/diffusers | none, kept local: a general exclusive offload breaks pipelines that call submodules outside the top-level hooks, and Diffusers is moving offload strategies into modular pipelines (#14304) | drop the hooks and `Engine.alone` once a pinned release offloads exclusively |
 | 14 | Wan worker: the VAE's `encode` and `decode` wrapped to take the GPU alone | huggingface/diffusers | none, kept local with 13 | as 13 |
 | 15 | Optional second CUDA speech lane for NVFP4 | plotarmordev/TensorFold `drama-nvfp4` | [#167](https://github.com/plotarmordev/TensorFold/pull/167) | drop 0002 when the pinned engine supports two lanes |
+| 16 | Drama 3 Metal: multi-entry voice prefix cache, frame bursts, speech slot release | ashhart/TensorFold | not opened yet (needs JJ's go-ahead) | keep `patches/engine-macos/` until upstream includes it |
 
 Not ours, and not listed above:
 - The series pinned by hash in `tools/speech/drama3/pins.json` (59 patches, `engine/patches/` at drama-tensorfold
@@ -240,3 +241,28 @@ Not ours, and not listed above:
   [disconnect check](https://github.com/plotarmordev/TensorFold/pull/168) targets that branch.
 - **Removal:** drop 0002 once the pinned NVFP4 engine supports both lane counts. Verify the reference
   cache port, recompute the patched head and requalify the variant.
+
+### 16. Drama 3 Metal: multi-entry voice prefix cache, frame bursts, speech slot release
+
+- **Here:** `tools/speech/drama3/patches/engine-macos/0001-drama-metal-voice-prefix-cache-frame-bursts-and-slot-release.patch`,
+  applied by `setup-macos.sh` after drama-tensorfold's Mac NVFP4 series (`1553cc4e`), to HEAD `6291a758…`.
+- **Upstream files:** TensorFold `zig/src/native/drama_host.zig`, `zig/src/native/drama_open.zig`,
+  `zig/src/core/engine_api.zig`, `zig/src/server/cli.zig`, `zig/src/server/speech.zig`, and the new
+  `zig/src/native/drama_prefix_metal.zig`.
+- **What and why:** the Metal host kept one recurrent-state snapshot per lane and no KV copies, so every change of
+  voice re-prefilled the new voice's 280–431 reference rows (4.3–5.9 s to first audio). The patch keeps six host
+  copies of the KV rows of every full-attention backbone and tower layer plus the recurrent state, keyed by the prompt
+  rows through the tower's lookahead row and bounded by entries and bytes (`--prefix-cache`, `--prefix-cache-gib`);
+  a hit restores them and resumes at the same chunk boundary an uncached pass uses, so cached and uncached PCM are
+  byte-identical. It also generates frames in bursts (1, then 4, 8, 16) and decodes the codec in chunks of up to 16
+  (warm RTF p50 0.763 to 0.606), and releases the server's `speech_inflight` slot as soon as the engine work is done
+  rather than after the reply is written: the old release raced a client that sent its next request as soon as it read
+  the last chunk into `503 speech output capacity is full`.
+- **Upstream today:** TensorFold main has the single-snapshot Metal cache from #1237 (`a06a4dff`), not a multi-entry
+  cache; the slot release race is in the same `speech.zig` on main.
+- **General?** Yes: the cache is a general LRU over a prompt's invariant prefix, the slot release is a general server
+  fix, and the burst sizing is host policy. The flags are explicit CLI options, not environment variables.
+- **PR:** not opened yet: no public push or PR without JJ's go-ahead. The patch, host tests and Mac receipts are ready;
+  the upstream PR should present the cache as an opt-in entry/byte budget, the slot release, and the burst policy.
+- **Next:** open the upstream PR when JJ approves; drop `patches/engine-macos/` when upstream includes it.
+

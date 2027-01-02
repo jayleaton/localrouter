@@ -1,0 +1,13 @@
+{
+ "backend": "metal",
+ "estimator": "topk_truncated_kl_approx",
+ "fallback_policy": "cand_min_log_prob_minus_2",
+ "mean_kl": 0.0020288543750562426,
+ "peak_kl": 0.0020288543750562426,
+ "tokens_compared": 1,
+ "top_k": 64,
+ "top1_match_rate": 1.0,
+ "missing_support_count": 1,
+ "ref_support_entries": 64,
+ "note": "candidate = SubFrame Metal core prefill logits; reference = NumPy float32 forward of the same checkpoint (round-to-nearest bf16), token 3668"
+}

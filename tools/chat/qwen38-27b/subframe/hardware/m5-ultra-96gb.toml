@@ -1,0 +1,27 @@
+# Apple M5 Ultra (96 GiB unified memory): single rank, Metal 4 neural accelerators.
+[chip]
+arch = "apple"
+gpu = "apple_m5_ultra"
+ranks = 1
+sku = "Apple M5 Ultra"
+memory_gib = 96
+unified = true
+
+[comm]
+transport = "none"
+
+[memory]
+floor_gib = 4.0
+gate_gib = "by-recipe"
+drop_caches = false
+
+[roofline]
+source = "measured"
+receipt = "receipts/roofline-m5-ultra-96gb.json"
+fp4_tflops = 98.3
+fp8_tflops = 103.5
+bf16_tflops = 98.8
+dram_gbps = 1043.3
+
+[bench]
+note = "measured on Apple M5 Ultra (64 GPU cores, 96 GiB): 1043.3 GB/s read, 1095.7 GB/s copy, FP16 100.4 / BF16 98.8 / INT8 186.4 / FP4 98.3 TFLOPS; numbers from one host do not predict another host"

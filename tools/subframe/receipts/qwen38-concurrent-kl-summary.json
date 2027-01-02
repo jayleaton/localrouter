@@ -1,0 +1,108 @@
+{
+ "regimes": {
+  "concurrent_c1": {
+   "scored_tokens": 256,
+   "top_k": 64,
+   "mean_kl": 0.0,
+   "p95_kl": 0.0,
+   "p99_kl": 0.0,
+   "peak_kl": 0.0,
+   "top1_match_rate": 1.0,
+   "top1_matches": 256,
+   "missing_support_count": 0,
+   "missing_support_rows": 0,
+   "finite": true
+  },
+  "concurrent_c2": {
+   "scored_tokens": 512,
+   "top_k": 64,
+   "mean_kl": 0.0,
+   "p95_kl": 0.0,
+   "p99_kl": 0.0,
+   "peak_kl": 0.0,
+   "top1_match_rate": 1.0,
+   "top1_matches": 512,
+   "missing_support_count": 0,
+   "missing_support_rows": 0,
+   "finite": true
+  },
+  "concurrent_c3": {
+   "scored_tokens": 768,
+   "top_k": 64,
+   "mean_kl": 0.0,
+   "p95_kl": 0.0,
+   "p99_kl": 0.0,
+   "peak_kl": 0.0,
+   "top1_match_rate": 1.0,
+   "top1_matches": 768,
+   "missing_support_count": 0,
+   "missing_support_rows": 0,
+   "finite": true
+  },
+  "concurrent_c4": {
+   "scored_tokens": 1024,
+   "top_k": 64,
+   "mean_kl": 0.0,
+   "p95_kl": 0.0,
+   "p99_kl": 0.0,
+   "peak_kl": 0.0,
+   "top1_match_rate": 1.0,
+   "top1_matches": 1024,
+   "missing_support_count": 0,
+   "missing_support_rows": 0,
+   "finite": true
+  },
+  "concurrent_c5": {
+   "scored_tokens": 1280,
+   "top_k": 64,
+   "mean_kl": 0.0,
+   "p95_kl": 0.0,
+   "p99_kl": 0.0,
+   "peak_kl": 0.0,
+   "top1_match_rate": 1.0,
+   "top1_matches": 1280,
+   "missing_support_count": 0,
+   "missing_support_rows": 0,
+   "finite": true
+  },
+  "concurrent_c6": {
+   "scored_tokens": 1536,
+   "top_k": 64,
+   "mean_kl": 0.0,
+   "p95_kl": 0.0,
+   "p99_kl": 0.0,
+   "peak_kl": 0.0,
+   "top1_match_rate": 1.0,
+   "top1_matches": 1536,
+   "missing_support_count": 0,
+   "missing_support_rows": 0,
+   "finite": true
+  },
+  "concurrent_c7": {
+   "scored_tokens": 1792,
+   "top_k": 64,
+   "mean_kl": 0.0,
+   "p95_kl": 0.0,
+   "p99_kl": 0.0,
+   "peak_kl": 0.0,
+   "top1_match_rate": 1.0,
+   "top1_matches": 1792,
+   "missing_support_count": 0,
+   "missing_support_rows": 0,
+   "finite": true
+  },
+  "concurrent_c8": {
+   "scored_tokens": 2048,
+   "top_k": 64,
+   "mean_kl": 0.0,
+   "p95_kl": 0.0,
+   "p99_kl": 0.0,
+   "peak_kl": 0.0,
+   "top1_match_rate": 1.0,
+   "top1_matches": 2048,
+   "missing_support_count": 0,
+   "missing_support_rows": 0,
+   "finite": true
+  }
+ }
+}

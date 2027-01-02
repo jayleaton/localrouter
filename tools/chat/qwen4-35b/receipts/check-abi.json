@@ -1,0 +1,36 @@
+{
+ "abi_version": "1.0",
+ "backend": "metal",
+ "capabilities": {
+  "backend": "metal",
+  "bits_per_weight": 4.08,
+  "drafter": "DFlash2",
+  "family": "qwen4_moe",
+  "lang": "zig",
+  "layers": 40,
+  "max_draft_width": 7,
+  "model_id": "qwen4-35b-a3b-metal",
+  "quant": "exl3",
+  "speculative": true,
+  "vision": true,
+  "vocab_size": 248320
+ },
+ "checks": [
+  "vtable",
+  "probe_caps",
+  "create_and_load",
+  "describe_and_json",
+  "slot_lifecycle",
+  "prefill_decode_verify",
+  "slot_cow",
+  "step_buffer_and_geometry",
+  "unknown_step_flag_rejection",
+  "batch_commit_preflight_atomicity",
+  "logits_topk"
+ ],
+ "core": "recipe/zig-out/lib/libqwen4_35b_a3b_metal.dylib",
+ "max_batch_slots": 4,
+ "model_id": "qwen4-35b-a3b-metal",
+ "status": "ok",
+ "vocab_size": 248320
+}

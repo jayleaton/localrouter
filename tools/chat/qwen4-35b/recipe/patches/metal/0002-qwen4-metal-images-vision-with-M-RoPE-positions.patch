@@ -1,0 +1,989 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:30:21 +0800
+Subject: [PATCH 02/23] qwen4 metal: images (--vision) with M-RoPE positions
+
+With --vision the EXL3 checkpoint loads its image tower beside the language
+model; tower rows replace the image placeholders in every hyper-connection
+stream, and attention and indexer rows turn by each slot's (t, h, w) under
+interleaved M-RoPE (transformers' get_rope_index frame), so text-only
+requests keep the tokens they got without the flag and later turns keep
+their prefix positions. Documented in docs/vision.md.
+---
+ docs/vision.md                                |  26 ++++-
+ zig/build/qwen4_qsa_norm_host.zig             |   2 +
+ zig/qwen4_projection_bodies.zig               |  10 +-
+ zig/src/families/qwen4/batch_state.zig        |   2 +-
+ zig/src/families/qwen4/config.zig             |   9 +-
+ zig/src/families/qwen4/cuda_attention.zig     |   4 +-
+ zig/src/families/qwen4/engine.zig             |   9 +-
+ zig/src/families/qwen4/gpu_ops.zig            |   6 +
+ zig/src/families/qwen4/image_rows.zig         |  39 +++++++
+ .../families/qwen4/lane_snapshots_test.zig    |   8 +-
+ zig/src/families/qwen4/lanes_adapter.zig      |  43 +++++++-
+ zig/src/families/qwen4/lanes_vision_test.zig  |  72 ++++++++++++
+ zig/src/families/qwen4/metal_attention.zig    |  14 ++-
+ .../families/qwen4/metal_attention_source.zig |   4 +
+ zig/src/families/qwen4/metal_gpu.zig          |   2 +-
+ zig/src/families/qwen4/native_host.zig        |  24 +++-
+ zig/src/families/qwen4/qsa_norm_reference.zig |  13 ++-
+ zig/src/families/qwen4/qwen4.zig              |   5 +
+ zig/src/families/qwen4/rope.zig               |  46 ++++++++
+ zig/src/families/qwen4/state.zig              |   2 +
+ zig/src/native/qwen4_cuda.zig                 |   2 +-
+ zig/src/native/qwen4_images.zig               | 104 ++++++++++++++++++
+ zig/src/native/qwen4_metal.zig                |   4 +-
+ .../qwen4/metal_attention_launch_test.zig     |  22 ++--
+ 24 files changed, 439 insertions(+), 33 deletions(-)
+ create mode 100644 zig/src/families/qwen4/image_rows.zig
+ create mode 100644 zig/src/families/qwen4/lanes_vision_test.zig
+ create mode 100644 zig/src/families/qwen4/rope.zig
+ create mode 100644 zig/src/native/qwen4_images.zig
+
+diff --git a/docs/vision.md b/docs/vision.md
+index f42700d25..a84d8b774 100644
+--- a/docs/vision.md
++++ b/docs/vision.md
+@@ -155,7 +155,7 @@ For Qwen, each image request carries its own multimodal rotary positions and con
+ 
+ `tensorfold-native serve` takes `--vision`, `--vision-max-images` (default 4), `--vision-image-tokens` (default
+ 4,096; 13,312 for Nemotron 3.5 Super VL) and `--vision-image-share` (`request`, the default, or `fixed`) for engines
+-that read images: GLM-5.3-Flash, Qwen3.8-27B, Qwen3.8 Flash Next, Gemma 4
++that read images: GLM-5.3-Flash, Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B (EXL3, Metal), Gemma 4
+ [31B](recipes/gemma-4-native.md#images) and [12B](recipes/gemma-4-12b-native.md#images), Step-5-Preview and Inkling 2 Mini on one
+ Mac, GLM-5.3-Flash on [CUDA ranks](recipes/glm-5.3-flash-cuda.md#requests) and Nemotron 3.5 Super VL on CUDA. Other
+ native engines refuse the flag at startup.
+@@ -297,6 +297,30 @@ get the tokens they got without the flag.
+   test clips the served prompt was as long as the processor's (239, 387 and 8,215 tokens); a 30-second 720p clip takes
+   3.2 s to its first token.
+ 
++### Qwen4-35B-A3B (EXL3) on Metal
++
++With `--vision`, the EXL3 Qwen4-35B-A3B loads its checkpoint's image tower (the 333 bf16 `model.visual.*` tensors in
++`model-vision.safetensors`, 2,048-wide output) beside the language model, run by the same code
++(`zig/src/core/qwen_vl/`); images are prepared as above. Its rows replace the `<|image_pad|>` embeddings in all four
++hyper-connection streams, and every attention and indexer row turns by its slot's (t, h, w) under interleaved M-RoPE
++(sections 11, 11 and 10): transformers' `get_rope_index` frame, so a later turn's prefix keeps its positions. The
++indexer's pooled keys turn at their block's first row. Text rows sit at (p, p, p), so text-only requests get the
++tokens they got without the flag. One prompt pass at a time holds the image rows; another image request waits in the
++queue until that pass ends. Video parts are refused.
++
++- **Prompt cache:** a later turn resumes past its images (a turn that adds an image resumed 1,643 of 1,728 tokens) and
++  equals the cache off's reply; the tower skips images the kept state holds.
++- **Memory:** the tower, its scratch and a pass's rows take 1.74 GiB at the default 4,096 image tokens (weights 0.83).
++  They load before the engine sizes its streams, so the load limit counts them; resident memory grew 0.83 GiB at load
++  and 1.1 GiB after a 4,096-token image.
++- **Checks on an M5 Ultra:** teacher-forced on transformers' bf16 replies to four pictures (211 steps, to each reply's
++  end of turn), KL 0.047 and the same top token at 93.4% of steps (text: 0.021 and 95.8%). The reference ran its tower
++  in bf16; the served tower's rows are closer to transformers' float32 tower (mean row error 2.7 to 3.4%) than its
++  bf16 run is (4.1 to 5.2%), and transformers' float32 rows score 0.049 against the same reference, its CPU bf16 rows
++  0.036. Four requests at once equal each alone, beside text too; two images in one message, images across turns,
++  64 x 64, 3,840 x 2,160 (sized down to 4,096 tokens) and an https URL (`--vision-urls`) serve. The tower takes 15 ms
++  for a 70-token picture, 0.45 s for 1,564 tokens and 3.1 s for 4,096.
++
+ ### Video on the native server
+ 
+ With `--vision`, GLM-5.3-Flash also reads `video_url` parts in user messages (Flash Next too, in its own layout above),
+diff --git a/zig/build/qwen4_qsa_norm_host.zig b/zig/build/qwen4_qsa_norm_host.zig
+index 0e09ac625..eb75715bb 100644
+--- a/zig/build/qwen4_qsa_norm_host.zig
++++ b/zig/build/qwen4_qsa_norm_host.zig
+@@ -19,6 +19,8 @@ pub fn generate(a: std.mem.Allocator) ![]const u8 {
+             "struct TF_RotaryScalar { float frequency,angle,cosine,sine,co,si; };\nconstexpr int RATIO=8;\n",
+             try edit.function(all, "inline TF_RotaryScalar tf_rotary_scalar("),
+             "\n",
++            try edit.function(all, "inline int q4_axis("),
++            "\n",
+             if (control == .nan or control == .repeat) try edit.function(all, "inline float qwen4_qsa_control(") else "",
+             "\n",
+             try edit.function(all, "void qwen4_attn_prep("),
+diff --git a/zig/qwen4_projection_bodies.zig b/zig/qwen4_projection_bodies.zig
+index dfd9240f0..0245d38a0 100644
+--- a/zig/qwen4_projection_bodies.zig
++++ b/zig/qwen4_projection_bodies.zig
+@@ -304,7 +304,7 @@ export fn qwen4MetalAttentionLoad(out: *MetalAttention, d: *const metal.Device,
+     return true;
+ }
+ export fn qwen4MetalAttentionEncode(out: *MetalAttention, session: *metal.CommandSession, p: *const family.cuda_attention.Call, v: *const [18]MetalAttention.View) bool {
+-    out.encode(session, p.*, v.*) catch return false;
++    out.encode(session, p.*, v.*, &plain_rope) catch return false;
+     return true;
+ }
+ export fn qwen4MetalAttentionClose(out: *MetalAttention) void {
+@@ -487,3 +487,11 @@ export fn qwen4NativeMetalQsaAttnSuiteOpen(device: *const metal.Device, queue: *
+ export fn qwen4NativeMetalQsaAttnSuiteClose(s: *MetalQsaAttnSuite) void {
+     s.destroy();
+ }
++/// Text positions: one slot's on all three M-RoPE axes.
++const PlainRope = struct {
++    pub fn position(_: *const PlainRope, p: usize) [3]i32 {
++        const slot: i32 = @intCast(p);
++        return .{ slot, slot, slot };
++    }
++};
++const plain_rope: PlainRope = .{};
+diff --git a/zig/src/families/qwen4/batch_state.zig b/zig/src/families/qwen4/batch_state.zig
+index aa2017f9f..460bbcf7d 100644
+--- a/zig/src/families/qwen4/batch_state.zig
++++ b/zig/src/families/qwen4/batch_state.zig
+@@ -3,7 +3,7 @@ const std = @import("std");
+ pub fn Batch(comptime S: type) type {
+     return struct {
+         const Self = @This();
+-        pub const Segment = struct { state: *S, tokens: []const u32 };
++        pub const Segment = struct { state: *S, tokens: []const u32, images: ?*const @import("image_rows.zig").Rows = null };
+         items: []const Segment,
+         pub fn segments(b: *const Self) []const Segment {
+             return b.items;
+diff --git a/zig/src/families/qwen4/config.zig b/zig/src/families/qwen4/config.zig
+index 25dfe95d7..43d7a78d8 100644
+--- a/zig/src/families/qwen4/config.zig
++++ b/zig/src/families/qwen4/config.zig
+@@ -27,6 +27,8 @@ pub const Config = struct {
+     kv_heads: usize,
+     head_dim: usize,
+     rotary: usize,
++    /// Interleaved M-RoPE axis widths (t, h, w) over the rotary pairs; text rows use one position on all three.
++    mrope: [3]usize = .{ 11, 11, 10 },
+     theta: f64,
+     key_heads: usize,
+     value_heads: usize,
+@@ -167,7 +169,11 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
+     if (rd != @floor(rd) or rd > @as(f64, @floatFromInt(std.math.maxInt(u32)))) return p.reject("partial_rotary_factor");
+     const rotary: usize = @intFromFloat(rd);
+     // Text tokens carry one position on all three axes, so any section split gives plain RoPE's angles exactly.
+-    if (rope.get("mrope_section")) |v| if (v != .null) try section(v, p);
++    var mrope: [3]usize = .{ 11, 11, 10 };
++    if (rope.get("mrope_section")) |v| if (v != .null) {
++        try section(v, p);
++        for (v.array.items, &mrope) |w, *m| m.* = @intCast(w.integer);
++    };
+     const eps = try f.number(text.get("rms_norm_eps") orelse return p.reject("rms_norm_eps"), "rms_norm_eps", p);
+     if (eps <= 0 or eps > std.math.floatMax(f32) or @as(f32, @floatCast(eps)) == 0) return p.reject("rms_norm_eps");
+     const gate = text.get("output_gate_type") orelse .null;
+@@ -193,6 +199,7 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
+         .kv_heads = nkv,
+         .head_dim = hd,
+         .rotary = rotary,
++        .mrope = mrope,
+         .theta = theta,
+         .eps = @floatCast(eps),
+         .key_heads = try f.int(text, "linear_num_key_heads", p),
+diff --git a/zig/src/families/qwen4/cuda_attention.zig b/zig/src/families/qwen4/cuda_attention.zig
+index dda9e4f37..a7355e109 100644
+--- a/zig/src/families/qwen4/cuda_attention.zig
++++ b/zig/src/families/qwen4/cuda_attention.zig
+@@ -10,13 +10,15 @@ pub const Geometry = struct {
+     rotary: usize,
+     ratio: usize,
+     top: usize,
++    /// Interleaved M-RoPE widths: pair i is h if i % 3 == 1 and i < 3h, w if i % 3 == 2 and i < 3w, else t.
++    mrope: [3]usize = .{ 11, 11, 10 },
+     pub fn of(c: *const cfg.Config, p: *cfg.Problem) !Geometry {
+         if (c.head_dim != 256) return p.reject("head_dim");
+         if (c.heads / c.kv_heads > 16) return p.reject("num_key_value_heads");
+         if (c.index_dim != 128) return p.reject("indexer_head_dim");
+         if (c.index_heads > 8) return p.reject("indexer_n_heads");
+         if (c.index_ratio > 1024) return p.reject("indexer_compress_ratio");
+-        const out: Geometry = .{ .heads = c.heads, .kv = c.kv_heads, .index_heads = c.index_heads, .index_dim = c.index_dim, .rotary = c.rotary, .ratio = c.index_ratio, .top = c.index_budget / c.index_ratio };
++        const out: Geometry = .{ .heads = c.heads, .kv = c.kv_heads, .index_heads = c.index_heads, .index_dim = c.index_dim, .rotary = c.rotary, .ratio = c.index_ratio, .top = c.index_budget / c.index_ratio, .mrope = c.mrope };
+         try out.validate();
+         return out;
+     }
+diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
+index 9682e0982..ead79739a 100644
+--- a/zig/src/families/qwen4/engine.zig
++++ b/zig/src/families/qwen4/engine.zig
+@@ -167,9 +167,16 @@ pub fn Engine(comptime G: type) type {
+                 for (items) |item| item.state.base_valid = false;
+                 e.gpu.discard();
+             }
++            var splices: std.ArrayList(@import("image_rows.zig").Splice) = .empty;
++            defer splices.deinit(e.a);
++            off = 0;
++            for (items) |item| {
++                if (item.images) |rows| try @import("image_rows.zig").splices(&splices, e.a, rows.*, item.state.pos, item.tokens.len, off, e.c.hidden);
++                off += item.tokens.len;
++            }
+             try e.scratch.rewind(0);
+             try batch.begin();
+-            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace };
++            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .splices = splices.items };
+             const logits = try graph.forward(&ops, geometry, &batch, tokens);
+             off = 0;
+             for (items) |item| {
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index bee500ed5..3b39ddf1e 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -17,6 +17,7 @@ pub fn Ops(comptime G: type) type {
+         host: std.mem.Allocator,
+         problem: *cfg.Problem,
+         hidden: ?Tensor = null,
++        splices: []const @import("image_rows.zig").Splice = &.{}, // image rows over their placeholders' embeddings
+         layer_mark: usize = 0,
+         trace: ?@import("node_trace.zig").Sink(B) = null,
+         trace_layer: ?usize = null,
+@@ -50,6 +51,11 @@ pub fn Ops(comptime G: type) type {
+                 try o.model.weights.lookup(o.model.embedding, token, row, o.problem);
+                 for (0..streams) |s| try o.scratch.backend.write(h.buffer, h.offset + (r * streams + s) * hidden * 2, std.mem.sliceAsBytes(row));
+             }
++            // as HF's masked_scatter: an image row replaces the embedding, then every HC stream starts from it
++            for (o.splices) |sp| for (0..sp.n) |i| for (0..streams) |s| {
++                if (sp.src.len != sp.n * hidden or sp.row + sp.n > tokens.len) return error.Qwen4ImageRows;
++                try o.scratch.backend.write(h.buffer, h.offset + ((sp.row + i) * streams + s) * hidden * 2, std.mem.sliceAsBytes(sp.src[i * hidden ..][0..hidden]));
++            };
+             try o.note(null, "", "embed", h);
+             o.hidden = h;
+             o.layer_mark = o.scratch.used;
+diff --git a/zig/src/families/qwen4/image_rows.zig b/zig/src/families/qwen4/image_rows.zig
+new file mode 100644
+index 000000000..0bfa28d74
+--- /dev/null
++++ b/zig/src/families/qwen4/image_rows.zig
+@@ -0,0 +1,39 @@
++//! A prompt pass's image rows: the tower's merged rows (bf16, model width) over its placeholders' embeddings.
++const std = @import("std");
++
++/// One image's `n` placeholder rows from prompt row `at`, read from the tower's rows from row `row`.
++pub const Span = struct { at: u32, n: u32, row: u32 };
++/// A stream's encoded images: the tower's rows (row-major, `hidden` wide) and where each image's sit in the prompt.
++pub const Rows = struct { rows: []const u16, spans: []const Span };
++/// `n` batch rows from batch row `row` that take `src` (n x hidden) instead of their token's embedding.
++pub const Splice = struct { row: usize, n: usize, src: []const u16 };
++
++/// The splices of a segment of `len` rows from prompt row `start`, sitting at batch row `off`.
++pub fn splices(out: *std.ArrayList(Splice), a: std.mem.Allocator, r: Rows, start: usize, len: usize, off: usize, hidden: usize) !void {
++    for (r.spans) |s| {
++        const lo = @max(@as(usize, s.at), start);
++        const hi = @min(@as(usize, s.at) + s.n, start + len);
++        if (lo >= hi) continue;
++        const from = (@as(usize, s.row) + (lo - s.at)) * hidden;
++        const n = hi - lo;
++        if (from + n * hidden > r.rows.len) return error.Qwen4ImageRows;
++        try out.append(a, .{ .row = off + lo - start, .n = n, .src = r.rows[from..][0 .. n * hidden] });
++    }
++}
++
++test "Qwen4 image rows: a chunk takes only its own part of each image, at its batch rows" {
++    const t = std.testing;
++    var rows: [10 * 2]u16 = undefined;
++    for (&rows, 0..) |*x, i| x.* = @intCast(i);
++    // image A: prompt rows 3..7 from tower row 0; image B: prompt rows 9..15 from tower row 4
++    const r: Rows = .{ .rows = &rows, .spans = &.{ .{ .at = 3, .n = 4, .row = 0 }, .{ .at = 9, .n = 6, .row = 4 } } };
++    var out: std.ArrayList(Splice) = .empty;
++    defer out.deinit(t.allocator);
++    // the chunk covers prompt rows 5..11 and sits at batch row 2
++    try splices(&out, t.allocator, r, 5, 6, 2, 2);
++    try t.expectEqual(@as(usize, 2), out.items.len);
++    try t.expectEqual(Splice{ .row = 2, .n = 2, .src = rows[4..8] }, out.items[0]);
++    try t.expectEqual(Splice{ .row = 6, .n = 2, .src = rows[8..12] }, out.items[1]);
++    out.clearRetainingCapacity();
++    try t.expectError(error.Qwen4ImageRows, splices(&out, t.allocator, .{ .rows = rows[0..4], .spans = r.spans }, 0, 16, 0, 2));
++}
+diff --git a/zig/src/families/qwen4/lane_snapshots_test.zig b/zig/src/families/qwen4/lane_snapshots_test.zig
+index ba77cfa32..f2b9fd7e2 100644
+--- a/zig/src/families/qwen4/lane_snapshots_test.zig
++++ b/zig/src/families/qwen4/lane_snapshots_test.zig
+@@ -39,7 +39,11 @@ test "Qwen4 shared prompt cache: native states obey budget, restore and retain a
+ test "Qwen4 native serve admission: unsupported switches name their refusal before backend construction" {
+     const native = @import("native_host.zig");
+     const base: Api.Open = .{ .dir = "fixture", .model_type = "qwen4" };
+-    try t.expectEqual(@as(?[]const u8, null), native.refusal(base));
++    try t.expectEqual(@as(?[]const u8, null), native.refusal(base, false));
++    var images = base;
++    images.vision = .{};
++    try t.expect(std.mem.indexOf(u8, native.refusal(images, false).?, "--vision") != null);
++    try t.expectEqual(@as(?[]const u8, null), native.refusal(images, true));
+     const Case = struct { field: []const u8, value: Api.Open };
+     const cases = [_]Case{
+         .{ .field = "--tp", .value = blk: {
+@@ -73,5 +77,5 @@ test "Qwen4 native serve admission: unsupported switches name their refusal befo
+             break :blk v;
+         } },
+     };
+-    for (cases) |item| try t.expect(std.mem.indexOf(u8, native.refusal(item.value).?, item.field) != null);
++    for (cases) |item| try t.expect(std.mem.indexOf(u8, native.refusal(item.value, true).?, item.field) != null);
+ }
+diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
+index 1399da189..870286bc7 100644
+--- a/zig/src/families/qwen4/lanes_adapter.zig
++++ b/zig/src/families/qwen4/lanes_adapter.zig
+@@ -1,20 +1,28 @@
+ //! The shared lane core schedules native forwards; this adapter owns only stable stream slots and draw handles.
+ const std = @import("std");
+ const cfg = @import("config.zig");
++const image_rows = @import("image_rows.zig");
++const Rope = @import("rope.zig").Rope;
+ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
++    return WithVision(E, D, L, void);
++}
++/// `V` (void: text only) lays out a stream's image rows (`layout`) and runs its images through the tower (`encode`).
++pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime V: type) type {
+     const be = L.backend;
+     const B = E.Storage;
+     return struct {
+         const Self = @This();
+         pub const Stream = L.Stream;
+         pub const Snap = @import("snapshot.zig").Snapshot(B);
+-        pub const Lane = struct { stream: ?*L.Stream = null, slot: ?*E.Slot = null, filled: usize = 0, handle: u64 = 0, value: ?u32 = null };
++        pub const Lane = struct { stream: ?*L.Stream = null, slot: ?*E.Slot = null, filled: usize = 0, handle: u64 = 0, value: ?u32 = null, images: ?image_rows.Rows = null };
+         a: std.mem.Allocator,
+         e: *E,
+         d: *D,
+         lanes: []Lane,
+         next_handle: u64 = 1,
+         key: [32]u8,
++        vision: if (V == void) void else ?*V = if (V == void) {} else null,
++        image_fill: ?*const L.Stream = null, // the prompt pass whose images the vision rows hold, until it ends
+         pub fn init(a: std.mem.Allocator, e: *E, d: *D) !Self {
+             const lanes = try a.alloc(Lane, e.o.streams);
+             @memset(lanes, .{});
+@@ -46,12 +54,18 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+         pub fn acquire(l: *Self, s: *L.Stream) !*Lane {
+             if (!l.e.healthy()) return error.Qwen4EngineFailed;
+             if (s.prompt_len == 0 or s.prompt_len > l.e.o.capacity or s.max_new > l.e.o.capacity - s.prompt_len) return error.Qwen4Context;
+-            if (s.images.len > 0 or s.embedding != null) return error.Qwen4TextOnly;
++            if (s.embedding != null) return error.Qwen4TextOnly;
++            const rope = try l.layout(s);
+             if (s.logprobs != null or s.prompt_logprobs != null) return error.Qwen4LogprobsUnsupported;
+             for (s.prompt()) |token| if (token >= l.e.c.vocab) return error.TokenOutOfRange;
+             for (l.lanes) |*lane| if (lane.stream == null) {
+                 const slot = try l.e.lease();
+                 lane.* = .{ .stream = s, .slot = slot };
++                errdefer {
++                    l.e.release(slot) catch l.e.fail();
++                    lane.* = .{};
++                }
++                slot.state.rope = rope;
+                 if (s.reuse.saved) |ptr| {
+                     const snap: *Snap = @ptrCast(@alignCast(ptr));
+                     l.restore(lane, snap) catch |err| {
+@@ -63,12 +77,33 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+                     };
+                 }
+                 lane.filled = slot.state.pos;
++                try l.encode(lane);
+                 s.cached = @intCast(lane.filled);
+                 s.fill_at.store(@intCast(lane.filled), .release);
+                 return lane;
+             };
+             return error.Qwen4NoStreamSlot;
+         }
++        /// `s`'s M-RoPE frame; an image prompt waits (LaneMemory) while another pass holds the vision rows.
++        fn layout(l: *Self, s: *const L.Stream) !Rope {
++            if (s.images.len == 0) return .{};
++            if (comptime V == void) return error.Qwen4TextOnly;
++            const v = l.vision orelse return error.Qwen4TextOnly;
++            if (l.image_fill != null and l.image_fill != s) return error.LaneMemory;
++            return Rope.of(try v.layout(s));
++        }
++        /// The tower's rows of the images the pass has yet to fill; the vision rows are its own until it ends.
++        fn encode(l: *Self, lane: *Lane) !void {
++            if (comptime V == void) return;
++            const s = lane.stream.?;
++            if (s.images.len == 0) return;
++            lane.images = try l.vision.?.encode(s, lane.filled);
++            if (lane.images != null) l.image_fill = s;
++        }
++        fn imagesDone(l: *Self, lane: *Lane) void {
++            lane.images = null;
++            if (lane.stream != null and l.image_fill == lane.stream) l.image_fill = null;
++        }
+         pub fn restore(l: *Self, lane: *Lane, snap: *Snap) !void {
+             const slot = lane.slot.?;
+             const s = lane.stream.?;
+@@ -106,7 +141,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+                 break;
+             };
+             var problem: cfg.Problem = .{};
+-            try l.e.forward(&.{.{ .state = &lane.slot.?.state, .tokens = s.prompt()[lane.filled..end] }}, E.NoDraw{}, &problem);
++            try l.e.forward(&.{.{ .state = &lane.slot.?.state, .tokens = s.prompt()[lane.filled..end], .images = if (lane.images) |*r| r else null }}, E.NoDraw{}, &problem);
+             try l.e.keep(lane.slot.?, end - lane.filled);
+             l.e.backend.drain() catch |err| {
+                 l.e.fail();
+@@ -114,6 +149,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+             };
+             if (comptime E.Gpu.kind == .metal) L.prefill_widths.completed(l.a, s, end - lane.filled);
+             lane.filled = end;
++            if (end == s.prompt_len) l.imagesDone(lane);
+             s.fill_at.store(@intCast(end), .release);
+             for (s.reuse.marks) |cut| if (cut == end) {
+                 if (s.reuse.hook) |hook| hook.at(hook.ptr, s, @intCast(end));
+@@ -268,6 +304,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+         fn release(p: *anyopaque, s: *L.Stream) void {
+             const l = self(p);
+             const lane = l.find(s) catch return;
++            l.imagesDone(lane);
+             l.e.release(lane.slot.?) catch {
+                 l.e.fail();
+             };
+diff --git a/zig/src/families/qwen4/lanes_vision_test.zig b/zig/src/families/qwen4/lanes_vision_test.zig
+new file mode 100644
+index 000000000..33d630186
+--- /dev/null
++++ b/zig/src/families/qwen4/lanes_vision_test.zig
+@@ -0,0 +1,72 @@
++//! Image prompts through the actual adapter and engine: M-RoPE frame, tower rows, and the pass that holds them.
++const std = @import("std");
++const t = std.testing;
++const a = t.allocator;
++const L = @import("core").lanes;
++const support = @import("engine_test.zig");
++const E = @import("engine.zig").Engine(support.G);
++const D = @import("lanes_adapter_test.zig").D;
++const image_rows = @import("image_rows.zig");
++const Span = @import("rope.zig").Span;
++
++/// A tower stand-in: one 2 x 3 image's frame and rows, and how often it ran.
++const Tower = struct {
++    rows: [6 * 256]u16 = @splat(0x3f80),
++    spans: [1]image_rows.Span = undefined,
++    runs: usize = 0,
++    from: usize = 0,
++    pub fn layout(_: *Tower, s: *const L.Stream) !struct { spans: [1]Span, count: u32, shift: i32 } {
++        const at = s.images[0].at;
++        return .{ .spans = .{.{ .at = at, .rows = 2, .cols = 3, .base = @intCast(at) }}, .count = 1, .shift = @as(i32, @intCast(at)) + 3 - @as(i32, @intCast(at + 6)) };
++    }
++    pub fn encode(v: *Tower, s: *const L.Stream, from: usize) !?image_rows.Rows {
++        v.runs += 1;
++        v.from = from;
++        v.spans = .{.{ .at = s.images[0].at, .n = 6, .row = 0 }};
++        return .{ .rows = &v.rows, .spans = &v.spans };
++    }
++};
++const A = @import("lanes_adapter.zig").WithVision(E, D, L, Tower);
++
++const prompt = [_]u32{ 1, 5, 9, 9, 9, 9, 9, 9, 6, 3 };
++const pixels: [4]f32 = @splat(0);
++const image = [_]L.stream.Image{.{ .pixels = &pixels, .gh = 4, .gw = 6, .at = 2, .tokens = 6 }};
++
++test "Qwen4 lanes: an image prompt takes its frame and rows; another waits while they are held; text after it is plain" {
++    var f = try @import("lanes_adapter_test.zig").Fixture.open();
++    defer f.close();
++    // the text-only adapter refuses an image by name before it takes a slot
++    var refused = try L.Stream.init(a, .{ .id = "refused", .prompt = &prompt, .images = &image, .max_new = 4 });
++    defer refused.deinit(a);
++    try t.expectError(error.Qwen4TextOnly, f.adapter.backend().prefill(&refused));
++    var tower: Tower = .{};
++    var v = try A.init(a, f.e, f.d);
++    defer v.deinitDrained();
++    v.vision = &tower;
++    const b = v.backend();
++    var first = try L.Stream.init(a, .{ .id = "first", .prompt = &prompt, .images = &image, .max_new = 4 });
++    defer first.deinit(a);
++    try t.expect(!try b.vtable.prefill_step.?(b.ptr, &first, 0));
++    const state = &(try v.find(&first)).slot.?.state;
++    try t.expectEqual([3]i32{ 1, 1, 1 }, state.rope.position(1));
++    try t.expectEqual([3]i32{ 2, 3, 3 }, state.rope.position(6));
++    try t.expectEqual([3]i32{ 5, 5, 5 }, state.rope.position(8));
++    try t.expectEqual(@as(usize, 1), tower.runs);
++    try t.expectEqual(@as(usize, 0), tower.from);
++    // the rows are the first pass's until its prompt ends: a second image prompt goes back to the queue, slotless
++    var second = try L.Stream.init(a, .{ .id = "second", .prompt = &prompt, .images = &image, .max_new = 4 });
++    defer second.deinit(a);
++    try t.expectError(error.LaneMemory, b.vtable.prefill_step.?(b.ptr, &second, 0));
++    try t.expectError(error.Qwen4ForeignStream, v.find(&second));
++    while (!try b.vtable.prefill_step.?(b.ptr, &first, 0)) {}
++    try t.expectEqual(@as(?*const L.Stream, null), v.image_fill);
++    try b.prefill(&second);
++    try t.expectEqual(@as(usize, 2), tower.runs);
++    b.release(&first);
++    b.release(&second);
++    var text = try L.Stream.init(a, .{ .id = "text", .prompt = &.{ 1, 2, 3 }, .max_new = 4 });
++    defer text.deinit(a);
++    try b.prefill(&text);
++    try t.expectEqual([3]i32{ 8, 8, 8 }, (try v.find(&text)).slot.?.state.rope.position(8));
++    b.release(&text);
++}
+diff --git a/zig/src/families/qwen4/metal_attention.zig b/zig/src/families/qwen4/metal_attention.zig
+index ac7060697..01544ede5 100644
+--- a/zig/src/families/qwen4/metal_attention.zig
++++ b/zig/src/families/qwen4/metal_attention.zig
+@@ -51,7 +51,8 @@ pub fn Kernels(comptime metal: type) type {
+         fn ints(e: metal.ComputeEncoder, values: []const i32, index: usize) void {
+             e.setBytes(std.mem.sliceAsBytes(values), index);
+         }
+-        pub fn encode(k: *const Self, session: anytype, p: qsa.Call, v: [18]View) !void {
++        /// `rope` gives each slot's (t, h, w): the rows' query and key angles, and pooled blocks' at their first slot.
++        pub fn encode(k: *const Self, session: anytype, p: qsa.Call, v: [18]View, rope: anytype) !void {
+             const g = k.geometry;
+             const z = try sizes(g, p);
+             const plan = try Plan.init(g, p);
+@@ -72,10 +73,16 @@ pub fn Kernels(comptime metal: type) type {
+                 const y = ranges[j];
+                 if (if (x.address <= y.address) y.address - x.address < x.len else x.address - y.address < y.len) return error.Qwen4AttentionAlias;
+             };
++            var pos3: [3 * 128]i32 = undefined;
++            for (0..p.rows) |r| @memcpy(pos3[3 * r ..][0..3], &rope.position(p.start + r));
++            var pool: [1 + 3 * 130]i32 = undefined;
++            if (plan.pool_count > pool.len / 3) return error.Qwen4AttentionShape;
++            pool[0] = @intCast(plan.first_pool);
++            for (0..plan.pool_count) |j| @memcpy(pool[1 + 3 * j ..][0..3], &rope.position((plan.first_pool + j) * g.ratio));
+             var e = try session.encoder();
+             e.setPipeline(k.pipes[0]);
+             bind(e, &.{ v[0], v[1], v[2], v[3], v[5], v[6], v[7], v[10] }, &.{ 0, 2, 3, 4, 6, 7, 8, 9 });
+-            ints(e, plan.positions[0..p.rows], 1);
++            ints(e, pos3[0 .. 3 * p.rows], 1);
+             e.setBytes(std.mem.asBytes(&p.eps), 5);
+             e.dispatchGroups(metal.Size.of(1, g.heads + g.kv + g.index_heads, p.rows), metal.Size.of(256, 1, 1));
+             e.barrier();
+@@ -90,8 +97,7 @@ pub fn Kernels(comptime metal: type) type {
+             if (plan.pool_count > 0) {
+                 e.setPipeline(k.pipes[1]);
+                 bind(e, &.{ v[11], v[4], v[5] }, &.{ 0, 2, 4 });
+-                const first: i32 = @intCast(plan.first_pool);
+-                e.setBytes(std.mem.asBytes(&first), 1);
++                ints(e, pool[0 .. 1 + 3 * plan.pool_count], 1);
+                 e.setBytes(std.mem.asBytes(&p.eps), 3);
+                 e.setBuffer(v[12].buffer, v[12].offset + plan.first_pool * g.index_dim * 2, 5);
+                 e.dispatchGroups(metal.Size.of(1, plan.pool_count, 1), metal.Size.of(128, 1, 1));
+diff --git a/zig/src/families/qwen4/metal_attention_source.zig b/zig/src/families/qwen4/metal_attention_source.zig
+index 41f46ee22..690e11968 100644
+--- a/zig/src/families/qwen4/metal_attention_source.zig
++++ b/zig/src/families/qwen4/metal_attention_source.zig
+@@ -52,6 +52,9 @@ pub fn from(a: std.mem.Allocator, g: qsa.Geometry, texts: [6][]const u8) ![]u8 {
+         .{ "m * 0.25f", "m / float(RATIO)" },      .{ "tf_rotary_scalar(i, 4 * b,", "tf_rotary_scalar(i, RATIO * b," },
+     };
+     for (pool_edits) |e| body[1] = try edit.once(mem, body[1], e[0], e[1]);
++    // Three positions a row (t, h, w), and a block's three after the first block's index: text rows keep their bits.
++    body[0] = try edit.once(mem, body[0], "tf_rotary_scalar(i, POS[r], LOG2BASE)", "tf_rotary_scalar(i, POS[r * 3 + q4_axis(i)], LOG2BASE)");
++    body[1] = try edit.once(mem, body[1], "tf_rotary_scalar(i, RATIO * b, LOG2BASE)", "tf_rotary_scalar(i, START[1 + j * 3 + q4_axis(i)], LOG2BASE)");
+     body[1] = try std.mem.concat(mem, u8, &.{ try std.fmt.allocPrint(mem, "constant constexpr int RATIO = {d};\n", .{g.ratio}), body[1] });
+     body[2] = try integer(mem, body[2], "HI", 4, g.index_heads);
+     body[2] = try integer(mem, body[2], "TOP", 512, g.top);
+@@ -83,6 +86,7 @@ pub fn from(a: std.mem.Allocator, g: qsa.Geometry, texts: [6][]const u8) ![]u8 {
+         "#include <metal_stdlib>\nusing namespace metal;\ntypedef bfloat bfloat16_t;\nstruct TF_RotaryScalar { float frequency, angle, cosine, sine, co, si; };\n",
+         rotary,
+         "\n",
++        try std.fmt.allocPrint(mem, "inline int q4_axis(int i) {{ return (i % 3 == 1 && i < {d}) ? 1 : ((i % 3 == 2 && i < {d}) ? 2 : 0); }}\n", .{ 3 * g.mrope[1], 3 * g.mrope[2] }),
+         try edit.function(texts[3], "inline uint tf_key("),
+         "\n",
+         try edit.function(texts[3], "inline void cut_bin("),
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index 5e4687916..b04ab711f 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -290,7 +290,7 @@ pub fn Gpu(comptime M: type) type {
+                 const buffer = try scratch.take(1, (z.bytes[i] + 3) / 4, .f32);
+                 v[i] = try view(Attention.View, buffer);
+             }
+-            try k.encode(g.backend.commands.?, p, v);
++            try k.encode(g.backend.commands.?, p, v, &state.rope);
+             if (g.trace != null) {
+                 try g.note(layer, "self_attn", "query", v[6], x.rows, g.c.heads * 256, .bf16, 0);
+                 try g.note(layer, "self_attn", "key", v[7], x.rows, g.c.kv_heads * 256, .bf16, 0);
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index 1addec5ac..b82a0cd67 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -2,9 +2,10 @@
+ const std = @import("std");
+ const cfg = @import("config.zig");
+ pub const formats: []const []const u8 = &.{ "bf16", "mlx-q4g32", "mlx-q4g64", "mlx-q4g128", "mlx-q8g32", "mlx-q8g64", "mlx-q8g128", "modelopt-fp8", "modelopt-nvfp4", "exl3" };
+-pub fn refusal(o: anytype) ?[]const u8 {
++/// `images`: the device path reads the checkpoint's image tower (Metal); otherwise --vision is refused.
++pub fn refusal(o: anytype, comptime images: bool) ?[]const u8 {
+     if (o.tp != 1 or o.rank != 0) return "Qwen4: --tp and --rank need the single-device path (1 and 0)";
+-    if (o.vision != null) return "Qwen4: --vision needs a published dense image schema";
++    if (!images and o.vision != null) return "Qwen4: --vision is served on Metal only";
+     if (o.kv8) return "Qwen4: --kv-cache fp8 is unsupported; the exact cache stores bf16";
+     if (o.prompt_int8) return "Qwen4: --prompt-precision int8 is unsupported; activations stay bf16";
+     if (o.precision) |p| if (p != .full) return "Qwen4: --precision checkpoint is unsupported; use full for bf16 activations";
+@@ -48,7 +49,8 @@ test "Qwen4 EXL3 routing: qwen4_moe with quant_method exl3 alone" {
+ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+     const E = P.Engine;
+     const D = P.Drawer;
+-    const A = @import("lanes_adapter.zig").Adapter(E, D, L);
++    const V = if (@hasDecl(P, "Vision")) P.Vision else void;
++    const A = @import("lanes_adapter.zig").WithVision(E, D, L, V);
+     const Hooks = @import("lane_snapshots.zig").Hooks(A, Api.prompt_cache);
+     return struct {
+         const Self = @This();
+@@ -56,6 +58,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+         p: ?*P = null,
+         e: ?*E = null,
+         d: D = undefined,
++        vision: if (V == void) void else ?*V = if (V == void) {} else null, // --vision's tower (loaded first: the budget counts it)
+         adapter: A = undefined,
+         hooks: Hooks = undefined,
+         store: Api.prompt_cache.Store = undefined,
+@@ -114,6 +117,14 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             _ = try @import("native_admission.zig").check(&c, E.Gpu.kind, p);
+             h.p = try P.open(a, io, o);
+             const platform = h.p.?;
++            if (comptime V == void) if (o.vision != null) return p.reject("--vision");
++            if (comptime V != void) if (o.vision) |vo| {
++                if (c.mrope[0] + c.mrope[1] + c.mrope[2] != c.rotary / 2) return p.reject("rope_parameters.mrope_section");
++                h.vision = V.open(a, io, platform, o.dir, vo, c.hidden) catch |err| {
++                    p.reject("vision_config") catch {};
++                    return err;
++                };
++            };
+             const room = try platform.room(a, io);
+             const cache: u64 = if (o.prompt_cache_gib) |g| @intFromFloat(g * 0x1p30) else @min(@as(u64, 8) << 30, room / 10);
+             if (cache > room) return error.Qwen4PathDoesNotFit;
+@@ -138,6 +149,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             h.d = try platform.drawer(a, e.c.vocab, e.plan.rows, e.o.streams);
+             h.drawer_ready = true;
+             h.adapter = try A.init(a, e, &h.d);
++            if (comptime V != void) h.adapter.vision = h.vision;
+             h.adapter_ready = true;
+             h.hooks = .{ .adapter = &h.adapter };
+             h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), .{ .lookahead = 0, .chunk = 16, .warm = .on }, cache);
+@@ -152,7 +164,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             h.core_ready = true;
+             var state = e.slots[0].state;
+             state.pos = 1;
+-            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = @intCast(e.plan.prefill), .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.c.experts > 0) "Qwen4 MoE, EXL3 trellis weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations" });
++            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = @intCast(e.plan.prefill), .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.c.experts > 0) "Qwen4 MoE, EXL3 trellis weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations", .vision = if (comptime V != void) (if (h.vision) |v| v.offer(o.vision.?) else null) else null });
+             h.host.health = .{ .ctx = h, .read = healthy };
+             h.host.explain = .{ .ctx = h, .text = explain };
+             h.host.cache = if (cache > 0) &h.store else null;
+@@ -215,6 +227,10 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 try e.close();
+                 h.e = null;
+             }
++            if (comptime V != void) if (h.vision) |v| {
++                v.deinit();
++                h.vision = null;
++            };
+             if (h.p) |p| {
+                 try p.close();
+                 h.p = null;
+diff --git a/zig/src/families/qwen4/qsa_norm_reference.zig b/zig/src/families/qwen4/qsa_norm_reference.zig
+index e49d6bf12..e2ed2371a 100644
+--- a/zig/src/families/qwen4/qsa_norm_reference.zig
++++ b/zig/src/families/qwen4/qsa_norm_reference.zig
+@@ -24,7 +24,7 @@ pub const Fixture = struct {
+         };
+         const width: usize = if (part == .index or pool) 128 else 256;
+         var f: Fixture = .{ .part = part, .rows = rows, .count = if (pool) 4 else 6, .want = try a.alloc(f64, rows * heads * width), .errors = try a.alloc(f64, rows * heads * width) };
+-        const lengths: []const usize = if (pool) &.{ (rows + 3) * g.ratio * 128 * 2, 128 * 4, 4, (3 + 32) * 4 } else &.{ rows * g.projectionWidth() * 2, 256 * 4, 256 * 4, 128 * 4, rows * 4, (3 + 32) * 4 };
++        const lengths: []const usize = if (pool) &.{ (rows + 3) * g.ratio * 128 * 2, 128 * 4, (1 + 3 * rows) * 4, (3 + 32) * 4 } else &.{ rows * g.projectionWidth() * 2, 256 * 4, 256 * 4, 128 * 4, rows * 3 * 4, (3 + 32) * 4 };
+         var rng = std.Random.DefaultPrng.init(seed);
+         for (f.inputs[0..f.count], lengths, 0..) |*bytes, n, i| {
+             bytes.* = try a.alignedAlloc(u8, .@"16", n);
+@@ -37,8 +37,13 @@ pub const Fixture = struct {
+         rope[1] = 1;
+         rope[2] = 1;
+         for (rope[3..], 0..) |*v, i| v.* = @floatCast(std.math.pow(f64, 10000, -@as(f64, @floatFromInt(i)) / 32));
+-        if (pool) std.mem.bytesAsSlice(i32, f.inputs[2])[0] = 3 else {
+-            for (std.mem.bytesAsSlice(i32, f.inputs[4]), 0..) |*v, i| v.* = @intCast(3 + i);
++        // Text positions: one value on all three M-RoPE axes; the pool reads its blocks' after the first index.
++        if (pool) {
++            const start = std.mem.bytesAsSlice(i32, f.inputs[2]);
++            start[0] = 3;
++            for (start[1..], 0..) |*v, i| v.* = @intCast((3 + i / 3) * g.ratio);
++        } else for (std.mem.bytesAsSlice(i32, f.inputs[4]), 0..) |*v, i| {
++            v.* = @intCast(3 + i / 3);
+         }
+         if (fill == .nonfinite) {
+             const x = std.mem.bytesAsSlice(u16, f.inputs[0]);
+@@ -94,7 +99,7 @@ pub const Fixture = struct {
+             }
+             const inv = sum(squares[0..width], acc, order).div(V.exact(@as(f64, @floatFromInt(width)))).add(V.exact(@as(f32, 1e-6)), .none).rsqrt();
+             for (x[0..width], normed[0..width], 0..) |v, *y, d| y.* = v.mul(inv).mul(V.exact(c.read(.f32, scale, d))).bf();
+-            const position: f64 = if (pool) @floatFromInt((r + 3) * g.ratio) else @floatFromInt(std.mem.bytesAsSlice(i32, f.inputs[4])[r]);
++            const position: f64 = if (pool) @floatFromInt((r + 3) * g.ratio) else @floatFromInt(std.mem.bytesAsSlice(i32, f.inputs[4])[3 * r]);
+             for (normed[0..width], 0..) |v, d| {
+                 var y = v;
+                 if (d < 64) {
+diff --git a/zig/src/families/qwen4/qwen4.zig b/zig/src/families/qwen4/qwen4.zig
+index efddcfea0..84abb7972 100644
+--- a/zig/src/families/qwen4/qwen4.zig
++++ b/zig/src/families/qwen4/qwen4.zig
+@@ -7,6 +7,8 @@ pub const weights = @import("weights.zig");
+ pub const graph = @import("graph.zig");
+ pub const gpu_ops = @import("gpu_ops.zig");
+ pub const batch_state = @import("batch_state.zig");
++pub const image_rows = @import("image_rows.zig");
++pub const rope = @import("rope.zig");
+ pub const native_admission = @import("native_admission.zig");
+ pub const limits_sources = @import("limits_sources.zig");
+ pub const native_host = @import("native_host.zig");
+@@ -66,12 +68,15 @@ test {
+     _ = @import("device_weights_test.zig");
+     _ = @import("state_layout_test.zig");
+     _ = @import("state_test.zig");
++    _ = rope;
++    _ = image_rows;
+     _ = @import("batch_state_test.zig");
+     _ = @import("engine_test.zig");
+     _ = @import("numeric_engine_test.zig");
+     _ = @import("numeric_lanes_test.zig");
+     _ = @import("device_gate_test.zig");
+     _ = @import("lanes_adapter_test.zig");
++    _ = @import("lanes_vision_test.zig");
+     _ = @import("lane_snapshots_test.zig");
+     _ = @import("native_host_test.zig");
+     _ = @import("draw_inputs.zig");
+diff --git a/zig/src/families/qwen4/rope.zig b/zig/src/families/qwen4/rope.zig
+new file mode 100644
+index 000000000..d842507dc
+--- /dev/null
++++ b/zig/src/families/qwen4/rope.zig
+@@ -0,0 +1,46 @@
++//! A stream's M-RoPE positions (core/qwen_vl/rope.zig's Layout): text counts up, image rows sit on their grid.
++const std = @import("std");
++
++pub const max_images = 64;
++pub const Span = struct { at: u32, rows: u32, cols: u32, base: i32 };
++
++pub const Rope = struct {
++    spans: [max_images]Span = undefined,
++    count: u32 = 0,
++    shift: i32 = 0,
++
++    /// Any layout with the same fields (at, rows, cols, base; count; shift).
++    pub fn of(layout: anytype) !Rope {
++        if (layout.count > max_images) return error.Qwen4ImageLayout;
++        var out: Rope = .{ .count = layout.count, .shift = layout.shift };
++        for (layout.spans[0..layout.count], out.spans[0..layout.count]) |s, *d| d.* = .{ .at = s.at, .rows = s.rows, .cols = s.cols, .base = s.base };
++        return out;
++    }
++    /// Slot `p`'s (t, h, w); a text stream's is (p, p, p).
++    pub fn position(r: *const Rope, p: usize) [3]i32 {
++        var shift: i32 = 0;
++        for (r.spans[0..r.count]) |s| {
++            if (p < s.at) break;
++            const k = p - s.at;
++            if (k < @as(usize, s.rows) * s.cols) return .{ s.base, s.base + @as(i32, @intCast(k / s.cols)), s.base + @as(i32, @intCast(k % s.cols)) };
++            shift = s.base + @as(i32, @intCast(@max(s.rows, s.cols))) - @as(i32, @intCast(s.at + s.rows * s.cols));
++        }
++        const t = @as(i32, @intCast(p)) + shift;
++        return .{ t, t, t };
++    }
++};
++
++test "Qwen4 rope: text is plain, an image's rows sit on its grid and later text resumes past its larger side" {
++    const t = std.testing;
++    const text: Rope = .{};
++    try t.expectEqual([3]i32{ 7, 7, 7 }, text.position(7));
++    var r: Rope = .{ .count = 1, .shift = 0 };
++    // 2 x 3 merged rows at prompt row 5: base 5, then text resumes at 5 + max(2, 3) = 8 for row 11 (shift -3)
++    r.spans[0] = .{ .at = 5, .rows = 2, .cols = 3, .base = 5 };
++    r.shift = 5 + 3 - 11;
++    try t.expectEqual([3]i32{ 4, 4, 4 }, r.position(4));
++    try t.expectEqual([3]i32{ 5, 5, 5 }, r.position(5));
++    try t.expectEqual([3]i32{ 5, 6, 7 }, r.position(10));
++    try t.expectEqual([3]i32{ 8, 8, 8 }, r.position(11));
++    try t.expectEqual([3]i32{ 9, 9, 9 }, r.position(12));
++}
+diff --git a/zig/src/families/qwen4/state.zig b/zig/src/families/qwen4/state.zig
+index 691919887..bcda9cc6c 100644
+--- a/zig/src/families/qwen4/state.zig
++++ b/zig/src/families/qwen4/state.zig
+@@ -23,6 +23,8 @@ pub fn State(comptime B: type) type {
+         phase: Phase = .empty,
+         base_valid: bool = false,
+         recorded: [cfg.max_layers]bool = @splat(false),
++        /// Slots' M-RoPE positions: empty (plain) for text; the adapter sets an image prompt's before its pass.
++        rope: @import("rope.zig").Rope = .{},
+         /// Allocation alone queues no writes; reset initializes the frame after ownership has transferred.
+         pub fn open(a: std.mem.Allocator, backend: *B, c: *const cfg.Config, capacity: usize, window: usize, budget: u64) !Self {
+             const layout = try layout_.Layout.of(c, capacity);
+diff --git a/zig/src/native/qwen4_cuda.zig b/zig/src/native/qwen4_cuda.zig
+index 76b2ee48f..db48e471e 100644
+--- a/zig/src/native/qwen4_cuda.zig
++++ b/zig/src/native/qwen4_cuda.zig
+@@ -70,7 +70,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: Api.Ope
+         problem.* = why;
+         return null;
+     }
+-    if (F.native_host.refusal(o)) |why| {
++    if (F.native_host.refusal(o, false)) |why| {
+         problem.* = why;
+         return null;
+     }
+diff --git a/zig/src/native/qwen4_images.zig b/zig/src/native/qwen4_images.zig
+new file mode 100644
+index 000000000..a9e892e5e
+--- /dev/null
++++ b/zig/src/native/qwen4_images.zig
+@@ -0,0 +1,104 @@
++//! Qwen4's images on Metal (--vision): the shared Qwen-VL tower's rows for a prompt pass, and its M-RoPE layout.
++const std = @import("std");
++const mtl = @import("metal");
++const api = @import("engine_api");
++const tf = @import("tensorfold");
++const F = @import("qwen4").family;
++const vl = tf.qwen_vl;
++const Tower = tf.qwen_vl_tower.Tower;
++const Allocator = std.mem.Allocator;
++
++pub const Vision = struct {
++    gpa: Allocator,
++    io: std.Io,
++    c: vl.Config,
++    tower: *Tower,
++    queue: mtl.Queue,
++    rows: mtl.Buffer, // [image tokens, hidden] bf16: one prompt pass's image rows, read by the embedding on the host
++    capacity: u32, // image tokens one request holds (--vision-image-tokens)
++    max_images: u32, // and images (--vision-max-images)
++    markers: [3]u32, // vision_start, image_pad, vision_end: text that spells one stays text
++    spans: std.ArrayList(F.image_rows.Span) = .empty,
++
++    /// The checkpoint's tower (`model.visual.*`, bf16 as stored) for `o.image_tokens` image tokens a request.
++    pub fn open(gpa: Allocator, io: std.Io, platform: anytype, dir: []const u8, o: api.VisionOpen, hidden: usize) !*Vision {
++        var arena: std.heap.ArenaAllocator = .init(gpa);
++        defer arena.deinit();
++        const a = arena.allocator();
++        const read = struct {
++            fn f(al: Allocator, i: std.Io, d: []const u8, name: []const u8) ?[]const u8 {
++                const path = std.fs.path.join(al, &.{ d, name }) catch return null;
++                return std.Io.Dir.cwd().readFileAlloc(i, path, al, .limited(16 << 20)) catch null;
++            }
++        }.f;
++        const config = read(a, io, dir, "config.json") orelse return error.NoConfig;
++        const c = try vl.Config.parse(a, config, read(a, io, dir, "preprocessor_config.json"), read(a, io, dir, "processor_config.json")) orelse return error.NoVisionTower;
++        if (c.out_hidden != hidden) return error.VisionShape;
++        if (o.max_images > F.rope.max_images) return error.VisionMaxImages;
++        const device: mtl.Device = platform.storage.device;
++        const v = try gpa.create(Vision);
++        errdefer gpa.destroy(v);
++        v.* = .{ .gpa = gpa, .io = io, .c = c, .tower = undefined, .queue = platform.storage.queue, .rows = undefined, .capacity = o.image_tokens, .max_images = o.max_images, .markers = .{ c.vision_start, c.image_token, c.vision_end } };
++        // one image a tower pass: its scratch holds the largest image the processor makes under the request's budget
++        const largest: u32 = @intCast(@min(@as(u64, o.image_tokens), c.max_pixels / (@as(u64, c.factor()) * c.factor())));
++        v.tower = try Tower.loadWithPrefixes(gpa, io, device, dir, c, largest, device, &.{"model.visual."});
++        errdefer v.tower.deinit();
++        v.rows = try device.buffer(@as(usize, o.image_tokens) * hidden * 2, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
++        std.log.info("qwen4: image tower loaded ({d:.2} GiB: weights {d:.2}, scratch and rows for {d} image tokens a request)", .{ gib(v.bytes()), gib(v.tower.w.buf.length()), o.image_tokens });
++        return v;
++    }
++
++    /// Device bytes the tower holds: weights, scratch and the pass's image rows.
++    pub fn bytes(v: *const Vision) u64 {
++        return v.tower.bytes + v.rows.length();
++    }
++
++    pub fn ids(v: *const Vision) vl.rope.Ids {
++        return .{ .start = v.c.vision_start, .image = v.c.image_token, .end = v.c.vision_end };
++    }
++
++    /// The lane host's image offer: the server expands each image's placeholder to its merged rows.
++    pub fn offer(v: *Vision, o: api.VisionOpen) api.Vision {
++        return .{ .ctx = v, .prepare = prepare, .image_token = v.c.image_token, .markers = &v.markers, .image_tokens = v.capacity, .max_images = v.max_images, .image_share = o.image_share, .explain = vl.geometry.problem };
++    }
++
++    /// An image's bytes to the tower's patches (core/qwen_vl geometry), on the HTTP thread.
++    fn prepare(ctx: *anyopaque, a: Allocator, data: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
++        const v: *Vision = @ptrCast(@alignCast(ctx));
++        const p = try vl.geometry.prepare(v.io, a, data, v.c, max_tokens);
++        return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
++    }
++
++    /// `s`'s rows' M-RoPE layout (HF's get_rope_index), its placeholders checked against its images.
++    pub fn layout(v: *const Vision, s: anytype) !vl.rope.Layout {
++        return vl.rope.Layout.init(s.prompt(), s.images, v.ids(), v.c.merge);
++    }
++
++    /// The tower's rows of `s`'s images past prompt row `from` (those a restored state already holds run not).
++    pub fn encode(v: *Vision, s: anytype, from: usize) !?F.image_rows.Rows {
++        v.spans.clearRetainingCapacity();
++        const width: usize = v.c.out_hidden;
++        var row: u32 = 0;
++        for (s.images) |img| {
++            if (img.at + img.tokens <= from) continue;
++            if (row + img.tokens > v.capacity) return error.ImageTooLarge;
++            try v.tower.image(v.queue, img.pixels, img.gh, img.gw, .{ .buf = v.rows, .off = @as(usize, row) * width * 2 });
++            try v.spans.append(v.gpa, .{ .at = img.at, .n = img.tokens, .row = row });
++            row += img.tokens;
++        }
++        if (v.spans.items.len == 0) return null;
++        const all: [*]const u16 = @ptrCast(@alignCast(v.rows.contents()));
++        return .{ .rows = all[0 .. @as(usize, row) * width], .spans = v.spans.items };
++    }
++
++    pub fn deinit(v: *Vision) void {
++        v.spans.deinit(v.gpa);
++        v.rows.deinit();
++        v.tower.deinit();
++        v.gpa.destroy(v);
++    }
++};
++
++fn gib(n: u64) f64 {
++    return @as(f64, @floatFromInt(n)) / (1 << 30);
++}
+diff --git a/zig/src/native/qwen4_metal.zig b/zig/src/native/qwen4_metal.zig
+index a29d89404..99d9a88f8 100644
+--- a/zig/src/native/qwen4_metal.zig
++++ b/zig/src/native/qwen4_metal.zig
+@@ -10,6 +10,8 @@ const P = struct {
+     const Self = @This();
+     pub const Engine = F.engine.Engine(G);
+     pub const Drawer = F.metal_draw.Drawer(M, L, B);
++    // --vision's tower; void (text only) where the build's tensorfold lacks it, as the launch-bodies object's does
++    pub const Vision = if (@hasDecl(@import("tensorfold"), "qwen_vl_tower")) @import("qwen4_images.zig").Vision else void;
+     a: std.mem.Allocator,
+     commands: M.CommandSession,
+     storage: B,
+@@ -59,7 +61,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: Api.Ope
+         problem.* = why;
+         return null;
+     }
+-    if (F.native_host.refusal(o)) |why| {
++    if (F.native_host.refusal(o, true)) |why| {
+         problem.* = why;
+         return null;
+     }
+diff --git a/zig/tests/qwen4/metal_attention_launch_test.zig b/zig/tests/qwen4/metal_attention_launch_test.zig
+index 0c0a1c282..a3c1b27e0 100644
+--- a/zig/tests/qwen4/metal_attention_launch_test.zig
++++ b/zig/tests/qwen4/metal_attention_launch_test.zig
+@@ -100,8 +100,8 @@ const R = struct {
+             const plan = family.attention_plan.Plan.init(geometry(), p) catch unreachable;
+             switch (selected) {
+                 0 => {
+-                    std.debug.assert(inline_len[1] == p.rows);
+-                    std.debug.assert(std.mem.eql(i32, inline_values[1][0..p.rows], plan.positions[0..p.rows]));
++                    std.debug.assert(inline_len[1] == 3 * p.rows);
++                    for (0..p.rows) |r| for (0..3) |a| std.debug.assert(inline_values[1][3 * r + a] == plan.positions[r]);
+                 },
+                 1 => {
+                     std.debug.assert(inline_values[1][0] == plan.first_pool);
+@@ -173,7 +173,7 @@ test "Qwen4 Metal QSA: causal metadata, completed pools and token-major scatter
+         R.saw_parts = false;
+         R.grids = @splat(null);
+         var s: R.Session = .{};
+-        try k.encode(&s, R.p, v);
++        try k.encode(&s, R.p, v, &plain_rope);
+         try t.expectEqualDeep(R.Size.of(1, 32, 3), R.grids[0].?);
+         try t.expectEqualDeep(R.Size.of(24, 3, 16), R.grids[4].?);
+         try t.expectEqualDeep(R.Size.of(1, 24, 3), R.grids[5].?);
+@@ -183,18 +183,18 @@ test "Qwen4 Metal QSA: causal metadata, completed pools and token-major scatter
+         const before = R.calls;
+         var wrong = v;
+         wrong[17] = v[6];
+-        try t.expectError(error.Qwen4AttentionAlias, k.encode(&s, R.p, wrong));
++        try t.expectError(error.Qwen4AttentionAlias, k.encode(&s, R.p, wrong, &plain_rope));
+         wrong = v;
+         wrong[12].len -= 2;
+-        try t.expectError(error.Qwen4AttentionBuffer, k.encode(&s, R.p, wrong));
++        try t.expectError(error.Qwen4AttentionBuffer, k.encode(&s, R.p, wrong, &plain_rope));
+         s.queue.owner = 2;
+-        try t.expectError(error.Qwen4AttentionContext, k.encode(&s, R.p, v));
++        try t.expectError(error.Qwen4AttentionContext, k.encode(&s, R.p, v, &plain_rope));
+         try t.expectEqual(before, R.calls);
+         s.queue.owner = 1;
+         s.fail_copy = 1;
+         R.copies = 0;
+         R.saw_parts = false;
+-        try t.expectError(error.PlantedCopy, k.encode(&s, R.p, v));
++        try t.expectError(error.PlantedCopy, k.encode(&s, R.p, v, &plain_rope));
+         try t.expect(!R.saw_parts);
+     }
+     k.deinit();
+@@ -206,3 +206,11 @@ test "Qwen4 Metal QSA: causal metadata, completed pools and token-major scatter
+     }
+     R.fail_at = null;
+ }
++/// Text positions: one slot's on all three M-RoPE axes.
++const PlainRope = struct {
++    pub fn position(_: *const PlainRope, p: usize) [3]i32 {
++        const slot: i32 = @intCast(p);
++        return .{ slot, slot, slot };
++    }
++};
++const plain_rope: PlainRope = .{};

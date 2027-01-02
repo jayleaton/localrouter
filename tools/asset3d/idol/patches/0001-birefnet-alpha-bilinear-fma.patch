@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 00:00:00 +0000
+Subject: [PATCH] idol: BiRefNet's alpha bilinear uses fma as torch MPS does
+
+The alpha resize back to the photo's size computes each axis as
+fma(t, b, (1 - t) * a), as torch's MPS bilinear does, instead of
+(1 - t) * a + t * b. The two differ by one ulp on some pixels, which
+crosses the uint8 truncation boundary: on a 600 x 400 photo the old
+form differed from the SDK's alpha on 278 pixels (by 1), the fma form
+on 4. The tf-idol-birefnet alpha and picture gates pass on both the
+square avocado and the 600 x 400 coffee photo.
+
+---
+ zig/src/families/idol/preprocess.zig | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/idol/preprocess.zig b/zig/src/families/idol/preprocess.zig
+index 984aed38b..10e968ed7 100644
+--- a/zig/src/families/idol/preprocess.zig
++++ b/zig/src/families/idol/preprocess.zig
+@@ -183,9 +183,9 @@ pub fn alpha(a: Allocator, logits: []const f32, w: usize, h: usize, out: []u8) !
+         const y = ys.at(oy);
+         for (0..w) |ox| {
+             const x = xs.at(ox);
+-            const top = (1 - x.l1) * s[y.lo * size + x.lo] + x.l1 * s[y.lo * size + x.hi];
+-            const bottom = (1 - x.l1) * s[y.hi * size + x.lo] + x.l1 * s[y.hi * size + x.hi];
+-            const v = (1 - y.l1) * top + y.l1 * bottom;
++            const top = @mulAdd(f32, x.l1, s[y.lo * size + x.hi], (1 - x.l1) * s[y.lo * size + x.lo]);
++            const bottom = @mulAdd(f32, x.l1, s[y.hi * size + x.hi], (1 - x.l1) * s[y.hi * size + x.lo]);
++            const v = @mulAdd(f32, y.l1, bottom, (1 - y.l1) * top);
+             out[oy * w + ox] = @intFromFloat(std.math.clamp(v, 0, 1) * 255);
+         }
+     }

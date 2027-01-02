@@ -1,0 +1,13 @@
+{
+ "status": "PASS",
+ "finish_reason": "stop",
+ "usage": {
+  "prompt_tokens": 19,
+  "completion_tokens": 2,
+  "total_tokens": 21,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  }
+ },
+ "content": "ready"
+}

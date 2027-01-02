@@ -29,7 +29,7 @@
  "tensorfold": {
   "repository": "https://github.com/ashhart/TensorFold.git",
   "commit": "3d219d2156d4c25dcfb74370c8703cd89e58aa49",
-  "note": "drama-tensorfold's engine/nvfp4/macos/UPSTREAM: the Metal base (TensorFold 1.1.4 line). Upstream's scripts/build-engine.sh --weights nvfp4 applies engine/nvfp4/macos/patches with committer build-engine <build-engine@example.invalid> and --committer-date-is-author-date, so its HEAD is patched_head on every run, and builds native, drama3-generate and drama3-voice with -Dcpu=apple_m1",
+  "note": "drama-tensorfold's engine/nvfp4/macos/UPSTREAM: the Metal base (TensorFold 1.1.4 line). Upstream's scripts/build-engine.sh --weights nvfp4 applies engine/nvfp4/macos/patches with committer build-engine <build-engine@example.com> and --committer-date-is-author-date, so its HEAD is patched_head on every run, and builds native, drama3-generate and drama3-voice with -Dcpu=apple_m1",
   "patches": {
    "dir": "engine/nvfp4/macos/patches",
    "files": {
@@ -40,7 +40,15 @@
     "0005-sampling-json-boundaries.patch": "158ac17113ca3ffd04706782189a14706d4c63e343e40b81af287bae1b55cefc"
    }
   },
-  "patched_head": "a2b8f03e2330e2eb974cfcaa15827a239dc6bef7"
+  "patched_head": "1553cc4eb4a11c2499c372c490530c8711b8b52c"
+ },
+ "engine_patches": {
+  "dir": "patches/engine-macos",
+  "head": "6291a7587e335525b39e3687074cca8a3ec2a8a0",
+  "files": {
+   "0001-drama-metal-voice-prefix-cache-frame-bursts-and-slot-release.patch": "52066f45a46be4e7c188064423615c8b94242488262f7375680ae29ebd2558d0"
+  },
+  "note": "LocalRouter's Metal engine patch, applied by setup-macos.sh after upstream's Mac NVFP4 series: a multi-entry voice prefix cache (KV rows and recurrent state, LRU, --prefix-cache entries and --prefix-cache-gib budget), frame bursts with batched codec decode, and the speech lane slot released before the reply is written"
  },
  "build": {
   "dir": "build/tensorfold-nvfp4",
@@ -54,7 +62,11 @@
  "serve": [
   "--cfg-gamma",
   "1.5",
-  "--cfg-batched"
+  "--cfg-batched",
+  "--prefix-cache",
+  "6",
+  "--prefix-cache-gib",
+  "0.75"
  ],
  "launcher": {
   "base": "recipe/pilot_macos.py",

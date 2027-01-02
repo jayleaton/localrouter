@@ -1,0 +1,30 @@
+{
+  "backend": "metal",
+  "batch_size": 2,
+  "elapsed_sec": 1.602607875,
+  "gpu_step_mean_us": 0.0,
+  "graphs_replayed_per_step": 0.0,
+  "graphs_replayed_total": 0,
+  "host_overhead_p50_us": 50104.0,
+  "host_overhead_p99_us": 50804.0,
+  "launches_per_step": 0.0,
+  "mode": "plain_decode",
+  "model_id": "inkling-2-mini",
+  "ms_per_token": 25.040748046875,
+  "phase_mean_us": {},
+  "profile": false,
+  "prompt_tokens": 64,
+  "steps": 32,
+  "tokens_per_sec": 39.934909217889626,
+  "topology": {
+    "comm_transport": "none",
+    "ep_size": 1,
+    "pp_size": 1,
+    "tp_size": 1,
+    "world_size": 1
+  },
+  "total_tokens": 64,
+  "wall_step_p50_us": 50106.625,
+  "wall_step_p99_us": 50805.75,
+  "warmup": 4
+}

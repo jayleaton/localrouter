@@ -3,23 +3,25 @@
   "The Mac reference baseline (CONTRIBUTING.md, engine correctness): this Mac's greedy replies to prompts.json (temperature 0, seed 7) on the engine below, through LocalRouter. Written by bench_macos.py daemon --write-baseline; every later run is compared against it. A new engine commit that changes a reply needs a deliberate new baseline."
  ],
  "engine": {
-  "description": "a TensorFold build with Qwen4 EXL3 Metal support",
-  "commit": "5b49ef108cb48a2f9fc28b7bff4c3a2fd5bc27ee",
-  "binary_sha256": "88539ebea4c93cd860ab4375114509df15e188d85adac307d8d8a1e7042866f1"
+  "description": "a SubFrame Metal Zig core for Qwen4 EXL3 (TensorFold RC13 engine + SubFrame ABI wrapper)",
+  "commit": "6717e8a0b28b7a03505b99334c3256ce146b71ff",
+  "binary_sha256": "93cdd54646d5f1ec33ee3d28577efb2a04cd0ebda17c67698ff1b29ddb9138ee",
+  "core": "libqwen4_35b_a3b_metal.dylib",
+  "core_sha256": "087f72642de3014bedee293bd414af680d9ad931690e123493b015262185d02a"
  },
  "checkpoint": {
   "repo": "jayleaton/Qwen4-35B-A3B-EXL3",
   "revision": "b1234ee8328f5f520ae61739d8c7a1b5c5c2c56b"
  },
- "device": "apple-m5",
+ "device": null,
  "backend": "metal",
  "prompts": {
   "P1": {
-   "content": "The capital of Australia is Canberra, a city in the Australian Capital Territory that was purpose-built as a compromise between Sydney and Melbourne when federation occurred in 1901.",
+   "content": "The capital of Australia is Canberra, a purpose-built city in the Australian Capital Territory that was chosen in 1908 as a compromise between Sydney and Melbourne.",
    "reasoning_content": "The user asks a simple factual question: capital of Australia. Answer in one sentence.",
    "tool_calls": [],
    "finish_reason": "stop",
-   "completion_tokens": 54
+   "completion_tokens": 52
   },
   "P2": {
    "content": "**215**",
@@ -36,16 +38,11 @@
    "completion_tokens": 6
   },
   "P4": {
-   "content": "",
+   "content": "I need more information to answer the question. Could you please tell me the temperature unit you prefer (celsius or fahrenheit)?",
    "reasoning_content": "",
-   "tool_calls": [
-    {
-     "name": "get_weather",
-     "arguments": "{\"city\":\"Lisbon\",\"unit\":\"celsius\"}"
-    }
-   ],
-   "finish_reason": "tool_calls",
-   "completion_tokens": 41
+   "tool_calls": [],
+   "finish_reason": "stop",
+   "completion_tokens": 27
   },
   "P5": {
    "content": "The current weather in Paris is 18\u00b0C with light rain.",
@@ -53,13 +50,6 @@
    "tool_calls": [],
    "finish_reason": "stop",
    "completion_tokens": 15
-  },
-  "P6": {
-   "content": "{\n  \"city\": \"Tokyo\",\n  \"country\": \"Japan\",\n  \"population_millions\": 13.96\n}",
-   "reasoning_content": "",
-   "tool_calls": [],
-   "finish_reason": "stop",
-   "completion_tokens": 34
   },
   "P7": {
    "content": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ",

@@ -1,0 +1,10 @@
+{
+ "candidate": {
+  "name": "candidate",
+  "cold_boot_s": 4.008524665958248
+ },
+ "baseline": {
+  "name": "baseline",
+  "cold_boot_s": 6.817972208024003
+ }
+}

@@ -1,0 +1,34 @@
+{
+ "regimes": {
+  "decode": {
+   "scored_tokens": 256,
+   "top_k": 64,
+   "mean_kl": 0.004891024189536671,
+   "p95_kl": 0.01682070405094407,
+   "p99_kl": 0.032433999484541426,
+   "peak_kl": 0.24590512771614692,
+   "top1_match_rate": 0.984375,
+   "top1_matches": 252,
+   "missing_support_count": 855,
+   "missing_support_rows": 249,
+   "finite": true
+  },
+  "prefill": {
+   "scored_tokens": 256,
+   "top_k": 64,
+   "mean_kl": 2.219244000598646e-09,
+   "p95_kl": 0.0,
+   "p99_kl": 3.7070347668066044e-11,
+   "peak_kl": 2.852970416757021e-07,
+   "top1_match_rate": 1.0,
+   "top1_matches": 256,
+   "missing_support_count": 0,
+   "missing_support_rows": 0,
+   "finite": true
+  }
+ },
+ "candidate_core_sha256": "7b0cd86b3d212e06f99f99d684c3f093cbe7ea680bc24937577900f2da02bb55",
+ "reference_binary_sha256": "c1f33d73e60102a7ed557ae150db4348a5ef64f158163d437f1eee49fa785640",
+ "reference_binary_orig_sha256": "05f317841871c9a436d23d1bf6f007adf2d5a2c3c43cd10d14aed3471dfcc25b",
+ "commit_sha": "bbac75701af0e6760b5fcedee3c2ca980ce6d602"
+}

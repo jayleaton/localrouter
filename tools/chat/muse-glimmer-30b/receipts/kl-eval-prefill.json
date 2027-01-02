@@ -1,0 +1,19 @@
+{
+ "backend": "metal",
+ "estimator": "topk_truncated_kl_approx",
+ "eval_start": 0,
+ "fallback_policy": "cand_min_log_prob_minus_2",
+ "mean_kl": 0.0,
+ "missing_support_count": 0,
+ "missing_support_rows": 0,
+ "mode": "prefill",
+ "model_id": "muse-glimmer-1.5-30b-nvfp4-metal",
+ "p95_kl": 0.0,
+ "p99_kl": 0.0,
+ "peak_kl": 0.0,
+ "prompt_tokens": 8,
+ "ref_support_entries": 512,
+ "tokens_compared": 8,
+ "top1_match_rate": 1.0,
+ "top_k": 64
+}

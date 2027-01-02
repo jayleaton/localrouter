@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:00:00 +0700
+Subject: [PATCH 21/23] qwen4: attribute DFlash2 feedback only to its own
+ drafts
+
+Auto forwards all committed tap rows to DFlash2, including rounds drafted
+by MTP. Those rounds also carried MTP's tree offer count, which DFlash2
+used to calibrate its previous tree against unrelated kept rows. Clear
+that feedback for other sources while preserving all context absorption.
+
+Cover mixed-source batches with a regression that fails on the original
+forwarding path. Update the inherited Metal tree fixture to the current
+prompt and timing arguments so the required device check runs.
+---
+ zig/src/families/qwen4/auto_drafter.zig    | 62 +++++++++++++++++++++-
+ zig/src/families/qwen4/metal_tree_gate.zig |  2 +-
+ zig/src/families/qwen4/qwen4.zig           |  1 +
+ 3 files changed, 63 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/qwen4/auto_drafter.zig b/zig/src/families/qwen4/auto_drafter.zig
+index dc09e88e9..204c96751 100644
+--- a/zig/src/families/qwen4/auto_drafter.zig
++++ b/zig/src/families/qwen4/auto_drafter.zig
+@@ -96,9 +96,11 @@ pub fn Auto(comptime A: type, comptime L: type) type {
+         /// Kept rows: DFlash2's ring takes them all; the head takes them at the next hold (an MTP chain's first step).
+         fn absorb(p: *anyopaque, items: []const dr.Absorb) !void {
+             const x = self(p);
+-            try x.dflash.absorb(items);
+             for (items) |item| {
+                 const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
++                var tapped = item;
++                if (l.source != .dflash) tapped.offered = 0;
++                try x.dflash.absorb(&.{tapped});
+                 if (item.prompt) {
+                     l.prompt_end = @max(l.prompt_end, item.start + item.features.rows);
+                     // the prompt's chunks went into the head behind their forwards; its last row waits for this token
+@@ -282,3 +284,61 @@ pub fn Auto(comptime A: type, comptime L: type) type {
+         }
+     };
+ }
++
++test "auto absorption attributes tree feedback only to its draft source" {
++    const L = @import("core").lanes;
++    const A = struct {
++        const Engine = struct {
++            const Slot = struct { head: ?struct { has_pending: bool } = null };
++        };
++        fn find(_: *@This(), _: *L.Stream) !struct { slot: ?*Engine.Slot } {
++            return error.UnexpectedSlotAccess;
++        }
++    };
++    const Probe = struct {
++        offered: [2]u32 = @splat(0),
++        calls: usize = 0,
++        fn absorb(ptr: *anyopaque, items: []const L.drafter.Absorb) !void {
++            const p: *@This() = @ptrCast(@alignCast(ptr));
++            for (items) |item| {
++                p.offered[p.calls] = item.offered;
++                p.calls += 1;
++                try std.testing.expectEqualSlices(u32, &.{ 3, 4 }, item.follow);
++                try std.testing.expectEqual(@as(u64, 8), item.start);
++                try std.testing.expectEqual(@as(u32, 2), item.features.rows);
++            }
++        }
++        fn facts(_: *anyopaque) L.drafter.Facts {
++            return .{ .depth = 7, .step_ms = 0, .tree_nodes = 15 };
++        }
++    };
++    const a = std.testing.allocator;
++    var left = try L.Stream.init(a, .{ .id = "left", .prompt = &.{1}, .max_new = 8 });
++    defer left.deinit(a);
++    var right = try L.Stream.init(a, .{ .id = "right", .prompt = &.{2}, .max_new = 8 });
++    defer right.deinit(a);
++    var probe: Probe = .{};
++    var vt: L.drafter.Drafter.VTable = undefined;
++    vt.absorb = Probe.absorb;
++    vt.facts = Probe.facts;
++    const T = Auto(A, L);
++    var x: T = .{ .a = a, .adapter = undefined, .dflash = .{ .ptr = &probe, .vtable = &vt }, .costs = .{ .window = &.{1}, .mtp_step = 1, .dflash_pass = 1 }, .mtp_depth = 3 };
++    defer x.deinit();
++    for ([_]choice.Source{ .mtp, .lookup, .none, .dflash }) |source| {
++        probe = .{};
++        try x.lanes.put(a, &left, .{ .source = .dflash, .k = 7 });
++        try x.lanes.put(a, &right, .{ .source = source, .k = 7 });
++        var items: [2]L.drafter.Absorb = undefined;
++        for (&items, [_]*L.Stream{ &left, &right }) |*item, stream| item.* = .{
++            .stream = stream,
++            .features = .{ .buffer = 0, .rows = 2, .row_bytes = 4, .space = .host, .dtype = .bf16 },
++            .start = 8,
++            .follow = &.{ 3, 4 },
++            .prompt = false,
++            .offered = 7,
++        };
++        try T.absorb(&x, &items);
++        try std.testing.expectEqual(@as(usize, 2), probe.calls);
++        try std.testing.expectEqualSlices(u32, &.{ 7, if (source == .dflash) 7 else 0 }, &probe.offered);
++    }
++}
+diff --git a/zig/src/families/qwen4/metal_tree_gate.zig b/zig/src/families/qwen4/metal_tree_gate.zig
+index d6e187ff2..43165e598 100644
+--- a/zig/src/families/qwen4/metal_tree_gate.zig
++++ b/zig/src/families/qwen4/metal_tree_gate.zig
+@@ -288,7 +288,7 @@ fn gateAttn(comptime M: type, a: std.mem.Allocator, device: M.Device, queue: M.Q
+         for (kv_t, kv_p) |dst, src| @memcpy(dst.contents()[0..dst.length()], src.contents()[0..src.length()]);
+         try session.begin();
+         const tvs = buildViews(x_tree, 0, 7 * pw * 2, qn, kn, iqn, ikn, rope_buf, kv_t, scr);
+-        const gated = try k.encodeGatedTree(&session, .{ .rows = 7, .start = base, .capacity = cap, .eps = 1e-6 }, tvs, &rope, .{ .y = mk.v(y_tree, 0, y_tree.length()), .round = 0 }, false, .{ .base = base, .depth = &topo.depth, .anc = &topo.anc });
++        const gated = try k.encodeGatedTree(&session, .{ .rows = 7, .start = base, .capacity = cap, .eps = 1e-6 }, tvs, &rope, .{ .y = mk.v(y_tree, 0, y_tree.length()), .round = 0 }, .no, .{ .base = base, .depth = &topo.depth, .anc = &topo.anc }, null);
+         if (!gated) return error.Qwen4TreeAttnNotGated;
+         try session.submit();
+         try session.drain();
+diff --git a/zig/src/families/qwen4/qwen4.zig b/zig/src/families/qwen4/qwen4.zig
+index 6ff7543ed..e49248760 100644
+--- a/zig/src/families/qwen4/qwen4.zig
++++ b/zig/src/families/qwen4/qwen4.zig
+@@ -66,6 +66,7 @@ test {
+     _ = @import("cuda_node_test.zig");
+     _ = @import("config_test.zig");
+     _ = @import("spec_choice.zig");
++    _ = @import("auto_drafter.zig");
+     _ = @import("suffix_index.zig");
+     _ = @import("config_moe_test.zig");
+     _ = @import("exl3_stored.zig");

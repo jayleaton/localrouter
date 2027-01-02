@@ -1,0 +1,42 @@
+{
+ "abi_version": "1.0",
+ "backend": "metal",
+ "capabilities": {
+  "backend": "metal",
+  "drafter": false,
+  "full_layers": 16,
+  "in_model_mtp": true,
+  "lang": "zig",
+  "layers": 64,
+  "linear_layers": 48,
+  "logits_topk": true,
+  "max_draft_width": 15,
+  "max_slots": 4,
+  "mode": "safetensors",
+  "model_id": "qwen3.8-27b-subframe-metal",
+  "quantization": "mlx_affine_4bit",
+  "recurrent_replay": true,
+  "slot_cow": true,
+  "step_arena_allocs": 0,
+  "step_heap_allocs": 0
+ },
+ "checks": [
+  "vtable",
+  "probe_caps",
+  "create_and_load",
+  "describe_and_json",
+  "slot_lifecycle",
+  "prefill_decode_verify",
+  "slot_cow",
+  "step_buffer_and_geometry",
+  "unknown_step_flag_rejection",
+  "batch_commit_preflight_atomicity",
+  "logits_topk",
+  "in_model_mtp"
+ ],
+ "core": "libqwen38_27b_subframe.dylib",
+ "max_batch_slots": 4,
+ "model_id": "qwen3.8-27b-subframe-metal",
+ "status": "ok",
+ "vocab_size": 248320
+}

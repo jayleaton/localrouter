@@ -1,10 +1,10 @@
 {
  "note": "macOS (Apple Silicon) only: the Qwen-Image 2.1 Turbo media worker (qwen_mlx_worker.py). fetch.sh downloads and checks these; the model part is in tools/package/verify_assets.py form (selected_files).",
  "mlx_serve": {
-  "version": "26.10.3",
-  "url": "https://github.com/ddalcu/mlx-serve/releases/download/v26.10.3/mlx-serve-bin-macos-arm64.tar.gz",
-  "sha256": "d1781c89c206f0d077d6d1abbcab43aa9ec65280202c83eac908f957956b652b",
-  "source_commit": "046b647686419df06c6c7132fb1d15d76185c3e5",
+  "version": "26.12.6",
+  "url": "https://github.com/ddalcu/mlx-serve/releases/download/v26.12.6/mlx-serve-bin-macos-arm64.tar.gz",
+  "sha256": "0fc4cddd1fdb2ec8735685be384a15e49909de6186fb05c8b172ffdd93635fdf",
+  "source_commit": "a00efdb9d1a65c1dbfd7ba9433ed2ab041bad42c",
   "dir": "mlx-serve-macos-arm64",
   "license": "MIT (LICENSE), bundled MLX and libraries Apache-2.0 (LICENSE-APACHE-2.0, NOTICE)",
   "min_version": "26.10.2"

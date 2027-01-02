@@ -1,0 +1,234 @@
+diff --git a/crates/rk-server/src/codec.rs b/crates/rk-server/src/codec.rs
+index 048a245..129f5d1 100644
+--- a/crates/rk-server/src/codec.rs
++++ b/crates/rk-server/src/codec.rs
+@@ -2,7 +2,7 @@
+ //! splitting and tool-call extraction across both streaming SSE and buffered JSON chat responses.
+ 
+ use crate::channel_framing::{ChannelFramingStripper, strip_channel_framing};
+-use crate::tools::{StreamToolDelta, StreamingToolParser, ToolCallOutput, extract_tool_calls};
++use crate::tools::{StreamToolDelta, StreamingToolParser, ToolCallOutput, ToolCallFunction, extract_tool_calls};
+ use rk_tokenizer::{ThinkSplitter, ThinkTags, split_think_with_tags_in_think};
+ 
+ /// Incremental delta emitted by [`OutputCodecStream`] for one decoded text chunk.
+@@ -157,8 +157,201 @@ fn detect_think_open_in_prompt(prompt_text: &str, think_tags: Option<&ThinkTags>
+     })
+ }
+ 
++
++const INKLING_MARKERS: &[&str] = &[
++    "<|message_model|>",
++    "<|content_thinking|>",
++    "<|content_text|>",
++    "<|content_invoke_tool_json|>",
++    "<|content_invoke_tool_text|>",
++    "<|end_message|>",
++    "<|content_model_end_sampling|>",
++    "<|end_sampling|>",
++];
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum InklingMode {
++    None,
++    Header,
++    Thinking,
++    Text,
++    ToolJson,
++}
++
++struct InklingStream {
++    allow_tools: bool,
++    buf: String,
++    mode: InklingMode,
++    tool_buf: String,
++    next_call: usize,
++    emitted_tool: bool,
++}
++
++impl InklingStream {
++    fn new(allow_tools: bool) -> Self {
++        Self {
++            allow_tools,
++            buf: String::new(),
++            mode: InklingMode::None,
++            tool_buf: String::new(),
++            next_call: 0,
++            emitted_tool: false,
++        }
++    }
++
++    fn find_marker(s: &str) -> Option<(usize, &'static str)> {
++        let mut best: Option<(usize, &'static str)> = None;
++        for &m in INKLING_MARKERS {
++            if let Some(i) = s.find(m) {
++                if best.is_none_or(|(bi, _)| i < bi) {
++                    best = Some((i, m));
++                }
++            }
++        }
++        best
++    }
++
++    fn held_suffix_len(s: &str) -> usize {
++        let mut best = 0usize;
++        for &m in INKLING_MARKERS {
++            let max = m.len().saturating_sub(1).min(s.len());
++            for len in (1..=max).rev() {
++                if s.ends_with(&m[..len]) {
++                    if len > best {
++                        best = len;
++                    }
++                    break;
++                }
++            }
++        }
++        best
++    }
++
++    fn emit_text(&mut self, text: &str, out: &mut OutputStreamDelta) {
++        if text.is_empty() {
++            return;
++        }
++        match self.mode {
++            InklingMode::Thinking => out.reasoning.push_str(text),
++            InklingMode::Text => out.content.push_str(text),
++            InklingMode::ToolJson => self.tool_buf.push_str(text),
++            InklingMode::Header => {}
++            InklingMode::None => out.content.push_str(text),
++        }
++    }
++
++    fn finish_tool(&mut self, out: &mut OutputStreamDelta) {
++        let payload = std::mem::take(&mut self.tool_buf);
++        if !self.allow_tools {
++            out.content.push_str(&payload);
++            return;
++        }
++        let parsed = serde_json::from_str::<serde_json::Value>(&payload);
++        let call = parsed.ok().and_then(|v| {
++            let name = v.get("name").and_then(|x| x.as_str())?.trim().to_string();
++            if name.is_empty() {
++                return None;
++            }
++            let args = v.get("args").or_else(|| v.get("arguments"))?;
++            let arguments = match args {
++                serde_json::Value::String(s) => s.clone(),
++                other => serde_json::to_string(other).ok()?,
++            };
++            let idx = self.next_call;
++            Some((idx, ToolCallOutput {
++                id: format!("call_{idx}"),
++                kind: "function".to_string(),
++                function: ToolCallFunction { name, arguments },
++            }))
++        });
++        if let Some((idx, call)) = call {
++            self.next_call += 1;
++            self.emitted_tool = true;
++            out.tool_calls.push((idx, call));
++        } else if !payload.is_empty() {
++            out.content.push_str(&payload);
++        }
++    }
++
++    fn handle_marker(&mut self, marker: &str, out: &mut OutputStreamDelta) {
++        match marker {
++            "<|message_model|>" => {
++                self.mode = InklingMode::Header;
++                self.tool_buf.clear();
++            }
++            "<|content_thinking|>" => self.mode = InklingMode::Thinking,
++            "<|content_text|>" => self.mode = InklingMode::Text,
++            "<|content_invoke_tool_json|>" => {
++                self.mode = InklingMode::ToolJson;
++                self.tool_buf.clear();
++            }
++            "<|content_invoke_tool_text|>" => self.mode = InklingMode::Text,
++            "<|end_message|>" => {
++                if self.mode == InklingMode::ToolJson {
++                    self.finish_tool(out);
++                }
++                self.mode = InklingMode::None;
++            }
++            "<|content_model_end_sampling|>" | "<|end_sampling|>" => {
++                self.mode = InklingMode::None;
++            }
++            _ => {}
++        }
++    }
++
++    fn drain(&mut self, is_final: bool) -> OutputStreamDelta {
++        let mut out = OutputStreamDelta::default();
++        loop {
++            if let Some((idx, marker)) = Self::find_marker(&self.buf) {
++                let before: String = self.buf.drain(..idx).collect();
++                self.buf.drain(..marker.len());
++                self.emit_text(&before, &mut out);
++                self.handle_marker(marker, &mut out);
++                continue;
++            }
++            let hold = if is_final { 0 } else { Self::held_suffix_len(&self.buf) };
++            let emit_len = self.buf.len().saturating_sub(hold);
++            if emit_len > 0 {
++                let chunk: String = self.buf.drain(..emit_len).collect();
++                self.emit_text(&chunk, &mut out);
++            }
++            break;
++        }
++        if is_final {
++            let rest = std::mem::take(&mut self.buf);
++            self.emit_text(&rest, &mut out);
++            if self.mode == InklingMode::ToolJson {
++                self.finish_tool(&mut out);
++            }
++        }
++        out
++    }
++}
++
++impl OutputCodecStream for InklingStream {
++    fn push(&mut self, piece: &str) -> OutputStreamDelta {
++        self.buf.push_str(piece);
++        self.drain(false)
++    }
++
++    fn finish(&mut self) -> OutputStreamDelta {
++        self.drain(true)
++    }
++
++    fn has_tool_calls(&self) -> bool {
++        self.emitted_tool
++    }
++}
++
++fn is_inkling_prompt(prompt_text: &str) -> bool {
++    prompt_text.contains("<|message_") || prompt_text.contains("<|content_")
++}
++
+ impl OutputCodec for DefaultOutputCodec {
+     fn new_stream(&self, cfg: &OutputParseConfig<'_>) -> Box<dyn OutputCodecStream> {
++        if is_inkling_prompt(cfg.prompt_text) {
++            return Box::new(InklingStream::new(cfg.allow_tools));
++        }
+         let think_open_in_prompt = detect_think_open_in_prompt(cfg.prompt_text, cfg.think_tags);
+         Box::new(DefaultOutputCodecStream {
+             think: ThinkSplitter::from_option_in_think(
+@@ -171,6 +364,18 @@ impl OutputCodec for DefaultOutputCodec {
+     }
+ 
+     fn parse_buffered(&self, raw_text: &str, cfg: &OutputParseConfig<'_>) -> ParsedOutput {
++        if is_inkling_prompt(cfg.prompt_text) {
++            let mut stream = InklingStream::new(cfg.allow_tools);
++            let mut delta = stream.push(raw_text);
++            let tail = stream.finish();
++            delta.reasoning.push_str(&tail.reasoning);
++            delta.content.push_str(&tail.content);
++            delta.tool_calls.extend(tail.tool_calls);
++            let reasoning_content = (!delta.reasoning.is_empty()).then_some(delta.reasoning);
++            let content = if cfg.allow_tools { delta.content.trim().to_string() } else { delta.content };
++            let tool_calls = delta.tool_calls.into_iter().map(|(_, tc)| tc).collect();
++            return ParsedOutput { reasoning_content, content, tool_calls };
++        }
+         let think_open_in_prompt = detect_think_open_in_prompt(cfg.prompt_text, cfg.think_tags);
+         let (reasoning_content, visible) =
+             split_think_with_tags_in_think(raw_text, cfg.think_tags, think_open_in_prompt);

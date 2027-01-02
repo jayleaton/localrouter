@@ -1,0 +1,16 @@
+[
+ {
+  "gate": "image_prefix_cache",
+  "passed": true,
+  "line": "mode=vision, img_cached=4709, post_text_cached=4709 (2.63s)",
+  "skipped": false,
+  "seconds": 2.629020042018965,
+  "rows": [],
+  "metrics": {
+   "mode": "vision",
+   "vision_supported": true,
+   "img_cached_tokens": 4709,
+   "post_text_cached_tokens": 4709
+  }
+ }
+]

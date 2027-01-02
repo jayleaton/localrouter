@@ -1,0 +1,47 @@
+{
+ "regimes": {
+  "decode": {
+   "scored_tokens": 256,
+   "top_k": 64,
+   "mean_kl": 0.0009215777045596493,
+   "p95_kl": 0.002187608929730866,
+   "p99_kl": 0.004104371857314689,
+   "peak_kl": 0.005618875402240042,
+   "top1_match_rate": 0.9765625,
+   "top1_matches": 250,
+   "missing_support_count": 187,
+   "missing_support_rows": 155,
+   "finite": true
+  },
+  "prefill": {
+   "scored_tokens": 256,
+   "top_k": 64,
+   "mean_kl": 3.435678095409535e-14,
+   "p95_kl": 0.0,
+   "p99_kl": 0.0,
+   "peak_kl": 7.229213220577858e-12,
+   "top1_match_rate": 1.0,
+   "top1_matches": 256,
+   "missing_support_count": 0,
+   "missing_support_rows": 0,
+   "finite": true
+  },
+  "verify16": {
+   "scored_tokens": 256,
+   "top_k": 64,
+   "mean_kl": 0.0013155074750819075,
+   "p95_kl": 0.0030901661861020167,
+   "p99_kl": 0.004045366446670895,
+   "peak_kl": 0.007462989938491375,
+   "top1_match_rate": 0.96875,
+   "top1_matches": 248,
+   "missing_support_count": 242,
+   "missing_support_rows": 177,
+   "finite": true
+  }
+ },
+ "candidate_core_sha256": "6edc8b83e1f7b8f538f70e5ca7e48501881bd0cf5a22cfcec8ad9354f2da23b6",
+ "reference_binary_sha256": "c72e4d81063f65f81a7aaa478a9f5422ccb7973c7d1fadad1556a8b766aa9a49",
+ "reference_binary_orig_sha256": "d094cf374dcbc025f578f16facf89fdf7306e7bf4dca7f411b9417d89476c2d0",
+ "commit_sha": "bbac75701af0e6760b5fcedee3c2ca980ce6d602"
+}

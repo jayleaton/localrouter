@@ -1,0 +1,69 @@
+{
+  "host": "127.0.0.1",
+  "defaults": {"text_to_speech": "qwen3-tts-1.7b"},
+  "tools": [
+    {
+      "id": "qwen3-tts-1.7b",
+      "kind": "speech",
+      "capabilities": ["text_to_speech"],
+      "name": "Qwen3-TTS 12Hz 1.7B CustomVoice 8-bit (MLX on Metal, 24 kHz, 9 speakers, streamed)",
+      "cmd": ["/opt/localrouter-mac/speech/venv/bin/python", "-I", "/opt/localrouter/tools/speech/qwen3-tts/worker.py"],
+      "weights": "/opt/localrouter-mac/speech/models/qwen3-tts-1.7b-customvoice-8bit",
+      "resident_bytes": 4099542064,
+      "working_bytes": 3893739664,
+      "keep_loaded": true,
+      "priority": 90,
+      "lane": "realtime",
+      "idle_ttl_s": 600,
+      "load_timeout_s": 600,
+      "generate_timeout_s": 600,
+      "license": {"name": "Apache-2.0",
+                  "url": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice/blob/main/LICENSE",
+                  "commercial": true},
+      "options": {
+        "variant": "customvoice",
+        "voices": ["Ryan", "Aiden", "Vivian", "Serena", "Uncle_Fu", "Eric", "Dylan", "Ono_Anna", "Sohee"],
+        "default_voice": "Ryan",
+        "min_speed": 1,
+        "max_speed": 1,
+        "max_input_chars": 4096,
+        "stream": true,
+        "references": false,
+        "instructions": "⟦{s}⟧ ",
+        "streaming_interval": 0.32,
+        "verify": "size"
+      }
+    },
+    {
+      "id": "qwen3-tts-0.6b-base",
+      "kind": "speech",
+      "capabilities": ["text_to_speech", "voice_clone"],
+      "name": "Qwen3-TTS 12Hz 0.6B Base bf16 (MLX on Metal, 24 kHz, voice cloning, streamed)",
+      "cmd": ["/opt/localrouter-mac/speech/venv/bin/python", "-I", "/opt/localrouter/tools/speech/qwen3-tts/worker.py"],
+      "weights": "/opt/localrouter-mac/speech/models/qwen3-tts-0.6b-base-bf16",
+      "resident_bytes": 3497167560,
+      "working_bytes": 2279096392,
+      "keep_loaded": false,
+      "priority": 80,
+      "lane": "realtime",
+      "idle_ttl_s": 600,
+      "load_timeout_s": 600,
+      "generate_timeout_s": 600,
+      "license": {"name": "Apache-2.0",
+                  "url": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base/blob/main/LICENSE",
+                  "commercial": true},
+      "options": {
+        "variant": "base",
+        "min_speed": 1,
+        "max_speed": 1,
+        "max_input_chars": 4096,
+        "stream": true,
+        "references": false,
+        "clone_rate": 24000,
+        "clone_working_bytes": 268435456,
+        "streaming_interval": 0.32,
+        "verify": "size"
+      }
+    }
+  ]
+}

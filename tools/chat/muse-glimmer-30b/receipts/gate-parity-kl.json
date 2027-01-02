@@ -1,0 +1,26 @@
+[
+ {
+  "gate": "cache_parity",
+  "passed": true,
+  "line": "resumed == fresh (970c88f25afb, cached 238 tokens)",
+  "skipped": false,
+  "seconds": 3.0552823749603704,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "kl_eval",
+  "passed": true,
+  "line": "mean_kl=0.00000 (<= 0.05000), peak_kl=0.00000 (<= 0.50000), tokens=8",
+  "skipped": false,
+  "seconds": 0.44028795801568776,
+  "rows": [],
+  "metrics": {
+   "mean_kl": 0.0,
+   "peak_kl": 0.0,
+   "tokens_compared": 8,
+   "top1_match_rate": 1.0,
+   "backend": "metal"
+  }
+ }
+]

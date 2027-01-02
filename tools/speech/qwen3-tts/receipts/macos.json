@@ -1,0 +1,295 @@
+{
+ "date": "2027-01-01",
+ "host": "Apple M5 Ultra",
+ "macos": "27.3.1",
+ "model": "Qwen3-TTS 12 Hz",
+ "runtime": "mlx 0.33.0, mlx-audio 0.6.13, Metal",
+ "variants": {
+  "customvoice": {
+   "repo": "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit",
+   "revision": "41d3337e8b7f2843a75841595fc14e4b9a7a4b96",
+   "license": "Apache-2.0",
+   "bytes": 3080141538,
+   "load_s": 1.4,
+   "resident_bytes": 4020456496,
+   "peak_footprint_bytes": 7914196160,
+   "speakers": [
+    "Ryan",
+    "Aiden",
+    "Vivian",
+    "Serena",
+    "Uncle_Fu",
+    "Eric"
+   ],
+   "voices": {
+    "Ryan": {
+     "first_line": {
+      "first_audio_s": 0.068,
+      "total_s": 2.43,
+      "audio_s": 14.0,
+      "rtf": 0.1736,
+      "line": 0
+     },
+     "warm_first_audio_p50_s": 0.068,
+     "warm_rtf_p50": 0.1756,
+     "warm_rtf_range": [
+      0.1726,
+      0.1778
+     ]
+    },
+    "Aiden": {
+     "first_line": {
+      "first_audio_s": 0.067,
+      "total_s": 0.812,
+      "audio_s": 4.56,
+      "rtf": 0.1781,
+      "line": 0
+     },
+     "warm_first_audio_p50_s": 0.066,
+     "warm_rtf_p50": 0.1777,
+     "warm_rtf_range": [
+      0.1774,
+      0.1793
+     ]
+    },
+    "Vivian": {
+     "first_line": {
+      "first_audio_s": 0.065,
+      "total_s": 1.024,
+      "audio_s": 5.84,
+      "rtf": 0.1754,
+      "line": 0
+     },
+     "warm_first_audio_p50_s": 0.064,
+     "warm_rtf_p50": 0.1767,
+     "warm_rtf_range": [
+      0.1754,
+      0.1796
+     ]
+    },
+    "Serena": {
+     "first_line": {
+      "first_audio_s": 0.065,
+      "total_s": 0.998,
+      "audio_s": 5.68,
+      "rtf": 0.1756,
+      "line": 0
+     },
+     "warm_first_audio_p50_s": 0.067,
+     "warm_rtf_p50": 0.1765,
+     "warm_rtf_range": [
+      0.1759,
+      0.1767
+     ]
+    },
+    "Uncle_Fu": {
+     "first_line": {
+      "first_audio_s": 0.067,
+      "total_s": 1.002,
+      "audio_s": 5.76,
+      "rtf": 0.174,
+      "line": 0
+     },
+     "warm_first_audio_p50_s": 0.064,
+     "warm_rtf_p50": 0.176,
+     "warm_rtf_range": [
+      0.1748,
+      0.177
+     ]
+    },
+    "Eric": {
+     "first_line": {
+      "first_audio_s": 0.063,
+      "total_s": 1.026,
+      "audio_s": 5.84,
+      "rtf": 0.1756,
+      "line": 0
+     },
+     "warm_first_audio_p50_s": 0.067,
+     "warm_rtf_p50": 0.175,
+     "warm_rtf_range": [
+      0.175,
+      0.1762
+     ]
+    }
+   },
+   "switch_summary": {
+    "first_audio_p50_s": 0.068,
+    "first_audio_max_s": 0.068,
+    "rtf_p50": 0.1752
+   },
+   "interval_sweep": {
+    "0.16": {
+     "first_audio_s": 0.066,
+     "total_s": 0.891,
+     "audio_s": 5.12,
+     "rtf": 0.1741
+    },
+    "0.32": {
+     "first_audio_s": 0.066,
+     "total_s": 0.802,
+     "audio_s": 4.56,
+     "rtf": 0.1758
+    },
+    "0.64": {
+     "first_audio_s": 0.068,
+     "total_s": 1.247,
+     "audio_s": 7.12,
+     "rtf": 0.1751
+    },
+    "2.0": {
+     "first_audio_s": 0.068,
+     "total_s": 0.843,
+     "audio_s": 4.8,
+     "rtf": 0.1757
+    }
+   },
+   "nonstream": {
+    "first_audio_s": 0.973,
+    "total_s": 0.973,
+    "audio_s": 6.0,
+    "rtf": 0.1621
+   },
+   "instruct": {
+    "first_audio_s": 0.065,
+    "total_s": 0.402,
+    "audio_s": 2.24,
+    "rtf": 0.1797
+   }
+  },
+  "base": {
+   "repo": "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16",
+   "revision": "1eccf1cb2519b5a4e8a95b5f0544f3303568164f",
+   "license": "Apache-2.0",
+   "bytes": 2516143009,
+   "load_s": 1.182,
+   "resident_bytes": 3497167560,
+   "peak_footprint_bytes": 5776263952,
+   "clone": {
+    "seconds": 0.023,
+    "references": 1,
+    "frames": [
+     140520
+    ]
+   },
+   "clone_speak": {
+    "first_line": {
+     "first_audio_s": 0.135,
+     "total_s": 0.865,
+     "audio_s": 4.24,
+     "rtf": 0.2039,
+     "line": 0
+    },
+    "warm_first_audio_p50_s": 0.113,
+    "warm_rtf_p50": 0.2027,
+    "warm_rtf_range": [
+     0.1978,
+     0.2046
+    ]
+   },
+   "noref": {
+    "first_audio_s": 0.068,
+    "total_s": 0.775,
+    "audio_s": 4.16,
+    "rtf": 0.1864
+   }
+  }
+ },
+ "quality": {
+  "method": "Parakeet TDT 0.6B v3 (mlx-audio 0.6.13) transcribing the generated WAVs against the input text",
+  "rows": [
+   {
+    "file": "qwen3tts_Aiden_line0.wav",
+    "wer": 0.0,
+    "cer": 0.0,
+    "text": "Good morning. The kettle is on and your first meeting starts in twenty minutes."
+   },
+   {
+    "file": "qwen3tts_Eric_line0.wav",
+    "wer": 0.0714,
+    "cer": 0.0938,
+    "text": "Good morning. The kettle is on and your first meeting starts in 20 minutes."
+   },
+   {
+    "file": "qwen3tts_Ryan_instruct.wav",
+    "wer": 0.4,
+    "cer": 0.2857,
+    "text": "Uh uh. I'm fine. Thank you."
+   },
+   {
+    "file": "qwen3tts_Ryan_line0.wav",
+    "wer": 0.0714,
+    "cer": 0.0938,
+    "text": "Good morning, the kettle is on, and your first meeting starts in 20 minutes."
+   },
+   {
+    "file": "qwen3tts_Serena_line0.wav",
+    "wer": 0.0714,
+    "cer": 0.0312,
+    "text": "Good morning. The cattle is on and your first meeting starts in twenty minutes."
+   },
+   {
+    "file": "qwen3tts_Uncle_Fu_line0.wav",
+    "wer": 0.0714,
+    "cer": 0.0469,
+    "text": "Ooh, good morning. The kettle is on and your first meeting starts in twenty minutes."
+   },
+   {
+    "file": "qwen3tts_Vivian_line0.wav",
+    "wer": 0.0714,
+    "cer": 0.0938,
+    "text": "Good morning. The kettle is on. And your first meeting starts in 20 minutes."
+   },
+   {
+    "file": "qwen3tts_base_clone_line0.wav",
+    "wer": 0.0,
+    "cer": 0.0,
+    "text": "Good morning. The kettle is on, and your first meeting starts in twenty minutes."
+   },
+   {
+    "file": "qwen3tts_base_noref.wav",
+    "wer": null,
+    "cer": null,
+    "text": "Good morning. The kettle is on and your first meeting starts in 20 minutes."
+   }
+  ]
+ },
+ "comparison": {
+  "drama3_baseline": {
+   "warm_rtf_p50": 0.602,
+   "switch_first_audio_p50_s": 0.551,
+   "load_s": 4.96,
+   "resident_bytes": 31406948352,
+   "license": "Fish Audio Community License v1.0"
+  },
+  "qwen3_tts_customvoice": {
+   "warm_rtf_p50": 0.176,
+   "switch_first_audio_p50_s": 0.068,
+   "load_s": 1.4,
+   "resident_bytes": 4020456496,
+   "license": "Apache-2.0"
+  }
+ },
+ "commands": [
+  "tools/speech/qwen3-tts/fetch.sh $ROOT --variant customvoice",
+  "tools/speech/qwen3-tts/fetch.sh $ROOT --variant base",
+  "$ROOT/venv/bin/python -I tools/speech/qwen3-tts/baseline.py --weights $WEIGHTS --out $OUT --variant customvoice",
+  "$ROOT/venv/bin/python -I tools/speech/qwen3-tts/baseline.py --weights $WEIGHTS --out $OUT --variant base --ref-audio $REF --ref-text $TEXT",
+  "python3 -I tools/speech/qwen3-tts/test_worker.py"
+ ],
+ "daemon_e2e": {
+  "tts_wav_status": 200,
+  "tts_stream_status": 200,
+  "tts_instruct_status": 200,
+  "unknown_voice_status": 400,
+  "voice_clone_status": 200,
+  "clone_seconds": 11.13,
+  "clone_references": 1,
+  "cloned_speak_status": 200,
+  "cloned_speak_wav_ok": true,
+  "tool_resident_bytes": 4099542064,
+  "tool_booked_bytes": 7993281728,
+  "base_tool_resident_bytes": 3309701880,
+  "base_tool_booked_bytes": 5588798272
+ }
+}

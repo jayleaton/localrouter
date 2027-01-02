@@ -28,16 +28,18 @@ Nothing contacts the network: HF_HUB_OFFLINE is forced and every path is local.
 
 Backends (option `backend`):
 - pytorch (default): all of the above in this process.
-- tensorfold: the SDK's preprocess (BiRefNet background removal and the crop) runs here in PyTorch; everything after it
-  (both encoders, the denoiser, the decoders, the PLY) runs in TensorFold's native Metal `tf-idol-generate`, one process
-  a job (option `tf_idol_generate`: its path), from the same weights. Only BiRefNet stays loaded here. SIGUSR1 ends the
-  child at once; progress comes by phase (the child reports its stages, not its steps). Its starting noise is torch's
-  CPU-seeded randn and its other draws are native, so its PLY is not the SDK's bit for bit: the same model, sampled
-  differently (TensorFold docs/recipes/idol.md compares the two). Option `preprocess` names where preprocessing runs:
-  pytorch, the only one until TensorFold's BiRefNet lands; `Preprocess` is the one place that changes then.
+- tensorfold: everything after the input (both encoders, the denoiser, the decoders, the PLY) runs in TensorFold's
+  native Metal `tf-idol-generate`, one process a job (option `tf_idol_generate`: its path), from the same weights.
+  Option `preprocess` names where BiRefNet background removal and the crop run: `pytorch` (the default) keeps the
+  SDK's preprocess in this process, so only BiRefNet stays loaded here; `native` passes the raw picture to
+  `tf-idol-generate` (`--mode`), which runs the same preprocessing on Metal and writes `preprocessed.png`, so no
+  torch is imported and the worker holds no model weights. SIGUSR1 ends the child at once; progress comes by phase
+  (the child reports its stages, not its steps). Its starting noise is torch's CPU-seeded randn and its other draws
+  are native, so its PLY is not the SDK's bit for bit: the same model, sampled differently (TensorFold
+  docs/recipes/idol.md compares the two).
 
 Config (LOCALROUTER_TOOL): `weights` is the directory fetch.sh fills (idol/, dinov3/, flux2-vae/; pins.json). Options:
-backend, tf_idol_generate, preprocess (above),
+backend, tf_idol_generate, preprocess (above: pytorch or native),
 device (auto: cuda, else mps), optimize (false; CUDA only: the SDK's compiled denoiser + batched CFG), min_gaussians,
 max_gaussians, gaussian_multiple, default_gaussians, default_steps, default_guidance, max_steps, max_guidance,
 input_modes, formats, verify (size: every pinned file present with its size; none), memory_stats (false: sample the
@@ -598,11 +600,13 @@ class Preprocess:
 
 # tf-idol-generate prints a line as each stage ends (zig/tests/idol_generate.zig): the line that ends one stage starts
 # the next phase. VAE: the encoders are done, so denoising starts; denoiser: decoding starts; decoders: writing.
-_TF_NEXT = (("VAE:", "denoise"), ("features: given", "denoise"), ("denoiser:", "decode"), ("decoders:", "write"))
+_TF_NEXT = (("preprocess:", "encode"), ("VAE:", "denoise"), ("features: given", "denoise"),
+            ("denoiser:", "decode"), ("decoders:", "write"))
 
 
 class NativeEngine:
-    """backend tensorfold. Same interface as IdolEngine where the worker shares code; `make` runs the child."""
+    """backend tensorfold. Same interface as IdolEngine where the worker shares code; `make` runs the child.
+    `preprocess` is a Preprocess (pytorch) or None (native: tf-idol-generate preprocesses the raw picture)."""
 
     def __init__(self, weights, binary, preprocess):
         self.weights, self.binary = weights, binary
@@ -614,9 +618,10 @@ class NativeEngine:
     def load(self):
         if not self.binary or not os.path.isfile(self.binary) or not os.access(self.binary, os.X_OK):
             raise RuntimeError(f"tf_idol_generate {self.binary!r} is not an executable file (TensorFold's tf-idol-generate)")
-        self.pre.load()
-        self.p = self.pre.p
-        self.release()
+        if self.pre is not None:
+            self.pre.load()
+            self.p = self.pre.p
+            self.release()
 
     @property
     def device(self):
@@ -627,13 +632,14 @@ class NativeEngine:
         return False
 
     def release(self):
-        self.pre.release()
+        if self.pre is not None:
+            self.pre.release()
 
     def resident(self):
         return footprint()[0]
 
     def torch_version(self):
-        return self.pre.torch.__version__
+        return self.pre.torch.__version__ if self.pre is not None else ""
 
     def start_sampling(self):
         self.mem_peak = 0
@@ -645,21 +651,28 @@ class NativeEngine:
         return 0
 
     def prepare(self, image, mode):
-        return self.pre(image, mode)
+        return self.pre(image, mode) if self.pre is not None else None
 
-    def make(self, prepared, s, job, progress):
+    def make(self, picture, s, job, progress):
         """The picture through tf-idol-generate: (the PLY's path in `job`, the camera dict, the child's own seconds).
+        `picture` is a PIL image (pytorch preprocess) or the raw image's path (native preprocess).
         Cancellable: SIGUSR1 ends the child within 50 ms."""
-        import numpy as np
-        from safetensors.numpy import save_file
+        native = isinstance(picture, str)
         work = os.path.join(job, ".tf-idol")
         os.makedirs(work, exist_ok=True)
-        picture = os.path.join(work, "picture.safetensors")
-        save_file({"image": np.asarray(prepared, dtype=np.float32) / 255.0}, picture)  # [1024, 1024, 3] in [0, 1]
+        if native:
+            picture_arg = picture
+        else:
+            import numpy as np
+            from safetensors.numpy import save_file
+            picture_arg = os.path.join(work, "picture.safetensors")
+            save_file({"image": np.asarray(picture, dtype=np.float32) / 255.0}, picture_arg)  # [1024, 1024, 3] in [0, 1]
         w = self.weights
         argv = [self.binary, os.path.join(w, "idol"), os.path.join(w, "flux2-vae", "vae"), os.path.join(w, "dinov3"),
-                picture, work, "--seed", str(s["seed"]), "--steps", str(s["steps"]), "--cfg", repr(s["guidance"]),
+                picture_arg, work, "--seed", str(s["seed"]), "--steps", str(s["steps"]), "--cfg", repr(s["guidance"]),
                 "--gaussians", str(s["num_gaussians"])]
+        if native:
+            argv += ["--mode", s["input_mode"]]
         self.release()  # BiRefNet's activations go back before the child allocates, so the two peaks do not stack
         child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  text=True, bufsize=1)
@@ -679,7 +692,8 @@ class NativeEngine:
 
         reader = threading.Thread(target=read, daemon=True)
         reader.start()
-        progress({"phase": "encode", "step": 0, "of": 1})
+        if not native:  # native: the child's "preprocess:" line starts encode
+            progress({"phase": "encode", "step": 0, "of": 1})
         try:
             while child.poll() is None:
                 if CANCEL.is_set():
@@ -712,6 +726,8 @@ class NativeEngine:
             pass
         ply = os.path.join(job, "asset.ply")
         os.replace(os.path.join(work, "generate.ply"), ply)
+        if native:
+            os.replace(os.path.join(work, "preprocessed.png"), os.path.join(job, "input.png"))
         shutil.rmtree(work, ignore_errors=True)
         return ply, cam, stages
 
@@ -747,8 +763,10 @@ class Options:
         if self.backend == "tensorfold" and not self.tf_idol_generate:
             raise ValueError("backend tensorfold needs tf_idol_generate: the path of TensorFold's tf-idol-generate")
         self.preprocess = o.get("preprocess", "pytorch")
-        if self.preprocess != "pytorch":
-            raise ValueError("preprocess must be pytorch (TensorFold's BiRefNet is not ported yet)")
+        if self.preprocess not in ("pytorch", "native"):
+            raise ValueError("preprocess must be pytorch or native")
+        if self.preprocess == "native" and self.backend != "tensorfold":
+            raise ValueError("preprocess native needs backend tensorfold")
         self.device = o.get("device", "auto")
         if self.device not in ("auto", "mps", "cuda", "cpu"):
             raise ValueError("device must be auto, mps, cuda or cpu")
@@ -786,8 +804,11 @@ class Worker:
         self.opts = Options(tool)
         o = self.opts
         if engine is None:
-            engine = (NativeEngine(o.weights, o.tf_idol_generate, Preprocess(o.weights, o.device)) if o.backend == "tensorfold"
-                      else IdolEngine(o.weights, o.device, o.optimize))
+            if o.backend == "tensorfold":
+                pre = None if o.preprocess == "native" else Preprocess(o.weights, o.device)
+                engine = NativeEngine(o.weights, o.tf_idol_generate, pre)
+            else:
+                engine = IdolEngine(o.weights, o.device, o.optimize)
         self.engine = engine
         self.loaded = False
 
@@ -862,7 +883,7 @@ class Worker:
             raise Refused(f"num_gaussians must be {o.min_gaussians} to {o.max_gaussians}, a multiple of {o.multiple}")
         image = self.read_image(os.path.join(job, name))
         return job, image, {"input_mode": mode, "seed": seed, "steps": steps, "guidance": guidance,
-                            "rescale_t": RESCALE_T, "num_gaussians": count, "crop_margin": CROP_MARGIN[mode]}
+                            "rescale_t": RESCALE_T, "num_gaussians": count, "crop_margin": CROP_MARGIN[mode]}, name
 
     @staticmethod
     def read_image(path):
@@ -884,7 +905,7 @@ class Worker:
         if not self.loaded:
             raise RuntimeError("not loaded")
         start = time.monotonic()
-        job, image, s = self.parse(cmd)
+        job, image, s, name = self.parse(cmd)
         e = self.engine
         timing = {}
         clock = [time.monotonic()]
@@ -895,6 +916,9 @@ class Worker:
             clock[0] = now
 
         progress({"phase": "preprocess", "step": 0, "of": 1})
+        if self.opts.backend == "tensorfold" and self.opts.preprocess == "native":
+            check_cancel()
+            return self.finish(cmd, job, None, s, start, timing, phase_done, progress, image_path=os.path.join(job, name))
         try:
             prepared = e.prepare(image, s["input_mode"])
         except ValueError as err:  # the SDK's "no object found in the image (the alpha channel is empty)"
@@ -939,20 +963,27 @@ class Worker:
         log(f"{cmd.get('id', '')}: {count} Gaussians in {timing['total'] / 1000:.1f} s {timing}")
         return {"ok": True, "files": list(FILES), "seed": s["seed"], "ms": timing["total"]}
 
-    def finish(self, cmd, job, prepared, s, start, timing, phase_done, progress):
+    def finish(self, cmd, job, prepared, s, start, timing, phase_done, progress, image_path=None):
         """backend tensorfold: the rest in tf-idol-generate, then the same files and manifest as the PyTorch path."""
         e = self.engine
-        ply, cam, stages = e.make(prepared, s, job, progress)
+        native = image_path is not None
+        ply, cam, stages = e.make(image_path if native else prepared, s, job, progress)
         phase_done("generate")
         progress({"phase": "write", "step": 0, "of": 1})
-        prepared.save(os.path.join(job, "input.png"))
+        if not native:
+            prepared.save(os.path.join(job, "input.png"))
         count, lo, hi, xyz, opacity = ply_summary(ply)
         phase_done("write")
         timing["total"] = round((time.monotonic() - start) * 1000)
+        if native:
+            timing["preprocess"] = round(float(stages.get("preprocess_s", 0.0)) * 1000)
+            timing["generate"] = max(0, timing["generate"] - timing["preprocess"])
+        runtime = {"backend": "tensorfold", "device": "metal",
+                   "preprocess": "native" if native else f"pytorch {e.torch_version()}",
+                   "binary": os.path.basename(e.binary), "stages_s": stages,
+                   "child_peak_footprint": e.child_peak}
         doc = manifest(count=count, ply_bytes=os.path.getsize(ply), lo=lo, hi=hi, cam=cam, settings=s,
-                       runtime={"backend": "tensorfold", "device": "metal", "preprocess": f"pytorch {e.torch_version()}",
-                                "binary": os.path.basename(e.binary), "stages_s": stages,
-                                "child_peak_footprint": e.child_peak}, timing=timing, xyz=xyz, opacity=opacity)
+                       runtime=runtime, timing=timing, xyz=xyz, opacity=opacity)
         with open(os.path.join(job, "asset.json"), "w") as f:
             json.dump(doc, f, indent=1)
         log(f"{cmd.get('id', '')}: {count} Gaussians in {timing['total'] / 1000:.1f} s {timing}; child peak "

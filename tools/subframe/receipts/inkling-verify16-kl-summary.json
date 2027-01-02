@@ -1,0 +1,17 @@
+{
+ "regime": "verify16",
+ "scored_tokens": 256,
+ "top_k": 64,
+ "mean_kl": 1.2564085713292013e-13,
+ "p95_kl": 0.0,
+ "p99_kl": 1.1553425092676367e-12,
+ "peak_kl": 2.546630504901448e-11,
+ "top1_matches": 256,
+ "top1_match_rate": 1.0,
+ "missing_support_count": 0,
+ "missing_support_rows": 0,
+ "finite": true,
+ "candidate_core_sha256": "7ed0f45f0de522cd236b0a686c714fffeea5fee78dc3249eed65691da22ebf19",
+ "reference_harness_sha256": "79eb81b5db0767b99b72a40854914b04b4549b15b286c778d9ea7807fa0fab11",
+ "commit_sha": "bbac75701af0e6760b5fcedee3c2ca980ce6d602"
+}

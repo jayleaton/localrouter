@@ -30,12 +30,13 @@ A tool entry for the daemon:
 {"id": "whisper-large-v3-turbo", "kind": "transcription",
  "cmd": ["/Users/me/.cache/localrouter-speech/venv-mlx/bin/python", "/path/to/tools/speech/whisper/macos/worker.py"],
  "weights": "/Users/me/.cache/localrouter-speech/models/whisper-large-v3-turbo-mlx/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
- "resident_bytes": 3489660928, "working_bytes": 1342177280, "keep_loaded": true, "priority": 90, "lane": "realtime",
+ "resident_bytes": 3489660928, "working_bytes": 805306368, "keep_loaded": true, "priority": 90, "lane": "realtime",
  "options": {"dtype": "float16", "threads": 4, "vad": "silero", "vad_model": "/path/to/silero_vad.jit"}}
 ```
 
-The bookings are measured: the load reports a footprint of 3.12–3.19 GB and peaks at 4.35 GB (the 280 s file with word
-timestamps), so 3.25 GiB resident plus 1.25 GiB working leaves headroom on both. The Mac profile
+The bookings are measured: the load reports a footprint of 3.12–3.19 GB and peaks at 3.47 GB (the 280 s file with word
+timestamps under the 1 GiB MLX cache limit, down from 4.35 GB without it), so 3.25 GiB resident plus 0.75 GiB working
+leaves headroom on both. The Mac profile
 (`deploy/profiles/mac-apple-silicon.json`, model key `stt`) installs this venv, the weights and the VAD.
 
 `options`: `dtype` auto|float16|float32 (auto is float16, the checkpoint's own precision), `threads` (torch CPU
@@ -107,6 +108,8 @@ Differences from the Linux worker:
 * **`resident` and memory.** `resident` is the process's physical footprint (`proc_pid_rusage`, what `footprint` and
   Activity Monitor report). On unified memory that includes the GPU buffers MLX holds. After every job the worker
   returns MLX's buffer cache to the system, so between jobs only the model stays resident.
+* **Buffer cache limit.** `mlx_core.load` sets `mx.set_cache_limit(1 GiB)`; the 280 s word-timestamp peak falls from
+  4.36 GB to 3.47 GB with identical transcripts and no slower decode (warm 5.9 s clip 0.135 s to 0.131 s).
 * **`debug`** writes the segment tokens and times and the model's own transcript before the gate. The Linux worker
   also writes feature and score digests; those are twin.py's bit-level proof against transformers, which does not
   apply here.
@@ -143,6 +146,39 @@ comma) and `fr_fleurs_02` ("pourraient être mieux servis", where the recipe has
 reference has "pourraient"). With word timestamps, the long-form text may differ from the same file without them. As
 in openai-whisper, the next window then starts at the last word's end rather than at the last timestamp token.
 
+
+## Optimized on the M5 Ultra (2027-01-01)
+
+The pinned FP16 model and `mlx-whisper` 0.4.3 are unchanged; `mlx_core.load` sets a 1 GiB MLX buffer cache limit and
+`working_bytes` is booked at 805,306,368 (0.75 GiB) beside the unchanged 3.25 GiB resident booking. Measured with
+`bench.py`, `check.py` and a 50-request sequential soak, under the GPU lock alone.
+
+| | Baseline (2026-10-30) | Optimized (2027-01-01) |
+| --- | ---: | ---: |
+| Peak footprint (280 s, word timestamps) | 4.36 GB (4.06 GiB) | 3.47 GB (3.23 GiB) |
+| Warm 5.9 s clip, recipe / greedy | 0.135 s / 0.092 s | 0.131 s / 0.087 s |
+| 280 s clip, recipe / word timestamps | 1.852 s / 2.519 s | 1.797 s / 2.398 s |
+| Median fixture wall (recipe) | 0.148 s | 0.146 s |
+| Transcripts identical on all 19 fixtures | — | yes (0 diffs) |
+| `check.py` | 45 of 45 | 45 of 45 |
+| Sequential soak (50 requests) | — | 50/50, 0 errors, 37 MB footprint drift |
+
+**Newer STT evaluated (not adopted).**
+
+- **Whisper large-v3-turbo q4** (`mlx-community/whisper-large-v3-turbo-q4@660c343`, 464 MB `weights.npz`): resident
+  1.78 GB, peak 2.21 GB, median 0.143 s (FP16 0.148 s), 280 s 1.57 s (FP16 1.852 s), but mean WER 0.18 against FP16
+  0.1615 and mean CER 0.0187 against 0.0162; `zh_fleurs_02` regressed from WER 0.667 / CER 0.048 to 1.0 / 0.095. Not
+  strictly better on accuracy, so FP16 stays the default and q4 remains an opt-in needing its own qualification.
+- **Qwen3-ASR-0.6B on TensorFold Metal** (`Qwen/Qwen3-ASR-0.6B@5eb1441`, TensorFold branch
+  `upstream/lead/exlr8-qwen3-asr`, `tf-qwen3-asr-metal`): weights 1.46 GiB plus 0.23–1.04 GiB scratch, warm load
+  0.24 s. A 5.86 s clip took 0.223 s (mel 41 ms, tower 22 ms, prompt 24 ms, decode 0.137 s at 190 tok/s) against
+  Whisper's 0.135 s; 60.8 s took 3.93 s against 0.46 s; 280 s took 50.4 s (867 tokens at 20.3 tok/s) against 1.80 s.
+  Mean WER 0.1513 against Whisper's 0.1615, mean CER 0.0404 against 0.0162; the 280 s clip was WER 0.0449 / CER
+  0.0232 against 0.0449 / 0.0245. Comparable accuracy, much slower on long audio: not strictly better on accuracy and
+  speed, so `mlx-whisper` stays. TensorFold has no Whisper core, and SubFrame's serving shell has no audio ingress or
+  egress (its audio encoder and TTS codec kinds are extension tables, not `step()` execution), so there is no native
+  Whisper engine to unify onto today. Receipts: `tools/speech/whisper/receipts/macos-opt.json`.
+
 ## Through the daemon (M5 Ultra, 2026-10-30)
 
 The daemon was built from this branch (`zig build -Doptimize=ReleaseSafe` on `feat/mac-foundation`) and configured
@@ -152,7 +188,7 @@ qualification. The voice turns set their own language.
 | | |
 | --- | --- |
 | `../qualify.py` (`/v1/audio/transcriptions` and MCP `transcribe_audio`: every fixture including the MP3/Opus/FLAC uploads, refusals, formats, cancel, release) | 83 of 83 |
-| booked against measured | `keep_loaded` load reported 2,906–3,045 MiB (resident 3.12–3.19 GB); booking `resident_bytes` 3,489,660,928 plus `working_bytes` 1,342,177,280, against a 4.35 GB measured peak |
+| booked against measured | `keep_loaded` load reported 2,906–3,045 MiB (resident 3.12–3.19 GB); booking `resident_bytes` 3,489,660,928 plus `working_bytes` 805,306,368, against a 3.47 GB measured peak under the 1 GiB cache limit |
 | cold HTTP request (released → loaded → transcript, 5.9 s clip) | 1.6–1.8 s |
 | warm HTTP request, 5.9 s clip (recipe) | 0.13 s; repeats identical |
 | MCP `cancel_job` on the 280 s file | 0.26 s (MCP polls every 250 ms); the tool stays `ready` and the next request is served without a reload |

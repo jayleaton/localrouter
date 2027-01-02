@@ -2,7 +2,7 @@
 
     ROOT/venv/bin/python -I tools/image/qwen-mlx/test_worker.py      (fetch.sh's venv: Pillow; no model, no GPU)
 
-The fake (this file run as `fake`) answers MLX-Serve's routes the way v26.10.3 does: /v1/models, /props, and
+The fake (this file run as `fake`) answers MLX-Serve's routes the way v26.12.6 does: /v1/models, /props, and
 /v1/images/generations streaming progress events then the PNG; it logs each request's fields, without the images'
 bytes, to FAKE_LOG. A prompt picks a failure: "slow" (many steps, for a cancel), "fail" (a 500), "refuse" (a 400),
 "oom" (MLX-Serve's working-set 400), "die" (the server exits).
@@ -34,7 +34,7 @@ ACTIVE = 17 << 30  # the fake's MLX active bytes
 
 def fake_main(argv):
     if "--version" in argv:
-        print(f"mlx-serve {os.environ.get('FAKE_VERSION', '26.10.3')}\nmlx 0.32.3")
+        print(f"mlx-serve {os.environ.get('FAKE_VERSION', '26.12.6')}\nmlx 0.33.0")
         return
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     port = int(argv[argv.index("--port") + 1])
@@ -124,7 +124,7 @@ def png(path, size, colour=(10, 20, 30, 255), fmt="PNG", mode="RGBA"):
 class Env:
     """A temp dir with fake weights, a server wrapper, a job dir and the fake's log."""
 
-    def __init__(self, options=None, version="26.10.3", sigmas=SIGMAS):
+    def __init__(self, options=None, version="26.12.6", sigmas=SIGMAS):
         self.tmp = tempfile.TemporaryDirectory()
         t = self.tmp.name
         self.weights = os.path.join(t, "weights")
@@ -272,6 +272,21 @@ class Lifecycle(unittest.TestCase):
         self.w.send({"op": "exit"})
         self.assertEqual(self.w.p.wait(timeout=30), 0)
         self.assertFalse(alive(started["started"]), "mlx-serve outlived the worker")
+
+    def test_w8a8_option_passes_the_flag(self):
+        env = Env({"w8a8": True, "warmup": False})
+        w = Proc(env)
+        try:
+            w.send({"op": "load"})
+            r, _ = w.reply()
+            self.assertTrue(r["ok"], r)
+            started = [x for x in env.records() if "started" in x][0]
+            argv = started["argv"]
+            self.assertIn("--w8a8", argv)
+            self.assertNotIn("--no-w8a8", argv)
+        finally:
+            w.close()
+            env.close()
 
     def test_steps_and_seed_edges(self):
         self.w.send({"op": "load"})

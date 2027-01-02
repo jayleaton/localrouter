@@ -1,0 +1,64 @@
+{
+  "backend": "metal",
+  "batch_size": 1,
+  "iterations": 5,
+  "mode": "prefill",
+  "model_id": "inkling-2-mini",
+  "prefill_chunk": 256,
+  "profile": false,
+  "results": [
+    {
+      "batch_size": 1,
+      "elapsed_sec": 3.21390825,
+      "gpu_iter_mean_us": 0.0,
+      "graphs_replayed_per_iter": 0.0,
+      "iterations": 5,
+      "launches_per_iter": 0.0,
+      "phase_mean_us": {},
+      "prefill_chunk": 256,
+      "prefill_tokens_per_sec": 799.3403675924737,
+      "prompt_tokens": 512,
+      "total_tokens": 2560,
+      "wall_iter_p50_us": 640588.791,
+      "wall_iter_p99_us": 641998.292
+    },
+    {
+      "batch_size": 1,
+      "elapsed_sec": 13.906913124999999,
+      "gpu_iter_mean_us": 0.0,
+      "graphs_replayed_per_iter": 0.0,
+      "iterations": 5,
+      "launches_per_iter": 0.0,
+      "phase_mean_us": {},
+      "prefill_chunk": 256,
+      "prefill_tokens_per_sec": 736.9510676981074,
+      "prompt_tokens": 2048,
+      "total_tokens": 10240,
+      "wall_iter_p50_us": 2778124.292,
+      "wall_iter_p99_us": 2784139.875
+    },
+    {
+      "batch_size": 1,
+      "elapsed_sec": 62.353866208,
+      "gpu_iter_mean_us": 0.0,
+      "graphs_replayed_per_iter": 0.0,
+      "iterations": 5,
+      "launches_per_iter": 0.0,
+      "phase_mean_us": {},
+      "prefill_chunk": 256,
+      "prefill_tokens_per_sec": 657.0200527149867,
+      "prompt_tokens": 8192,
+      "total_tokens": 40960,
+      "wall_iter_p50_us": 12472708.083,
+      "wall_iter_p99_us": 12495303.333
+    }
+  ],
+  "topology": {
+    "comm_transport": "none",
+    "ep_size": 1,
+    "pp_size": 1,
+    "tp_size": 1,
+    "world_size": 1
+  },
+  "warmup": 1
+}

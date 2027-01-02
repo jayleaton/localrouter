@@ -1,0 +1,1246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:30:21 +0800
+Subject: [PATCH 06/23] qwen4 metal: 2048-row prompt chunks
+
+Prompt forwards run in 2048-row chunks and read out only a chunk's last
+row; prompt EXL3 products decode each trellis tile once for 64 to 128 rows;
+prompt-width hyper-connection down and mix kernels give the row kernels'
+results bit for bit; a prompt GDN piece writes only its last row's state and
+conv tail; a wide attention piece copies its cache rows in one dispatch; and
+a prompt forward submits its command buffer every 4 layers. Every prompt
+kernel keeps the decode kernels' arithmetic, so cached and uncached turns
+and drafted and plain replies stay identical.
+---
+ zig/kernels/metal/qwen4/exl3_prefill.metal    | 235 ++++++++++++++++++
+ zig/kernels/metal/qwen4/hc32_prefill.metal    | 139 +++++++++++
+ zig/src/families/flashnext/forward_graph.zig  |   2 +
+ zig/src/families/qwen4/batch_state.zig        |   3 +-
+ zig/src/families/qwen4/engine.zig             |  21 +-
+ zig/src/families/qwen4/gpu_ops.zig            |  16 ++
+ zig/src/families/qwen4/lanes_adapter.zig      |   4 +-
+ zig/src/families/qwen4/metal_attention.zig    |  47 +++-
+ zig/src/families/qwen4/metal_gdn.zig          |  33 ++-
+ zig/src/families/qwen4/metal_gpu.zig          |  53 +++-
+ zig/src/families/qwen4/metal_hc32_prefill.zig |  62 +++++
+ zig/src/families/qwen4/metal_prefill.zig      | 223 +++++++++++++++++
+ zig/src/families/qwen4/native_admission.zig   |  25 +-
+ zig/src/families/qwen4/native_host.zig        |   4 +-
+ 14 files changed, 830 insertions(+), 37 deletions(-)
+ create mode 100644 zig/kernels/metal/qwen4/exl3_prefill.metal
+ create mode 100644 zig/kernels/metal/qwen4/hc32_prefill.metal
+ create mode 100644 zig/src/families/qwen4/metal_hc32_prefill.zig
+ create mode 100644 zig/src/families/qwen4/metal_prefill.zig
+
+diff --git a/zig/kernels/metal/qwen4/exl3_prefill.metal b/zig/kernels/metal/qwen4/exl3_prefill.metal
+new file mode 100644
+index 000000000..afe138fb0
+--- /dev/null
++++ b/zig/kernels/metal/qwen4/exl3_prefill.metal
+@@ -0,0 +1,235 @@
++// Qwen4 EXL3 prompt products (after exl3_units*.metal): a tile decoded once into threadgroup memory for 64-128 rows.
++
++// mode 0: dense jobs (unit = job * blocks + block of unit_rows rows); 1: the unit list.
++struct Q4PArgs { uint k, mode, rows, blocks, units, unit_rows, pad0, pad1; };
++
++inline Q4Unit q4p_unit(constant Q4PArgs& a, constant Q4Job* jobs, const device Q4Unit* list, uint u) {
++  if (a.mode == 1) return list[u];
++  const uint j = u / a.blocks, b = u % a.blocks;
++  Q4Unit r;
++  r.desc = jobs[j].desc;
++  r.n = jobs[j].n;
++  r.count = min(a.unit_rows, a.rows - a.unit_rows * b);
++  r.src_row = a.unit_rows * b;
++  r.x_row = jobs[j].x_row + a.unit_rows * b;
++  r.sums_off = jobs[j].sums_off + a.unit_rows * b * r.n;
++  r.out_col = jobs[j].out_col;
++  r.pad = 0;
++  return r;
++}
++
++// Group (64 columns, unit): simdgroup s decodes chunk tiles 2s, 2s + 1; K / 8 slices add in order, as in q4u_mm.
++template <uint BM, uint B>
++inline void q4p_body(const device half* PLANE, const device TfExl3Expert& d, device float* SUMS, uint K,
++                     thread const Q4Unit& un, uint n0, uint sg, uint lane, threadgroup tfp::frag<half>* W) {
++  constexpr uint SM = BM / 16, SN = 8 / SM, NT = 4 / SN;
++  const uint sm = sg % SM, sn = sg / SM;
++  const short2 home = tfp::frag_home(ushort(lane));
++  const uint hx = uint(home.x), hy = uint(home.y);
++  const uint r0 = sm * 16u + hy, r1 = r0 + 8u;
++  const bool live0 = r0 < un.count, live1 = r1 < un.count;
++  device const half* x0 = PLANE + ulong(un.x_row + (live0 ? r0 : 0u)) * K + hx;
++  device const half* x1 = PLANE + ulong(un.x_row + (live1 ? r1 : 0u)) * K + hx;
++  const ulong ks = d.tile_k_stride, ns = d.tile_n_stride;
++  device const uchar* t0 = d.trellis + ulong(sg / 2u) * ks + ulong(n0 / 16u + 2u * (sg % 2u)) * ns;
++  device const uchar* t1 = t0 + ns;
++  const Q4Lane<B> win = q4u_lane<B>(ushort(lane));
++  Q4Words<B> wa = q4u_load<B>(reinterpret_cast<const device uint*>(t0), win);
++  Q4Words<B> wb = q4u_load<B>(reinterpret_cast<const device uint*>(t1), win);
++  {
++    tfp::frag<half> b0, b1;
++    q4u_decode<B>(wa, win, b0);
++    q4u_decode<B>(wb, win, b1);
++    W[(2u * sg) * 32u + lane] = b0;
++    W[(2u * sg + 1u) * 32u + lane] = b1;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  using namespace mpp::tensor_ops;
++  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
++  matmul2d<shape, execution_simdgroup> op;
++  auto left = op.template get_left_input_cooperative_tensor<half, half, float>();
++  auto right = op.template get_right_input_cooperative_tensor<half, half, float>();
++  auto acc0 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,
++                                                             metal::remove_addrspace_t<decltype(right)>, float>();
++  auto acc1 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,
++                                                             metal::remove_addrspace_t<decltype(right)>, float>();
++  float tot0[16], tot1[16];
++  TF_UNROLL
++  for (short e = 0; e < 16; ++e) {
++    acc0[e] = 0.0f;
++    acc1[e] = 0.0f;
++    tot0[e] = 0.0f;
++    tot1[e] = 0.0f;
++  }
++  const half4 z = half4(half(0.0));
++  const uint chunks = K / 64u, slice = chunks / 8u;
++  for (uint c = 0; c < chunks; ++c) {
++    const uint buf = (c & 1u) * 16u;
++    const bool more = c + 1u < chunks;
++    if (more) {
++      t0 += 4ul * ks;
++      t1 += 4ul * ks;
++      wa = q4u_load<B>(reinterpret_cast<const device uint*>(t0), win);
++      wb = q4u_load<B>(reinterpret_cast<const device uint*>(t1), win);
++    }
++    TF_UNROLL
++    for (uint kt = 0; kt < 4u; ++kt) {
++      const half4 l0 = live0 ? *(device const half4*)(x0 + c * 64u + kt * 16u) : z;
++      const half4 l1 = live1 ? *(device const half4*)(x1 + c * 64u + kt * 16u) : z;
++      TF_UNROLL
++      for (short e = 0; e < 4; ++e) {
++        left[e] = l0[e];
++        left[4 + e] = l1[e];
++      }
++      const uint tile = buf + kt * 4u + sn * NT;
++      {
++        const tfp::frag<half> b0 = W[tile * 32u + lane], b1 = W[(tile + 1u) * 32u + lane];
++        TF_UNROLL
++        for (short e = 0; e < 8; ++e) {
++          right[e] = b0[e];
++          right[8 + e] = b1[e];
++        }
++        op.run(left, right, acc0);
++      }
++      if (NT == 4u) {
++        const tfp::frag<half> b0 = W[(tile + 2u) * 32u + lane], b1 = W[(tile + 3u) * 32u + lane];
++        TF_UNROLL
++        for (short e = 0; e < 8; ++e) {
++          right[e] = b0[e];
++          right[8 + e] = b1[e];
++        }
++        op.run(left, right, acc1);
++      }
++    }
++    if ((c + 1u) % slice == 0u) {
++      TF_UNROLL
++      for (short e = 0; e < 16; ++e) {
++        tot0[e] += acc0[e];
++        acc0[e] = 0.0f;
++        if (NT == 4u) {
++          tot1[e] += acc1[e];
++          acc1[e] = 0.0f;
++        }
++      }
++    }
++    if (more) {
++      tfp::frag<half> b0, b1;
++      q4u_decode<B>(wa, win, b0);
++      q4u_decode<B>(wb, win, b1);
++      W[(16u - buf + 2u * sg) * 32u + lane] = b0;
++      W[(16u - buf + 2u * sg + 1u) * 32u + lane] = b1;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++  }
++  // Rows r0 (acc 0..3 and 8..11) and r1 (acc 4..7 and 12..15), columns hx .. hx + 3 of each 16-wide tile.
++  const uint col = n0 + sn * NT * 16u + hx;
++  if (live0) {
++    device float* o = SUMS + un.sums_off + ulong(r0) * un.n + col;
++    *(device float4*)(o) = float4(tot0[0], tot0[1], tot0[2], tot0[3]);
++    *(device float4*)(o + 16) = float4(tot0[8], tot0[9], tot0[10], tot0[11]);
++    if (NT == 4u) {
++      *(device float4*)(o + 32) = float4(tot1[0], tot1[1], tot1[2], tot1[3]);
++      *(device float4*)(o + 48) = float4(tot1[8], tot1[9], tot1[10], tot1[11]);
++    }
++  }
++  if (live1) {
++    device float* o = SUMS + un.sums_off + ulong(r1) * un.n + col;
++    *(device float4*)(o) = float4(tot0[4], tot0[5], tot0[6], tot0[7]);
++    *(device float4*)(o + 16) = float4(tot0[12], tot0[13], tot0[14], tot0[15]);
++    if (NT == 4u) {
++      *(device float4*)(o + 32) = float4(tot1[4], tot1[5], tot1[6], tot1[7]);
++      *(device float4*)(o + 48) = float4(tot1[12], tot1[13], tot1[14], tot1[15]);
++    }
++  }
++}
++
++#define Q4P_MM(NAME, BM)                                                                                           \
++  [[kernel, max_total_threads_per_threadgroup(256)]] void NAME(                                                     \
++      const device half* PLANE [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]],                          \
++      device float* SUMS [[buffer(2)]], constant Q4PArgs& a [[buffer(3)]], constant Q4Job* jobs [[buffer(4)]],     \
++      const device Q4Unit* list [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],                          \
++      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                       \
++    threadgroup tfp::frag<half> W[2 * 16 * 32];                                                                    \
++    const Q4Unit un = q4p_unit(a, jobs, list, tg.y);                                                               \
++    const uint n0 = 64u * tg.x;                                                                                    \
++    if (un.count == 0 || n0 >= un.n) return;                                                                       \
++    const device TfExl3Expert& d = D[un.desc];                                                                     \
++    if (d.halves == 8u) q4p_body<BM, 4u>(PLANE, d, SUMS, a.k, un, n0, sg, lane, W);                                \
++    else if (d.halves == 12u) q4p_body<BM, 6u>(PLANE, d, SUMS, a.k, un, n0, sg, lane, W);                          \
++    else q4p_body<BM, 8u>(PLANE, d, SUMS, a.k, un, n0, sg, lane, W);                                               \
++  }
++Q4P_MM(q4p_mm64, 64u)
++Q4P_MM(q4p_mm128, 128u)
++
++// Gate, up and down units of expert e over sorted rows s .. s + count: list entry g of each (lists of `cap`).
++inline void q4p_units(device Q4Unit* UNITS, constant Q4MArgs& a, uint cap, uint e, uint s, uint count, uint g) {
++  Q4Unit u;
++  u.desc = e;
++  u.count = count;
++  u.src_row = 0;
++  u.x_row = s;
++  u.sums_off = s * a.inter;
++  u.n = a.inter;
++  u.out_col = 0;
++  u.pad = 0;
++  UNITS[2 * a.pairs + g] = u;
++  u.desc = a.e1 + e;
++  u.x_row = a.pairs + s;
++  u.sums_off = (a.pairs + s) * a.inter;
++  UNITS[2 * a.pairs + cap + g] = u;
++  u.desc = 2 * a.e1 + e;
++  u.x_row = s;
++  u.n = a.hidden;
++  u.sums_off = s * a.hidden;
++  UNITS[2 * a.pairs + 2 * cap + g] = u;
++}
++
++// q4m_group with units of up to a.pad rows (64), in three lists of cap = pairs / a.pad + e1 after the rot_in rows.
++[[kernel, max_total_threads_per_threadgroup(1024)]] void q4p_group(
++    const device uint* PICK [[buffer(0)]], device uint* ORDER [[buffer(1)]], device Q4Unit* UNITS [[buffer(2)]],
++    constant Q4MArgs& a [[buffer(3)]], uint t [[thread_index_in_threadgroup]]) {
++  threadgroup atomic_uint fill[1025];
++  threadgroup uint start[1025], first[1025];
++  const uint slots = a.topk + 1, bm = a.pad, cap = a.pairs / bm + a.e1;
++  for (uint e = t; e < a.e1; e += 1024) atomic_store_explicit(&fill[e], 0u, memory_order_relaxed);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  for (uint p = t; p < a.pairs; p += 1024) atomic_fetch_add_explicit(&fill[PICK[p]], 1u, memory_order_relaxed);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (t == 0) {
++    uint s = 0, g = 0;
++    for (uint e = 0; e < a.e1; ++e) {
++      const uint n = atomic_load_explicit(&fill[e], memory_order_relaxed);
++      start[e] = s;
++      first[e] = g;
++      s += n;
++      g += (n + bm - 1u) / bm;
++      atomic_store_explicit(&fill[e], 0u, memory_order_relaxed);
++    }
++    first[a.e1] = g;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  for (uint p = t; p < a.pairs; p += 1024) {
++    const uint e = PICK[p], s = start[e] + atomic_fetch_add_explicit(&fill[e], 1u, memory_order_relaxed);
++    ORDER[s] = p;
++    ORDER[a.pairs + p] = s;
++    Q4Unit u;
++    u.desc = e;
++    u.count = 1;
++    u.src_row = p / slots;
++    u.x_row = s;
++    u.sums_off = 0;
++    u.n = a.inter;
++    u.out_col = 0;
++    u.pad = 0;
++    UNITS[s] = u;
++    u.desc = a.e1 + e;
++    u.x_row = a.pairs + s;
++    UNITS[a.pairs + s] = u;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  for (uint e = t; e < a.e1; e += 1024) {
++    const uint n = atomic_load_explicit(&fill[e], memory_order_relaxed);
++    for (uint c = 0; bm * c < n; ++c) q4p_units(UNITS, a, cap, e, start[e] + bm * c, min(bm, n - bm * c), first[e] + c);
++  }
++  for (uint g = first[a.e1] + t; g < cap; g += 1024) q4p_units(UNITS, a, cap, 0, 0, 0, g);
++}
+diff --git a/zig/kernels/metal/qwen4/hc32_prefill.metal b/zig/kernels/metal/qwen4/hc32_prefill.metal
+new file mode 100644
+index 000000000..fd9ce1c23
+--- /dev/null
++++ b/zig/kernels/metal/qwen4/hc32_prefill.metal
+@@ -0,0 +1,139 @@
++// Prompt-width q4h_down and q4h_mix (after hc32.metal): rows share weight loads; every sum keeps the single-row order.
++
++// simd_sum of 32 values at once (simd_sum is the xor butterfly 1, 2, 4, 8, 16): lane j ends with value j's sum.
++#define Q4P_UNROLL _Pragma("clang loop unroll(full)")
++template <ushort M, uint N>
++inline void q4p_fold(thread float (&v)[32], bool hi) {
++  Q4P_UNROLL
++  for (uint i = 0; i < N; ++i) {
++    const float keep = hi ? v[2 * i + 1] : v[2 * i];
++    const float give = hi ? v[2 * i] : v[2 * i + 1];
++    v[i] = keep + simd_shuffle_xor(give, M);
++  }
++}
++inline float q4p_sum32(thread float (&v)[32], uint lane) {
++  q4p_fold<1, 16>(v, (lane & 1u) != 0);
++  q4p_fold<2, 8>(v, (lane & 2u) != 0);
++  q4p_fold<4, 4>(v, (lane & 4u) != 0);
++  q4p_fold<8, 2>(v, (lane & 8u) != 0);
++  q4p_fold<16, 1>(v, (lane & 16u) != 0);
++  return v[0];
++}
++
++// Group (32 outputs, split, 8 rows): simdgroup g owns outputs 4g .. 4g + 3; value r * 4 + i is row r's output i.
++[[kernel, max_total_threads_per_threadgroup(256)]] void q4p_hdown(
++    const device float* X [[buffer(0)]], const device half* DOWN [[buffer(1)]], const device half* INJECT [[buffer(2)]],
++    device float* PART [[buffer(3)]], constant Q4HcArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  const uint outs = a.low + a.inject, wide = a.streams * a.hidden, n0 = tg.x * 32 + sg * 4, r0 = tg.z * 8;
++  if (n0 >= outs) return;
++  const uint span = wide / a.splits, k0 = tg.y * span;
++  const device half* w[4];
++  Q4P_UNROLL
++  for (uint i = 0; i < 4; ++i) {
++    const uint n = min(n0 + i, outs - 1);
++    w[i] = n < a.low ? DOWN + ulong(n) * wide : INJECT + ulong(n - a.low) * wide;
++  }
++  const device float* x[8];
++  Q4P_UNROLL
++  for (uint r = 0; r < 8; ++r) x[r] = X + ulong(min(r0 + r, a.rows - 1)) * wide;
++  float acc[32];
++  Q4P_UNROLL
++  for (uint j = 0; j < 32; ++j) acc[j] = 0.0f;
++  for (uint k = k0 + lane * 8; k < k0 + span; k += 256) {
++    half4 w0[4], w1[4];
++    Q4P_UNROLL
++    for (uint i = 0; i < 4; ++i) {
++      w0[i] = *reinterpret_cast<const device half4*>(w[i] + k);
++      w1[i] = *reinterpret_cast<const device half4*>(w[i] + k + 4);
++    }
++    Q4P_UNROLL
++    for (uint r = 0; r < 8; ++r) {
++      const float4 x0 = *reinterpret_cast<const device float4*>(x[r] + k);
++      const float4 x1 = *reinterpret_cast<const device float4*>(x[r] + k + 4);
++      Q4P_UNROLL
++      for (uint i = 0; i < 4; ++i) {
++        float v = acc[r * 4 + i];
++        v = fma(float(w0[i].x), x0.x, v); v = fma(float(w0[i].y), x0.y, v);
++        v = fma(float(w0[i].z), x0.z, v); v = fma(float(w0[i].w), x0.w, v);
++        v = fma(float(w1[i].x), x1.x, v); v = fma(float(w1[i].y), x1.y, v);
++        v = fma(float(w1[i].z), x1.z, v); v = fma(float(w1[i].w), x1.w, v);
++        acc[r * 4 + i] = v;
++      }
++    }
++  }
++  const float v = q4p_sum32(acc, lane);
++  const uint r = r0 + lane / 4, n = n0 + lane % 4;
++  if (r < a.rows && n < outs) PART[(ulong(tg.y) * a.rows + r) * outs + n] = v;
++}
++
++// Group (64 outputs, 8 rows), low 256: activations once in threadgroup memory; value r * 4 + s is row r's stream s.
++[[kernel, max_total_threads_per_threadgroup(256)]] void q4p_hmix(
++    const device float* PART [[buffer(0)]], const device half* UP [[buffer(1)]], const device float* NORMED [[buffer(2)]],
++    device void* MIXED [[buffer(3)]], device float* INJ [[buffer(4)]], constant Q4HcArgs& a [[buffer(5)]],
++    uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  threadgroup float act[8 * 256];
++  const uint outs = a.low + a.inject, wide = a.streams * a.hidden, r0 = tg.y * 8;
++  const float scale = 1.0f / float(a.streams);
++  if (tg.x == 0 && t < 8 * a.inject) {
++    const uint r = r0 + t / a.inject, s = t % a.inject;
++    if (r < a.rows) {
++      float v = 0.0f;
++      for (uint p = 0; p < a.splits; ++p) v += PART[(ulong(p) * a.rows + r) * outs + a.low + s];
++      INJ[ulong(r) * a.inject + s] = 2.0f * q4h_sigmoid(v * scale);
++    }
++  }
++  for (uint i = t; i < 8 * 256; i += 256) {
++    const uint r = min(r0 + i / 256, a.rows - 1), c = i % 256;
++    float v = 0.0f;
++    for (uint p = 0; p < a.splits; ++p) v += PART[(ulong(p) * a.rows + r) * outs + c];
++    act[i] = q4h_silu(v * scale);
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  float x[8][8];
++  Q4P_UNROLL
++  for (uint r = 0; r < 8; ++r)
++    Q4P_UNROLL
++    for (uint e = 0; e < 8; ++e) x[r][e] = act[r * 256 + lane * 8 + e];
++  const uint mr = lane / 4, ms = lane % 4, row = min(r0 + mr, a.rows - 1);
++  Q4P_UNROLL
++  for (uint j = 0; j < 8; ++j) {
++    const uint d = tg.x * 64 + j * 8 + sg;
++    if (d >= a.hidden) return;
++    float p[32];
++    Q4P_UNROLL
++    for (uint s = 0; s < 4; ++s) {
++      const device half* w = UP + ulong(s * a.hidden + d) * a.low + lane * 8;
++      const half4 w0 = *reinterpret_cast<const device half4*>(w);
++      const half4 w1 = *reinterpret_cast<const device half4*>(w + 4);
++      Q4P_UNROLL
++      for (uint r = 0; r < 8; ++r) {
++        float v = 0.0f;
++        v = fma(float(w0.x), x[r][0], v); v = fma(float(w0.y), x[r][1], v);
++        v = fma(float(w0.z), x[r][2], v); v = fma(float(w0.w), x[r][3], v);
++        v = fma(float(w1.x), x[r][4], v); v = fma(float(w1.y), x[r][5], v);
++        v = fma(float(w1.z), x[r][6], v); v = fma(float(w1.w), x[r][7], v);
++        p[r * 4 + s] = v;
++      }
++    }
++    const float g = q4h_sigmoid(q4p_sum32(p, lane));
++    const float nrm = NORMED[ulong(row) * wide + ms * a.hidden + d];
++    float total = 0.0f;
++    if (ms == 0) total += g * nrm;
++    Q4P_UNROLL
++    for (uint s = 1; s < 4; ++s) {
++      const float prev = simd_shuffle_up(total, ushort(1));
++      if (ms == s) {
++        total = prev;
++        total += g * nrm;
++      }
++    }
++    if (ms == 3 && r0 + mr < a.rows) {
++      const ulong at = ulong(r0 + mr) * a.hidden + d;
++      const float m = total * scale;
++      if (a.x_f32) reinterpret_cast<device float*>(MIXED)[at] = m;
++      else reinterpret_cast<device bfloat*>(MIXED)[at] = bfloat(m);
++    }
++  }
++}
+diff --git a/zig/src/families/flashnext/forward_graph.zig b/zig/src/families/flashnext/forward_graph.zig
+index b1086d368..62dcb99a0 100644
+--- a/zig/src/families/flashnext/forward_graph.zig
++++ b/zig/src/families/flashnext/forward_graph.zig
+@@ -44,6 +44,8 @@ pub fn forward(o: anytype, g: Geometry, state: anytype, tokens: []const u32) !@T
+         }
+         if (@hasDecl(@TypeOf(o.*), "finishLayer")) try o.finishLayer(h);
+     }
++    // A backend may read out only the rows whose logits are wanted.
++    if (@hasDecl(@TypeOf(o.*), "readoutRows")) h = try o.readoutRows(h);
+     const readout = try hyper(o, g, 0, .readout, h, false);
+     const logits = try o.head(readout.mixed);
+     try state.advanced(tokens);
+diff --git a/zig/src/families/qwen4/batch_state.zig b/zig/src/families/qwen4/batch_state.zig
+index 460bbcf7d..4fce560a5 100644
+--- a/zig/src/families/qwen4/batch_state.zig
++++ b/zig/src/families/qwen4/batch_state.zig
+@@ -12,11 +12,10 @@ pub fn Batch(comptime S: type) type {
+             if (b.items.len == 0) return error.Qwen4EmptyBatch;
+             var total: usize = 0;
+             for (b.items, 0..) |item, i| {
+-                if (item.tokens.len == 0 or item.tokens.len > 128) return error.Qwen4BatchWindow;
++                if (item.tokens.len == 0) return error.Qwen4BatchWindow;
+                 for (b.items[0..i]) |prior| if (prior.state == item.state) return error.Qwen4DuplicateStream;
+                 total = try std.math.add(usize, total, item.tokens.len);
+             }
+-            if (total > 128) return error.Qwen4BatchRows;
+             return total;
+         }
+         pub fn begin(b: *Self) !void {
+diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
+index 3c0b80299..a15d14745 100644
+--- a/zig/src/families/qwen4/engine.zig
++++ b/zig/src/families/qwen4/engine.zig
+@@ -186,16 +186,23 @@ pub fn Engine(comptime G: type) type {
+                 if (e.taps.active()) taps[i] = try e.taps.dest(e.slotIndex(try e.own(item.state)), off, item.tokens.len, item.state.pos);
+                 off += item.tokens.len;
+             }
++            // A prompt chunk reads out only each segment's last row, unless a logit dump wants them all.
++            const last_only = @TypeOf(after) == LastRows and @import("logit_dump.zig").enabled() == null;
++            const lasts = try e.a.alloc(usize, items.len);
++            defer e.a.free(lasts);
++            off = 0;
++            for (items, lasts) |item, *last| {
++                off += item.tokens.len;
++                last.* = off - 1;
++            }
+             try e.scratch.rewind(0);
+             try batch.begin();
+-            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .splices = splices.items, .taps = if (e.taps.active()) taps[0..items.len] else &.{}, .tap_layers = e.taps.layers, .tap_width = e.taps.rowBytes() / 2 };
++            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .splices = splices.items, .taps = if (e.taps.active()) taps[0..items.len] else &.{}, .tap_layers = e.taps.layers, .tap_width = e.taps.rowBytes() / 2, .readout = if (last_only) lasts else &.{} };
+             const logits = try graph.forward(&ops, geometry, &batch, tokens);
+-            off = 0;
+-            for (items) |item| {
++            for (items, lasts, 0..) |item, last, i| {
+                 const slot = try e.own(item.state);
+-                const row = off + item.tokens.len - 1;
++                const row = if (last_only) i else last;
+                 try e.backend.copy(slot.last, 0, logits.buffer, logits.offset + row * e.plan.last_logits, e.plan.last_logits);
+-                off += item.tokens.len;
+             }
+             try after.encode(&e.gpu, logits, items);
+             try e.gpu.submit();
+@@ -223,5 +230,9 @@ pub fn Engine(comptime G: type) type {
+         pub const NoDraw = struct {
+             pub fn encode(_: @This(), _: *G, _: Tensor, _: []const Segment) !void {}
+         };
++        /// NoDraw for a prompt chunk: only each segment's last row reaches the readout and head.
++        pub const LastRows = struct {
++            pub fn encode(_: @This(), _: *G, _: Tensor, _: []const Segment) !void {}
++        };
+     };
+ }
+diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
+index 3f4a5a8a4..5be42fc2b 100644
+--- a/zig/src/families/qwen4/gpu_ops.zig
++++ b/zig/src/families/qwen4/gpu_ops.zig
+@@ -3,6 +3,9 @@ const std = @import("std");
+ const graph = @import("hybrid_graph");
+ const cfg = @import("config.zig");
+ const arena_ = @import("arena.zig");
++/// Prompt-width forwards commit their command buffer every `flush_layers` layers.
++const flush_rows = 256;
++const flush_layers = 4;
+ pub fn Ops(comptime G: type) type {
+     const B = G.Storage;
+     const Model = @import("model.zig").Model(B);
+@@ -23,6 +26,7 @@ pub fn Ops(comptime G: type) type {
+         tap_layers: []const u32 = &.{}, // the drafter's layers, in its row order
+         tap_width: usize = 0, // a tap row's BF16 values: the layers times hidden
+         trace: ?@import("node_trace.zig").Sink(B) = null,
++        readout: []const usize = &.{}, // when set, the rows the readout and head take
+         trace_layer: ?usize = null,
+         trace_scope: []const u8 = "",
+         fn note(o: *Self, layer: ?usize, scope: []const u8, node: []const u8, x: Tensor) !void {
+@@ -116,6 +120,7 @@ pub fn Ops(comptime G: type) type {
+         }
+         /// A boundary's mix; layer L+1's attention mix is also tap L's row (the drafter reads the next layer's input).
+         pub fn hyper(o: *Self, layer: usize, b: graph.Boundary, h: Tensor, eps: f32, inject: bool) !Mixed {
++            if (comptime @hasDecl(G, "flush")) if (b == .attention and layer > 0 and layer % flush_layers == 0 and h.rows >= flush_rows) try o.gpu.flush();
+             const m = try o.hyperOf(layer, b, h, eps, inject);
+             if (b == .attention and layer > 0) try o.tap(layer - 1, m.mixed);
+             return m;
+@@ -334,6 +339,17 @@ pub fn Ops(comptime G: type) type {
+                 }
+             }
+         }
++        /// The residual rows `readout` names, in order, as a tensor of their own (all rows when it is empty).
++        pub fn readoutRows(o: *Self, h: Tensor) !Tensor {
++            if (o.readout.len == 0) return h;
++            const out = try o.scratch.take(o.readout.len, h.width, h.kind);
++            const bytes = (try h.bytes()) / h.rows;
++            for (o.readout, 0..) |r, i| {
++                if (r >= h.rows) return error.Qwen4ReadoutRow;
++                try o.scratch.backend.copy(out.buffer, out.offset + i * bytes, h.buffer, h.offset + r * bytes, bytes);
++            }
++            return out;
++        }
+         pub fn head(o: *Self, x: Tensor) !Tensor {
+             if (x.width != o.model.head.params.k or (x.kind != .bf16 and !o.units())) return error.Qwen4ProjectionShape;
+             const wide = cfg.logitBytes(o.model.c) == 4;
+diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
+index 75ce20c2f..6c9f4872d 100644
+--- a/zig/src/families/qwen4/lanes_adapter.zig
++++ b/zig/src/families/qwen4/lanes_adapter.zig
+@@ -42,7 +42,7 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+             l.* = undefined;
+         }
+         pub fn facts(l: *const Self) L.Model {
+-            return .{ .exact_width = @intCast(l.e.o.window), .hidden_rows = true, .batch_rows = @intCast(l.e.plan.rows), .max_streams = @intCast(l.lanes.len), .streams_exact = true, .copy_drafts = true };
++            return .{ .exact_width = @intCast(l.e.o.window), .hidden_rows = true, .batch_rows = @intCast(l.e.plan.verify), .max_streams = @intCast(l.lanes.len), .streams_exact = true, .copy_drafts = true };
+         }
+         pub fn backend(l: *Self) be.Backend {
+             return .{ .ptr = l, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true, .prepare_features = if (taps) prepareFeatures else null, .features = if (taps) features else null, .prefill_features = if (taps) prefillFeatures else null }, .penalties = penalizes };
+@@ -147,7 +147,7 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
+                 break;
+             };
+             var problem: cfg.Problem = .{};
+-            try l.e.forward(&.{.{ .state = &lane.slot.?.state, .tokens = s.prompt()[lane.filled..end], .images = if (lane.images) |*r| r else null }}, E.NoDraw{}, &problem);
++            try l.e.forward(&.{.{ .state = &lane.slot.?.state, .tokens = s.prompt()[lane.filled..end], .images = if (lane.images) |*r| r else null }}, E.LastRows{}, &problem);
+             try l.e.keep(lane.slot.?, end - lane.filled);
+             l.e.backend.drain() catch |err| {
+                 l.e.fail();
+diff --git a/zig/src/families/qwen4/metal_attention.zig b/zig/src/families/qwen4/metal_attention.zig
+index 01544ede5..2a13c15e9 100644
+--- a/zig/src/families/qwen4/metal_attention.zig
++++ b/zig/src/families/qwen4/metal_attention.zig
+@@ -16,6 +16,15 @@ pub fn sizes(g: qsa.Geometry, p: qsa.Call) !Sizes {
+         z.bytes[12], z.bytes[13],                                                         z.bytes[14], try std.math.mul(usize, part, 256 * 4), try std.math.mul(usize, part, 2 * 4), z.bytes[20],
+     } };
+ }
++/// Strided row copies in one dispatch (16-byte words): a wide piece's value and index rows into the caches.
++const copy_rows =
++    \\kernel void q4_copy_rows(device const uint4* src [[buffer(0)]], device uint4* dst [[buffer(1)]],
++    \\                         constant uint4& a [[buffer(2)]], uint2 i [[thread_position_in_grid]]) {
++    \\  if (i.x < a.z && i.y < a.w) dst[i.y * a.y + i.x] = src[i.y * a.x + i.x];
++    \\}
++;
++/// Pieces of more rows than this copy their cache rows with q4_copy_rows instead of a blit a row.
++const copy_min_rows = 8;
+ pub fn Kernels(comptime metal: type) type {
+     return struct {
+         const Self = @This();
+@@ -25,8 +34,11 @@ pub fn Kernels(comptime metal: type) type {
+         geometry: qsa.Geometry,
+         pipes: [6]metal.Pipeline = undefined,
+         count: usize = 0,
++        copy: ?metal.Pipeline = null,
+         pub fn load(a: std.mem.Allocator, device: metal.Device, g: qsa.Geometry) !Self {
+-            const text = try source(a, g);
++            const generated = try source(a, g);
++            defer a.free(generated);
++            const text = try std.mem.concat(a, u8, &.{ generated, "\n", copy_rows });
+             defer a.free(text);
+             const lib = try metal.Library.fromSource(device, text, metal.CompileOptions.mlx());
+             defer lib.deinit();
+@@ -38,11 +50,13 @@ pub fn Kernels(comptime metal: type) type {
+                 const n: usize = if (i == 3) 1024 else if (i == 1) 128 else 256;
+                 if (out.pipes[i].maxThreads() < n or out.pipes[i].simdWidth() != 32) return error.Qwen4AttentionThreads;
+             }
++            out.copy = metal.Pipeline.init(device, lib, "q4_copy_rows", false) catch null; // blits a row without it
+             return out;
+         }
+         /// The owner drains its inference session before releasing pipelines referenced by earlier encoders.
+         pub fn deinit(k: *Self) void {
+             for (k.pipes[0..k.count]) |pipe| pipe.deinit();
++            if (k.copy) |pipe| pipe.deinit();
+             k.* = undefined;
+         }
+         fn bind(e: metal.ComputeEncoder, views: []const View, indices: []const usize) void {
+@@ -88,12 +102,33 @@ pub fn Kernels(comptime metal: type) type {
+             e.barrier();
+             const kv_row = g.kv * 256 * 2;
+             try session.copy(v[8].buffer, v[8].offset + p.start * kv_row, v[7].buffer, v[7].offset, p.rows * kv_row);
+-            for (0..p.rows) |r| {
+-                const pack_row = v[0].offset + r * g.projectionWidth() * 2;
+-                try session.copy(v[9].buffer, v[9].offset + (p.start + r) * kv_row, v[0].buffer, pack_row + (2 * g.heads + g.kv) * 256 * 2, kv_row);
+-                try session.copy(v[11].buffer, v[11].offset + (p.start + r) * g.index_dim * 2, v[0].buffer, pack_row + (2 * (g.heads + g.kv) * 256 + g.index_heads * g.index_dim) * 2, g.index_dim * 2);
++            const value_at = (2 * g.heads + g.kv) * 256 * 2;
++            const index_at = (2 * (g.heads + g.kv) * 256 + g.index_heads * g.index_dim) * 2;
++            const pack = g.projectionWidth() * 2;
++            const words = (v[0].offset + value_at) % 16 == 0 and (v[0].offset + index_at) % 16 == 0 and v[9].offset % 16 == 0 and v[11].offset % 16 == 0 and pack % 16 == 0 and kv_row <= 16 * 1024;
++            if (p.rows > copy_min_rows and words and k.copy != null) {
++                e = try session.encoder();
++                e.setPipeline(k.copy.?);
++                const Rows = struct { from: metal.Buffer, from_at: usize, to: metal.Buffer, to_at: usize, row: usize };
++                for ([_]Rows{
++                    .{ .from = v[0].buffer, .from_at = v[0].offset + value_at, .to = v[9].buffer, .to_at = v[9].offset + p.start * kv_row, .row = kv_row },
++                    .{ .from = v[0].buffer, .from_at = v[0].offset + index_at, .to = v[11].buffer, .to_at = v[11].offset + p.start * g.index_dim * 2, .row = g.index_dim * 2 },
++                }) |c| {
++                    e.setBuffer(c.from, c.from_at, 0);
++                    e.setBuffer(c.to, c.to_at, 1);
++                    const shape = [4]u32{ @intCast(pack / 16), @intCast(c.row / 16), @intCast(c.row / 16), @intCast(p.rows) };
++                    e.setBytes(std.mem.asBytes(&shape), 2);
++                    e.dispatchGroups(metal.Size.of(1, p.rows, 1), metal.Size.of(c.row / 16, 1, 1));
++                }
++                e.barrier();
++            } else {
++                for (0..p.rows) |r| {
++                    const pack_row = v[0].offset + r * pack;
++                    try session.copy(v[9].buffer, v[9].offset + (p.start + r) * kv_row, v[0].buffer, pack_row + value_at, kv_row);
++                    try session.copy(v[11].buffer, v[11].offset + (p.start + r) * g.index_dim * 2, v[0].buffer, pack_row + index_at, g.index_dim * 2);
++                }
++                e = try session.encoder();
+             }
+-            e = try session.encoder();
+             if (plan.pool_count > 0) {
+                 e.setPipeline(k.pipes[1]);
+                 bind(e, &.{ v[11], v[4], v[5] }, &.{ 0, 2, 4 });
+diff --git a/zig/src/families/qwen4/metal_gdn.zig b/zig/src/families/qwen4/metal_gdn.zig
+index 09da8ddc5..90224fb30 100644
+--- a/zig/src/families/qwen4/metal_gdn.zig
++++ b/zig/src/families/qwen4/metal_gdn.zig
+@@ -12,6 +12,8 @@ pub fn Kernels(comptime metal: type) type {
+         pub const View = struct { buffer: metal.Buffer, offset: usize = 0, len: usize };
+         device: metal.Device,
+         pipe: metal.Pipeline,
++        /// The same rows writing only the last row's state and conv tail: a prompt piece keeps nothing else.
++        last: ?metal.Pipeline = null,
+         keys: usize,
+         values: usize,
+         gate: gdn.Gate,
+@@ -29,17 +31,42 @@ pub fn Kernels(comptime metal: type) type {
+             const pipe = try metal.Pipeline.init(device, lib, "qwen4_gdn_chain", false);
+             errdefer pipe.deinit();
+             if (pipe.maxThreads() < 1024 or pipe.simdWidth() != 32) return error.Qwen4GdnThreads;
+-            return .{ .device = device, .pipe = pipe, .keys = keys, .values = values, .gate = gate, .control = control };
++            var out: Self = .{ .device = device, .pipe = pipe, .keys = keys, .values = values, .gate = gate, .control = control };
++            if (control == .production) out.last = lastOnly(a, device, controlled) catch null; // every row writes without it
++            return out;
++        }
++        fn lastOnly(a: std.mem.Allocator, device: metal.Device, text: []const u8) !metal.Pipeline {
++            const state = try std.mem.replaceOwned(u8, a, text, "    for (int j = 0; j < RPS; j++) SO4[size_t(r) *", "    if (r == R - 1) for (int j = 0; j < RPS; j++) SO4[size_t(r) *");
++            defer a.free(state);
++            const both = try std.mem.replaceOwned(u8, a, state, "if (j < 2 * DK ? writes_qk : true)", "if ((j < 2 * DK ? writes_qk : true) && r == R - 1)");
++            defer a.free(both);
++            if (std.mem.eql(u8, both, text) or std.mem.eql(u8, both, state)) return error.Qwen4GdnSourceChanged;
++            const lib = try metal.Library.fromSource(device, both, metal.CompileOptions.mlx());
++            defer lib.deinit();
++            const pipe = try metal.Pipeline.init(device, lib, "qwen4_gdn_chain", false);
++            if (pipe.maxThreads() < 1024 or pipe.simdWidth() != 32) {
++                pipe.deinit();
++                return error.Qwen4GdnThreads;
++            }
++            return pipe;
+         }
+         /// The owner drains its queue before releasing a recurrence used by queued work.
+         pub fn deinit(self: *Self) void {
+             self.pipe.deinit();
++            if (self.last) |p| p.deinit();
+             self.* = undefined;
+         }
+         pub fn encode(self: *Self, encoder: metal.ComputeEncoder, p: gdn.Params, views: [10]View) !void {
+-            return self.testEncode(encoder, p, views, 0);
++            return self.encodeWith(self.pipe, encoder, p, views, 0);
++        }
++        /// A prompt piece: only its last row's state and conv tail are written (into the last row's frame).
++        pub fn encodePiece(self: *Self, encoder: metal.ComputeEncoder, p: gdn.Params, views: [10]View) !void {
++            return self.encodeWith(self.last orelse self.pipe, encoder, p, views, 0);
+         }
+         pub fn testEncode(self: *Self, encoder: metal.ComputeEncoder, p: gdn.Params, views: [10]View, repeat: u32) !void {
++            return self.encodeWith(self.pipe, encoder, p, views, repeat);
++        }
++        fn encodeWith(self: *Self, pipe: metal.Pipeline, encoder: metal.ComputeEncoder, p: gdn.Params, views: [10]View, repeat: u32) !void {
+             if (p.rows > 16 or p.weight_flags & 3 != 3 or p.keys != self.keys or p.values != self.values or p.gate != self.gate) return error.Qwen4GdnShape;
+             const sizes = try gdn.sizes(p);
+             if (encoder.deviceId() != self.device.id) return error.Qwen4GdnContext;
+@@ -69,7 +96,7 @@ pub fn Kernels(comptime metal: type) type {
+                 const overlap = if (x.address <= y.address) y.address - x.address < x.len else x.address - y.address < y.len;
+                 if (overlap) return error.Qwen4GdnAlias;
+             };
+-            encoder.setPipeline(self.pipe);
++            encoder.setPipeline(pipe);
+             if (self.control == .repeat) @import("metal_control.zig").bind(encoder, repeat);
+             for (views[0..7], 0..) |view, i| encoder.setBuffer(view.buffer, view.offset, i);
+             encoder.setBytes(std.mem.asBytes(&p.eps), 7);
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index d41d6d4ab..05fc6c39b 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -12,7 +12,9 @@ pub fn Gpu(comptime M: type) type {
+     const Pointwise = core.hc_pointwise_metal_adapter(core.hc_pointwise, M);
+     const Hc = @import("metal_hc.zig").Kernels(M);
+     const Hc32 = @import("metal_hc32.zig");
++    const Hc32Prefill = @import("metal_hc32_prefill.zig");
+     const Units = @import("metal_units.zig");
++    const Prefill = @import("metal_prefill.zig");
+     const Gdn = @import("metal_gdn.zig").Kernels(M);
+     const Attention = @import("metal_attention.zig").Kernels(M);
+     const Ple = @import("metal_ple.zig").Kernels(M);
+@@ -29,7 +31,9 @@ pub fn Gpu(comptime M: type) type {
+         pointwise: ?Pointwise.Kernels = null,
+         hc: ?Hc = null,
+         hcf: ?Hc32.Kernels(M) = null,
++        hcp: ?Hc32Prefill.Kernels(M) = null, // hcf's down and mix for prompt-width boundaries
+         units: ?Units.Kernels(M) = null,
++        prefill: ?Prefill.Kernels(M) = null, // the units' products for forwards of Prefill.min_rows rows or more
+         gdn: ?Gdn = null,
+         attention: ?Attention = null,
+         lexical: ?Ple = null,
+@@ -57,7 +61,9 @@ pub fn Gpu(comptime M: type) type {
+             out.pointwise = try Pointwise.Kernels.load(b.device, pointwise_text, false);
+             out.hc = try Hc.load(a, b.device, .{ .hidden = c.hidden, .streams = c.streams });
+             if (c.quant.mode == .exl3) out.hcf = try Hc32.Kernels(M).load(b.device);
++            if (c.quant.mode == .exl3) out.hcp = try Hc32Prefill.Kernels(M).load(b.device);
+             if (Exl3 != void and c.quant.mode == .exl3) out.units = try Units.Kernels(M).load(a, b.device);
++            if (out.units != null) out.prefill = try Prefill.Kernels(M).load(b.device);
+             var linear = false;
+             var has_indexed = false;
+             for (c.kinds[0..c.layers]) |layer_kind| {
+@@ -84,7 +90,7 @@ pub fn Gpu(comptime M: type) type {
+         fn drop(g: *Self) void {
+             if (g.times) |*t| t.deinit();
+             if (Exl3 != void) if (g.exl3) |*k| k.deinit();
+-            inline for (.{ "lexical", "attention", "gdn", "units", "hcf", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
++            inline for (.{ "lexical", "attention", "gdn", "prefill", "units", "hcp", "hcf", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
+             if (g.rope) |b| g.backend.release(b);
+             if (g.tap) |p| {
+                 p.bf16.deinit();
+@@ -110,6 +116,12 @@ pub fn Gpu(comptime M: type) type {
+                 t.step();
+             }
+         }
++        /// Commits the queued work and opens the next buffer, so the GPU starts while the rest is encoded.
++        pub fn flush(g: *Self) !void {
++            if (g.times != null) return;
++            try g.backend.commands.?.submit();
++            try g.backend.commands.?.begin();
++        }
+         fn lap(g: *Self, name: []const u8, rows: usize, n: usize, k: usize) !void {
+             g.rows = rows;
+             if (g.times) |*t| try t.lap(g.backend.commands.?, name, rows, n, k);
+@@ -132,6 +144,8 @@ pub fn Gpu(comptime M: type) type {
+             if (Exl3 != void) if (g.units) |*u| if (!try u.bind(g.backend.device, model)) {
+                 u.deinit();
+                 g.units = null;
++                if (g.prefill) |*k| k.deinit();
++                g.prefill = null;
+             };
+         }
+         pub fn moe(g: *Self, layer: usize, m: Model.Moe, x: Tensor, logits: Tensor, picks: Tensor, weights: Tensor, gate: Tensor, up: Tensor, act: Tensor, down: Tensor, y: Tensor) !void {
+@@ -178,9 +192,10 @@ pub fn Gpu(comptime M: type) type {
+             }
+             k.norm(try g.encoder(), a, h, n.buffer, normed);
+             try g.lap("hc32_norm", h.rows, 0, 0);
+-            k.down(try g.encoder(), a, normed, down.weight, if (inject) |i| i.weight else null, part);
++            const wide = if (g.hcp) |*p| if (Hc32Prefill.takes(a)) p else null else null;
++            if (wide) |p| p.down(try g.encoder(), a, normed, down.weight, if (inject) |i| i.weight else null, part) else k.down(try g.encoder(), a, normed, down.weight, if (inject) |i| i.weight else null, part);
+             try g.lap("hc32_down", h.rows, 0, 0);
+-            k.mix(try g.encoder(), a, part, up.weight, normed, mixed, injection orelse part);
++            if (wide) |p| p.mix(try g.encoder(), a, part, up.weight, normed, mixed, injection orelse part) else k.mix(try g.encoder(), a, part, up.weight, normed, mixed, injection orelse part);
+             try g.lap("hc32_mix", h.rows, 0, 0);
+         }
+         /// Closes each launch of a fused unit sequence; with the op timer, a lap and a fresh encoder.
+@@ -207,7 +222,11 @@ pub fn Gpu(comptime M: type) type {
+                 if (w.exl3 == null) return error.Qwen4UnitsMatrix;
+                 m[i] = mat(w);
+             }
+-            try g.units.?.dense(try g.encoder(), Stage{ .g = g, .rows = x.rows }, m[0..mats.len], @intCast(mats[0].params.k), x, plane, sums, out, out.width, cols);
++            const st: Stage = .{ .g = g, .rows = x.rows };
++            const kk: usize = @intCast(mats[0].params.k);
++            if (g.prefill != null and Prefill.takes(x.rows, kk)) {
++                try g.prefill.?.dense(&g.units.?, try g.encoder(), st, m[0..mats.len], kk, x, plane, sums, out, out.width, cols);
++            } else try g.units.?.dense(try g.encoder(), st, m[0..mats.len], kk, x, plane, sums, out, out.width, cols);
+             try g.lap("units_dense", x.rows, @intCast(mats[0].params.n), @intCast(mats[0].params.k));
+         }
+         pub fn unitsF16(g: *Self, w: Model.Matrix, x: Tensor, out: Tensor, col: usize) !void {
+@@ -220,9 +239,15 @@ pub fn Gpu(comptime M: type) type {
+         pub const UnitsView = Units.Kernels(M).T;
+         /// With `wb` (residual, fp32 injection) the combine also writes the block back: h += y injection per stream.
+         pub fn unitsMoe(g: *Self, layer: usize, m: Model.Moe, x: Tensor, t: UnitsMoe, y: Tensor, wb: ?struct { Tensor, Tensor }) !void {
+-            const back: ?Units.Kernels(M).Wb = if (wb) |w| .{ .h = .{ .buffer = w[0].buffer, .offset = w[0].offset }, .injection = .{ .buffer = w[1].buffer, .offset = w[1].offset }, .args = .{ .streams = @intCast(g.c.streams), .h_f32 = @intFromBool(w[0].kind == .f32) } } else null;
++            const st: Stage = .{ .g = g, .rows = x.rows };
+             if (wb) |w| if (w[0].rows != x.rows or w[0].width != g.c.streams * g.c.hidden or w[1].kind != .f32) return error.Qwen4HcGeometry;
+-            try g.units.?.moe(try g.encoder(), Stage{ .g = g, .rows = x.rows }, layer, m.router.weight, g.c.experts, g.c.top_k, g.c.hidden, g.c.intermediate, x, t, y, back);
++            if (g.prefill != null and Prefill.takes(x.rows, g.c.hidden) and Prefill.takes(x.rows, g.c.intermediate)) {
++                try g.prefill.?.moe(&g.units.?, try g.encoder(), st, layer, m.router.weight, g.c.experts, g.c.top_k, g.c.hidden, g.c.intermediate, x, t, y);
++                if (wb) |w| try g.hcWriteback32(w[0], y, w[1]);
++                return;
++            }
++            const back: ?Units.Kernels(M).Wb = if (wb) |w| .{ .h = .{ .buffer = w[0].buffer, .offset = w[0].offset }, .injection = .{ .buffer = w[1].buffer, .offset = w[1].offset }, .args = .{ .streams = @intCast(g.c.streams), .h_f32 = @intFromBool(w[0].kind == .f32) } } else null;
++            try g.units.?.moe(try g.encoder(), st, layer, m.router.weight, g.c.experts, g.c.top_k, g.c.hidden, g.c.intermediate, x, t, y, back);
+         }
+         pub fn hcWriteback32(g: *Self, h: Tensor, branch: Tensor, injection: Tensor) !void {
+             var a = try Hc32.Kernels(M).args(h.rows, g.c.streams, g.c.hidden, g.c.lowrank, g.c.streams, g.c.eps);
+@@ -273,7 +298,8 @@ pub fn Gpu(comptime M: type) type {
+                 const conv = if (first == 0) try state.current(l.conv) else try state.row(first - 1, l.conv);
+                 const recurrent = if (first == 0) try state.current(l.recurrent) else try state.row(first - 1, l.recurrent);
+                 const p: @import("cuda_gdn.zig").Params = .{ .rows = n, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .row_stride = state.layout.state_bytes, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16) };
+-                try g.gdn.?.encode(try g.encoder(), p, .{
++                const encode = if (x.rows > state.window) &Gdn.encodePiece else &Gdn.encode;
++                try encode(&g.gdn.?, try g.encoder(), p, .{
+                     try view(Gdn.View, try x.subRows(first, n)),                     stateView(Gdn.View, conv),                   stateView(Gdn.View, recurrent),
+                     raw(Gdn.View, w.conv),                                           raw(Gdn.View, w.alog),                       raw(Gdn.View, w.dt),
+                     raw(Gdn.View, w.norm.buffer),                                    try view(Gdn.View, try y.subRows(first, n)), stateView(Gdn.View, try state.pieceSpan(first, n, l.conv)),
+@@ -288,9 +314,19 @@ pub fn Gpu(comptime M: type) type {
+                 try g.note(layer, "linear_attn", "recurrent", recurrent, 1, recurrent.len / 4, .f32, r);
+             };
+         }
++        /// Wider forwards run it in pieces of `attention_rows`, each after the keys of those before it.
+         pub fn indexed(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, x: Tensor, y: Tensor) !void {
++            const step = @import("native_admission.zig").attention_rows;
++            var first: usize = 0;
++            while (first < x.rows) : (first += step) {
++                const n = @min(step, x.rows - first);
++                try g.indexedPiece(scratch, w, state, layer, state.base_pos + first, try x.subRows(first, n), try y.subRows(first, n));
++            }
++            try g.lap("attention", x.rows, 0, 0);
++        }
++        fn indexedPiece(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, start: usize, x: Tensor, y: Tensor) !void {
+             const k = &g.attention.?;
+-            const p: @import("cuda_attention.zig").Call = .{ .rows = x.rows, .start = state.base_pos, .capacity = state.layout.capacity, .eps = g.c.eps };
++            const p: @import("cuda_attention.zig").Call = .{ .rows = x.rows, .start = start, .capacity = state.layout.capacity, .eps = g.c.eps };
+             const z = try @import("metal_attention.zig").sizes(k.geometry, p);
+             const l = state.layout.layers[layer];
+             var v: [18]Attention.View = undefined;
+@@ -336,7 +372,6 @@ pub fn Gpu(comptime M: type) type {
+             }
+             const pt: core.hc_pointwise.Params = .{ .rows = @intCast(x.rows), .hidden = @intCast(y.width), .streams = 1, .op = .output_gate, .round_mid = g.rounding, .gate_stride = @intCast(x.width), .gate_dim = 256 };
+             try g.pointwise.?.encode(try g.encoder(), pt, .{ .{ .buffer = v[17].buffer, .offset = v[17].offset, .len = v[17].len }, try view(Pointwise.View, x), raw(Pointwise.View, w.qn.buffer), try view(Pointwise.View, y) });
+-            try g.lap("attention", x.rows, 0, 0);
+         }
+         /// Chained in half-window pieces past the window, as `delta`; `cin` serves each piece in turn.
+         pub fn ple(g: *Self, _: *Scratch, w: Model.Ple, state: anytype, layer: usize, projections: Tensor, h: Tensor, gated: Tensor, normed: Tensor, cin: Tensor) !void {
+diff --git a/zig/src/families/qwen4/metal_hc32_prefill.zig b/zig/src/families/qwen4/metal_hc32_prefill.zig
+new file mode 100644
+index 000000000..971c3598a
+--- /dev/null
++++ b/zig/src/families/qwen4/metal_hc32_prefill.zig
+@@ -0,0 +1,62 @@
++//! Prompt-width hyper-connection down and mix: 8 rows a group per weight load, bit for bit the single-row kernels.
++const std = @import("std");
++const hc32 = @import("metal_hc32.zig");
++const source = @embedFile("../../../kernels/metal/qwen4/hc32.metal") ++ "\n" ++ @embedFile("../../../kernels/metal/qwen4/hc32_prefill.metal");
++
++/// Boundaries of at least this many rows take these kernels (with 4 streams and 256 low-rank rows).
++pub const min_rows = 64;
++pub fn takes(a: hc32.Args) bool {
++    return a.rows >= min_rows and a.low == 256 and a.streams == 4;
++}
++
++pub fn Kernels(comptime M: type) type {
++    return struct {
++        const Self = @This();
++        down_pipe: M.Pipeline,
++        mix_pipe: M.Pipeline,
++
++        pub fn load(device: M.Device) !Self {
++            const lib = try M.Library.fromSource(device, source, M.CompileOptions.mlx());
++            defer lib.deinit();
++            const down_pipe = try M.Pipeline.init(device, lib, "q4p_hdown", false);
++            errdefer down_pipe.deinit();
++            return .{ .down_pipe = down_pipe, .mix_pipe = try M.Pipeline.init(device, lib, "q4p_hmix", false) };
++        }
++        pub fn deinit(k: *Self) void {
++            k.down_pipe.deinit();
++            k.mix_pipe.deinit();
++        }
++        fn bind(e: M.ComputeEncoder, t: anytype, i: usize) void {
++            e.setBuffer(t.buffer, t.offset, i);
++        }
++        /// As hc32 down: part (splits, rows, low + inject).
++        pub fn down(k: *const Self, e: M.ComputeEncoder, a: hc32.Args, normed: anytype, dw: M.Buffer, iw: ?M.Buffer, part: anytype) void {
++            e.setPipeline(k.down_pipe);
++            bind(e, normed, 0);
++            e.setBuffer(dw, 0, 1);
++            e.setBuffer(iw orelse dw, 0, 2);
++            bind(e, part, 3);
++            e.setValue(a, 4);
++            e.dispatchGroups(.{ .width = (a.low + a.inject + 31) / 32, .height = a.splits, .depth = (a.rows + 7) / 8 }, .{ .width = 256 });
++            e.barrier();
++        }
++        /// As hc32 mix: mixed (rows, hidden) and inject (rows, streams).
++        pub fn mix(k: *const Self, e: M.ComputeEncoder, a: hc32.Args, part: anytype, uw: M.Buffer, normed: anytype, mixed: anytype, inject: anytype) void {
++            e.setPipeline(k.mix_pipe);
++            bind(e, part, 0);
++            e.setBuffer(uw, 0, 1);
++            bind(e, normed, 2);
++            bind(e, mixed, 3);
++            bind(e, inject, 4);
++            e.setValue(a, 5);
++            e.dispatchGroups(.{ .width = (a.hidden + 63) / 64, .height = (a.rows + 7) / 8 }, .{ .width = 256 });
++            e.barrier();
++        }
++    };
++}
++
++test "prompt hyper-connection kernels take wide boundaries with 256 low-rank rows" {
++    const a = try hc32.args(64, 4, 2048, 256, 4, 1e-6);
++    try std.testing.expect(takes(a));
++    try std.testing.expect(!takes(try hc32.args(8, 4, 2048, 256, 4, 1e-6)));
++}
+diff --git a/zig/src/families/qwen4/metal_prefill.zig b/zig/src/families/qwen4/metal_prefill.zig
+new file mode 100644
+index 000000000..b372157b8
+--- /dev/null
++++ b/zig/src/families/qwen4/metal_prefill.zig
+@@ -0,0 +1,223 @@
++//! EXL3 prompt products: tiles decoded once a threadgroup for 64-128 rows; tables and rotations are the units'.
++const std = @import("std");
++const units = @import("metal_units.zig");
++pub const source = units.source ++ "\n" ++ @embedFile("../../../kernels/metal/qwen4/exl3_prefill.metal");
++
++/// Forwards of at least this many rows take these products; routed units hold up to `moe_rows` sorted pairs.
++pub const min_rows = 64;
++pub const moe_rows = 64;
++/// Rows and K these products take: K in eight slices of whole 64-wide chunks, as the unit kernels slice it.
++pub fn takes(rows: usize, k: usize) bool {
++    return rows >= min_rows and k % 512 == 0;
++}
++pub const Args = extern struct { k: u32, mode: u32, rows: u32, blocks: u32, units: u32, unit_rows: u32, pad: [2]u32 = @splat(0) };
++
++pub fn Kernels(comptime M: type) type {
++    const U = units.Kernels(M);
++    return struct {
++        const Self = @This();
++        const names = [_][:0]const u8{ "q4u_rot_in", "q4u_rot_out", "q4p_mm64", "q4p_mm128", "q4p_group", "q4m_select", "q4m_swiglu_rot", "q4m_combine", "q4u_f16mv" };
++        const Pipe = enum(usize) { rot_in, rot_out, mm64, mm128, group, select, swiglu, combine, f16mv };
++        pipes: [names.len]M.Pipeline = undefined,
++        count: usize = 0,
++
++        /// Null when the device refuses the library (the unit kernels then serve every row count).
++        pub fn load(device: M.Device) !?Self {
++            if (!device.tensorUnits()) return null;
++            const lib = M.Library.fromSource(device, source, M.CompileOptions.mlx()) catch return null;
++            defer lib.deinit();
++            var out: Self = .{};
++            errdefer out.deinit();
++            for (names) |name| {
++                out.pipes[out.count] = try M.Pipeline.init(device, lib, name, false);
++                out.count += 1;
++            }
++            return out;
++        }
++        pub fn deinit(k: *Self) void {
++            for (k.pipes[0..k.count]) |p| p.deinit();
++            k.count = 0;
++        }
++        fn pipe(k: *const Self, p: Pipe) M.Pipeline {
++            return k.pipes[@backingInt(p)];
++        }
++        fn declare(u: *U, e: M.ComputeEncoder) void {
++            if (u.encoder != null and u.encoder.? == e.id) return;
++            e.useResources(u.ids.items, M.ResourceUsage.read);
++            u.encoder = e.id;
++        }
++        fn bind1(e: M.ComputeEncoder, t: anytype, i: usize) void {
++            e.setBuffer(t.buffer, t.offset, i);
++        }
++        fn f32of(t: anytype) u32 {
++            return @intFromBool(t.kind == .f32);
++        }
++        fn mm(k: *const Self, e: M.ComputeEncoder, bm: usize) void {
++            e.setPipeline(k.pipe(if (bm == 128) .mm128 else .mm64));
++        }
++
++        /// units.dense for wide row counts: the same rot_in, plane, sums and rot_out around the shared-tile product.
++        pub fn dense(k: *const Self, u: *U, e0: M.ComputeEncoder, stage: anytype, mats: []const units.Mat, kk: usize, x: anytype, plane: anytype, sums: anytype, out: anytype, out_stride: usize, cols: []const usize) !void {
++            if (mats.len == 0 or mats.len > units.max_jobs or mats.len != cols.len or kk % 128 != 0 or x.width != kk) return error.Qwen4UnitsShape;
++            var e = e0;
++            const rows = x.rows;
++            var jobs: [units.max_jobs]units.Job = undefined;
++            var off: usize = 0;
++            var widest: usize = 0;
++            for (mats, cols, 0..) |m, col, i| {
++                if (m.k != kk or m.n % 128 != 0 or col + m.n > out_stride) return error.Qwen4UnitsShape;
++                jobs[i] = .{ .desc = u.index.get(m.trellis) orelse return error.Qwen4UnitsMatrix, .n = @intCast(m.n), .x_row = @intCast(i * rows), .sums_off = @intCast(off), .out_col = @intCast(col) };
++                off += m.n * rows;
++                widest = @max(widest, m.n);
++            }
++            if ((try plane.bytes()) < mats.len * rows * kk * 2 or (try sums.bytes()) < off * 4 or out.width != out_stride or out.rows != rows) return error.Qwen4UnitsShape;
++            const blocks = (rows + units.unit_rows - 1) / units.unit_rows;
++            const a: units.Args = .{ .k = @intCast(kk), .mode = 0, .rows = @intCast(rows), .blocks = @intCast(blocks), .x_f32 = f32of(x), .out_f32 = f32of(out), .out_stride = @intCast(out_stride), .units = @intCast(mats.len * blocks) };
++            const height = @min(rows, units.unit_rows);
++            const job_bytes = std.mem.sliceAsBytes(jobs[0..mats.len]);
++            declare(u, e);
++            e.setPipeline(k.pipe(.rot_in));
++            bind1(e, x, 0);
++            e.setBuffer(u.dense_table.?, 0, 1);
++            bind1(e, plane, 2);
++            e.setValue(a, 3);
++            e.setBytes(job_bytes, 4);
++            bind1(e, plane, 5);
++            e.dispatchGroups(.{ .width = kk / 128, .height = height, .depth = mats.len * blocks }, .{ .width = 32 });
++            e.barrier();
++            e = try stage.next(e, "dense_rot_in");
++            declare(u, e);
++            const bm: usize = if (rows >= 128) 128 else 64;
++            const wide_blocks = (rows + bm - 1) / bm;
++            const p: Args = .{ .k = @intCast(kk), .mode = 0, .rows = @intCast(rows), .blocks = @intCast(wide_blocks), .units = @intCast(mats.len * wide_blocks), .unit_rows = @intCast(bm) };
++            k.mm(e, bm);
++            bind1(e, plane, 0);
++            e.setBuffer(u.dense_table.?, 0, 1);
++            bind1(e, sums, 2);
++            e.setValue(p, 3);
++            e.setBytes(job_bytes, 4);
++            bind1(e, plane, 5);
++            e.dispatchGroups(.{ .width = widest / 64, .height = mats.len * wide_blocks }, .{ .width = 256 });
++            e.barrier();
++            e = try stage.next(e, "dense_mm");
++            declare(u, e);
++            e.setPipeline(k.pipe(.rot_out));
++            bind1(e, sums, 0);
++            e.setBuffer(u.dense_table.?, 0, 1);
++            bind1(e, out, 2);
++            e.setValue(a, 3);
++            e.setBytes(job_bytes, 4);
++            bind1(e, plane, 5);
++            e.dispatchGroups(.{ .width = widest / 128, .height = height, .depth = mats.len * blocks }, .{ .width = 32 });
++            e.barrier();
++        }
++
++        /// units.moe for wide row counts: pairs grouped by expert into units of up to `moe_rows` rows.
++        pub fn moe(k: *const Self, u: *U, e0: M.ComputeEncoder, stage: anytype, layer: usize, router: M.Buffer, experts: usize, topk: usize, hidden: usize, inter: usize, x: anytype, t: U.Moe, y: anytype) !void {
++            var e = e0;
++            const table = u.moe_tables[layer] orelse return error.Qwen4RoutedLayer;
++            const rows = x.rows;
++            const e1 = experts + 1;
++            const pairs = rows * (topk + 1);
++            const cap = pairs / moe_rows + e1;
++            if (experts > 1024 or topk > 15 or hidden % 128 != 0 or inter % 128 != 0 or x.width != hidden or 2 * pairs + 3 * cap > units.moe_units * pairs) return error.Qwen4UnitsShape;
++            declare(u, e);
++            e.setPipeline(k.pipe(.f16mv));
++            bind1(e, x, 0);
++            e.setBuffer(router, 0, 1);
++            bind1(e, t.logits, 2);
++            e.setValue(units.VArgs{ .k = @intCast(hidden), .n = @intCast(e1), .rows = @intCast(rows), .x_f32 = f32of(x), .out_f32 = 1, .out_stride = @intCast(e1), .out_col = 0 }, 3);
++            e.dispatchGroups(.{ .width = (e1 + 7) / 8, .height = rows }, .{ .width = 256 });
++            e.barrier();
++            e = try stage.next(e, "moe_router");
++            declare(u, e);
++            const ma: units.MArgs = .{ .experts = @intCast(experts), .topk = @intCast(topk), .pairs = @intCast(pairs), .e1 = @intCast(e1), .inter = @intCast(inter), .hidden = @intCast(hidden), .out_f32 = f32of(y), .pad = moe_rows };
++            e.setPipeline(k.pipe(.select));
++            bind1(e, t.logits, 0);
++            bind1(e, t.picks, 1);
++            bind1(e, t.weights, 2);
++            bind1(e, t.units, 3);
++            e.setValue(ma, 4);
++            bind1(e, t.order, 5);
++            e.dispatchGroups(.{ .width = rows }, .{ .width = 32 });
++            e.barrier();
++            e = try stage.next(e, "moe_select");
++            declare(u, e);
++            e.setPipeline(k.pipe(.group));
++            bind1(e, t.picks, 0);
++            bind1(e, t.order, 1);
++            bind1(e, t.units, 2);
++            e.setValue(ma, 3);
++            e.dispatchGroups(.{ .width = 1 }, .{ .width = 1024 });
++            e.barrier();
++            e = try stage.next(e, "moe_group");
++            declare(u, e);
++            const list = struct {
++                fn at(v: U.T, i: usize) U.T {
++                    return .{ .buffer = v.buffer, .offset = v.offset + i * @sizeOf(units.Unit) };
++                }
++            }.at;
++            const none: [8]u32 = @splat(0);
++            const a: units.Args = .{ .k = @intCast(hidden), .mode = 1, .rows = @intCast(rows), .blocks = 1, .x_f32 = f32of(x), .out_f32 = 0, .out_stride = 0, .units = @intCast(2 * pairs) };
++            e.setPipeline(k.pipe(.rot_in));
++            bind1(e, x, 0);
++            e.setBuffer(table, 0, 1);
++            bind1(e, t.plane_gu, 2);
++            e.setValue(a, 3);
++            e.setBytes(std.mem.asBytes(&none), 4);
++            bind1(e, t.units, 5);
++            e.dispatchGroups(.{ .width = hidden / 128, .height = 1, .depth = 2 * pairs }, .{ .width = 32 });
++            e.barrier();
++            e = try stage.next(e, "moe_rot_in");
++            declare(u, e);
++            var p: Args = .{ .k = @intCast(hidden), .mode = 1, .rows = @intCast(rows), .blocks = 1, .units = @intCast(2 * cap), .unit_rows = moe_rows };
++            k.mm(e, moe_rows);
++            bind1(e, t.plane_gu, 0);
++            e.setBuffer(table, 0, 1);
++            bind1(e, t.sums_gu, 2);
++            e.setValue(p, 3);
++            e.setBytes(std.mem.asBytes(&none), 4);
++            bind1(e, list(t.units, 2 * pairs), 5);
++            e.dispatchGroups(.{ .width = inter / 64, .height = 2 * cap }, .{ .width = 256 });
++            e.barrier();
++            e = try stage.next(e, "moe_gate_up");
++            declare(u, e);
++            e.setPipeline(k.pipe(.swiglu));
++            bind1(e, t.sums_gu, 0);
++            e.setBuffer(table, 0, 1);
++            bind1(e, t.picks, 2);
++            bind1(e, t.plane_d, 3);
++            e.setValue(ma, 4);
++            bind1(e, t.order, 5);
++            e.dispatchGroups(.{ .width = inter / 128, .height = pairs }, .{ .width = 32 });
++            e.barrier();
++            e = try stage.next(e, "moe_swiglu");
++            declare(u, e);
++            p.k = @intCast(inter);
++            p.units = @intCast(cap);
++            k.mm(e, moe_rows);
++            bind1(e, t.plane_d, 0);
++            e.setBuffer(table, 0, 1);
++            bind1(e, t.sums_d, 2);
++            e.setValue(p, 3);
++            e.setBytes(std.mem.asBytes(&none), 4);
++            bind1(e, list(t.units, 2 * pairs + 2 * cap), 5);
++            e.dispatchGroups(.{ .width = hidden / 64, .height = cap }, .{ .width = 256 });
++            e.barrier();
++            e = try stage.next(e, "moe_down");
++            declare(u, e);
++            e.setPipeline(k.pipe(.combine));
++            bind1(e, t.sums_d, 0);
++            e.setBuffer(table, 0, 1);
++            bind1(e, t.picks, 2);
++            bind1(e, t.weights, 3);
++            bind1(e, y, 4);
++            e.setValue(ma, 5);
++            bind1(e, t.order, 6);
++            e.dispatchGroups(.{ .width = hidden / 128, .height = rows }, .{ .width = 32 * (topk + 1) });
++            e.barrier();
++            e = try stage.next(e, "moe_combine");
++            declare(u, e);
++        }
++    };
++}
+diff --git a/zig/src/families/qwen4/native_admission.zig b/zig/src/families/qwen4/native_admission.zig
+index b824148a5..bb5fee45f 100644
+--- a/zig/src/families/qwen4/native_admission.zig
++++ b/zig/src/families/qwen4/native_admission.zig
+@@ -21,10 +21,18 @@ pub fn check(c: *const cfg.Config, backend: Backend, p: *cfg.Problem) !qsa.Geome
+     }
+     return g;
+ }
+-/// `prefill`: rows a prompt forward may take on Metal (stateful mixers in half-window pieces); 0 keeps the window.
+-pub const Options = struct { capacity: usize, window: usize = 16, streams: usize = 1, budget: u64, config_digest: ?[32]u8 = null, prefill: usize = 0 };
++/// `prefill`: rows a Metal prompt forward may take (0 keeps the window); `all_logits`: logits for every row (dumps).
++pub const Options = struct { capacity: usize, window: usize = 16, streams: usize = 1, budget: u64, config_digest: ?[32]u8 = null, prefill: usize = 0, all_logits: bool = false };
++/// Rows one Metal prompt forward takes at most; a shared verification round stays within `verify_rows`.
++pub const prefill_rows = 2048;
++pub const verify_rows = 128;
++/// Rows one indexed-attention launch sequence takes; a wider forward runs it in pieces of this many.
++pub const attention_rows = 128;
+ pub const Plan = struct {
+     rows: usize,
++    /// Rows of a shared verification round, and of the logits a forward leaves (all rows with `all_logits`).
++    verify: usize,
++    heads: usize,
+     prefill: usize,
+     scratch: usize,
+     state: usize,
+@@ -38,14 +46,15 @@ pub const Plan = struct {
+         if (o.window == 0 or o.window > 16) return p.reject("--window");
+         if (o.streams == 0 or o.streams > 128) return p.reject("--parallel");
+         const pieces = backend == .metal and o.window % 2 == 0 and o.prefill > o.window;
+-        const prefill = if (pieces) @min(@as(usize, 128), o.prefill, o.capacity) else o.window;
+-        const rows = @min(@as(usize, 128), @max(prefill, try std.math.mul(usize, o.window, o.streams)));
++        const prefill = if (pieces) @min(@as(usize, prefill_rows), o.prefill, o.capacity) else o.window;
++        const verify = @min(@as(usize, verify_rows), try std.math.mul(usize, o.window, o.streams));
++        const rows = @max(prefill, verify);
++        const heads = if (o.all_logits) rows else verify;
+         // Temporary tensors are bounded for one layer; finishLayer reuses them only after its residual write.
+         var columns = try std.math.mul(usize, c.wide(), 64);
+         for ([_]usize{ c.intermediate, c.lowrank, c.ple_dim, c.valueWidth(), c.convWidth(), g.projectionWidth() }) |n| columns = try std.math.add(usize, columns, try std.math.mul(usize, n, 8));
+-        // fp32 logits (EXL3) take two bf16 columns a token.
+-        columns = try std.math.add(usize, columns, c.vocab * (cfg.logitBytes(c) / 2));
+         var scratch = try std.math.mul(usize, try std.math.mul(usize, rows, columns), 2);
++        scratch = try std.math.add(usize, scratch, try std.math.mul(usize, try std.math.mul(usize, heads, c.vocab), cfg.logitBytes(c)));
+         if (c.experts > 0) {
+             // fp32 router logits and mixed output a row; a slot's pick, weight, gate, up, activation and output.
+             const slots = try std.math.mul(usize, rows, c.top_k + 1);
+@@ -58,7 +67,7 @@ pub const Plan = struct {
+             const count = try std.math.mul(usize, try std.math.mul(usize, @min(o.streams, rows), tail), c.wide());
+             scratch = try std.math.add(usize, scratch, try std.math.mul(usize, count, 2));
+         }
+-        const call: qsa.Call = .{ .rows = @min(prefill, o.capacity), .start = 0, .capacity = o.capacity, .eps = c.eps };
++        const call: qsa.Call = .{ .rows = @min(prefill, attention_rows, o.capacity), .start = 0, .capacity = o.capacity, .eps = c.eps };
+         if (backend == .metal) {
+             const z = try @import("metal_attention.zig").sizes(g, call);
+             for ([_]usize{ 6, 7, 10, 13, 14, 15, 16, 17 }) |i| scratch = try std.math.add(usize, scratch, try std.math.add(usize, z.bytes[i], 15));
+@@ -76,7 +85,7 @@ pub const Plan = struct {
+         const auxiliary: usize = if (indexed) try std.math.mul(usize, 3 + c.rotary / 2, 4) else 0;
+         const total = try std.math.add(u64, auxiliary, try std.math.add(u64, weights, try std.math.add(u64, scratch, slots)));
+         if (total > o.budget) return error.Qwen4PathDoesNotFit;
+-        return .{ .rows = rows, .prefill = prefill, .scratch = scratch, .state = state, .last_logits = logits, .auxiliary = auxiliary, .weights = weights, .device = total };
++        return .{ .rows = rows, .verify = verify, .heads = heads, .prefill = prefill, .scratch = scratch, .state = state, .last_logits = logits, .auxiliary = auxiliary, .weights = weights, .device = total };
+     }
+ };
+ 
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index 0d679837d..71884bbfe 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -152,7 +152,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                     if (o.lanes_fixed) return error.Qwen4PathDoesNotFit;
+                     continue;
+                 }
+-                const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .streams = streams, .budget = room - cache - reserve - draw, .config_digest = digest, .prefill = 128 };
++                const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .streams = streams, .budget = room - cache - reserve - draw, .config_digest = digest, .prefill = @import("native_admission.zig").prefill_rows, .all_logits = @import("logit_dump.zig").enabled() != null };
+                 h.e = E.open(a, io, o.dir, &platform.storage, options, p, platform.loader()) catch |err| {
+                     if (err == error.Qwen4PathDoesNotFit and !o.lanes_fixed) continue;
+                     return err;
+@@ -160,7 +160,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 break;
+             }
+             const e = h.e orelse return error.Qwen4PathDoesNotFit;
+-            h.d = try platform.drawer(a, e.c.vocab, e.plan.rows, e.o.streams);
++            h.d = try platform.drawer(a, e.c.vocab, e.plan.verify, e.o.streams);
+             h.drawer_ready = true;
+             h.adapter = try A.init(a, e, &h.d);
+             if (comptime V != void) h.adapter.vision = h.vision;

@@ -1,0 +1,136 @@
+[
+ {
+  "gate": "hashes",
+  "passed": false,
+  "line": "needs --hashes",
+  "skipped": true,
+  "seconds": 0.0,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "cache_parity",
+  "passed": true,
+  "line": "resumed == fresh (abef3aea5f98, cached 273 tokens)",
+  "skipped": false,
+  "seconds": 3.17741216707509,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "long_context",
+  "passed": false,
+  "line": "needs --long-context",
+  "skipped": true,
+  "seconds": 0.0,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "nondeterminism",
+  "passed": false,
+  "line": "needs --hashes",
+  "skipped": true,
+  "seconds": 0.0,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "canary",
+  "passed": true,
+  "line": "3/3 probes",
+  "skipped": false,
+  "seconds": 9.098307707929052,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "mmlu",
+  "passed": false,
+  "line": "needs --mmlu",
+  "skipped": true,
+  "seconds": 0.0,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "grounded",
+  "passed": false,
+  "line": "needs --grounded",
+  "skipped": true,
+  "seconds": 0.0,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "tools",
+  "passed": false,
+  "line": "needs --tool-chains",
+  "skipped": true,
+  "seconds": 0.0,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "readiness",
+  "passed": true,
+  "line": "3/3 checks",
+  "skipped": false,
+  "seconds": 173.39922050002497,
+  "rows": [],
+  "metrics": {
+   "passed": 3,
+   "total": 3
+  }
+ },
+ {
+  "gate": "image_prefix_cache",
+  "passed": true,
+  "line": "mode=text_only_fail_closed, img_cached=None, post_text_cached=5651 (12.04s)",
+  "skipped": false,
+  "seconds": 12.035245665931143,
+  "rows": [],
+  "metrics": {
+   "mode": "text_only_fail_closed",
+   "vision_supported": false,
+   "img_cached_tokens": null,
+   "post_text_cached_tokens": 5651
+  }
+ },
+ {
+  "gate": "cold_warm",
+  "passed": true,
+  "line": "cold_ttft=5.3905s warm_ttft=0.5333s speedup=10.108x warm_cached=3656 warm_decode=61.65 tok/s",
+  "skipped": false,
+  "seconds": 8.426946165971458,
+  "rows": [],
+  "metrics": {
+   "cold_ttft_s": 5.3905,
+   "warm_ttft_s": 0.5333,
+   "ttft_speedup_x": 10.108,
+   "warm_cached_tokens": 3656,
+   "warm_decode_tps": 61.65
+  }
+ },
+ {
+  "gate": "coding_acceptance",
+  "passed": true,
+  "line": "4/4 gates",
+  "skipped": false,
+  "seconds": 217.9504574589664,
+  "rows": [],
+  "metrics": {
+   "passed": 4,
+   "total": 4
+  }
+ },
+ {
+  "gate": "kl_eval",
+  "passed": false,
+  "line": "needs --kl-cmd",
+  "skipped": true,
+  "seconds": 0.0,
+  "rows": [],
+  "metrics": {}
+ }
+]

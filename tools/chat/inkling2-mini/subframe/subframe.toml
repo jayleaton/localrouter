@@ -1,0 +1,19 @@
+[project]
+name = "inkling-2-mini-subframe"
+language = "zig"
+backend = "metal"
+
+[core]
+library = "zig-out/lib/libinkling2_core.dylib"
+model = "weights"
+model_name = "Inkling-2-Mini"
+device = 0
+spec_mode = "draft"
+drafter = "drafter"
+
+[serve]
+host = "127.0.0.1"
+port = 19141
+max_batch_size = 8
+max_context_tokens = 131072
+allow_reload = false

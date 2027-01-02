@@ -1,0 +1,56 @@
+{
+ "schema": 1,
+ "kind": "gate",
+ "testkit": "0.1.0",
+ "kit": "subframe-0.1",
+ "dev": "metal",
+ "recipe": "qwen38-27b-subframe",
+ "machine": {
+  "gpu_sku": "Apple M5 Ultra",
+  "gpu_count": 1,
+  "card_topology": "unified"
+ },
+ "written": "2027-01-01T12:16:51Z",
+ "mock": false,
+ "results": [
+  {
+   "gate": "cache_parity",
+   "passed": true,
+   "line": "resumed == fresh (f7c1adac3f8f, cached 269 tokens)",
+   "skipped": false,
+   "seconds": 1.9494347079889849,
+   "metrics": {}
+  },
+  {
+   "gate": "cold_warm",
+   "passed": true,
+   "line": "cold_ttft=2.123s warm_ttft=0.126s speedup=16.849x warm_cached=3165 warm_decode=17.93 tok/s",
+   "skipped": false,
+   "seconds": 2.944292707950808,
+   "metrics": {
+    "cold_ttft_s": 2.123,
+    "warm_ttft_s": 0.126,
+    "ttft_speedup_x": 16.849,
+    "warm_cached_tokens": 3165,
+    "warm_decode_tps": 17.93
+   }
+  },
+  {
+   "gate": "coding_acceptance",
+   "passed": true,
+   "line": "4/4 gates",
+   "skipped": false,
+   "seconds": 70.54511666705366,
+   "metrics": {
+    "passed": 4,
+    "total": 4
+   }
+  }
+ ],
+ "passed": true,
+ "requested": [
+  "cache_parity",
+  "cold_warm",
+  "coding_acceptance"
+ ]
+}

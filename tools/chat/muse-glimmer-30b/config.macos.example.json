@@ -1,0 +1,35 @@
+{
+  "defaults": {
+    "chat_completion": "muse-glimmer-30b"
+  },
+  "tools": [
+    {
+      "id": "muse-glimmer-30b",
+      "kind": "chat",
+      "name": "Muse-Glimmer-1.5-30B-NVFP4 (SubFrame Metal, M5 Ultra)",
+      "engine": "openai_server",
+      "weights": "/Users/USER/models/Muse-Glimmer-1.5-30B-NVFP4",
+      "resident_bytes": 26843545600,
+      "working_bytes": 0,
+      "keep_loaded": false,
+      "priority": 90,
+      "idle_ttl_s": 600,
+      "load_timeout_s": 900,
+      "generate_timeout_s": 600,
+      "license": {"name": "Apache-2.0", "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+                  "use": "the checkpoint (ModelOpt mixed NVFP4, group 16); the assistant checkpoint is Apache-2.0 as well", "commercial": true},
+      "options": {
+        "server": ["/Users/USER/path/to/subframe", "serve",
+                   "--manifest", "/Users/USER/path/to/tools/chat/muse-glimmer-30b/subframe.toml",
+                   "--core", "/Users/USER/path/to/libmuse_glimmer_30b_metal.dylib",
+                   "--model", "{weights}", "--model-name", "{id}",
+                   "--host", "127.0.0.1", "--port", "{port}",
+                   "--max-batch-size", "8", "--max-context-tokens", "65536",
+                   "--tokenizer", "/Users/USER/path/to/tokenizer-low",
+                   "--prefill-chunk-cold", "2048"],
+        "health": "/health",
+        "memory": "measured on an M5 Ultra (96 GiB) under the host GPU lock: RSS 15.00 GiB loaded / 15.03 GiB after a 2048-token prefill, host wired increase peak 23.50 GiB (weights 16.4 GB + KV/scratch touched); resident_bytes books 23.50 + 1.5 = 25.0 GiB (26,843,545,600 B)"
+      }
+    }
+  ]
+}

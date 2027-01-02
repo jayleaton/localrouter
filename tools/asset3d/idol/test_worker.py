@@ -280,15 +280,25 @@ class Manifest(Base):
 
 FAKE_TF = r"""#!PYTHON -I
 # tf-idol-generate's CLI and outputs, faked. FAKE_TF picks: ok, fail, slow (sleeps in the denoiser), far (radius 1000).
+# A .safetensors picture is the pytorch-preprocess path; any other path is a raw photo (native preprocess).
 import json, os, sys, time
 import numpy as np
 from safetensors.numpy import load_file
 snap, vae, dino, picture, out = sys.argv[1:6]
 flags = dict(zip(sys.argv[6::2], sys.argv[7::2]))
 mode = os.environ.get("FAKE_TF", "ok")
-img = load_file(picture)["image"]
+native = not picture.endswith(".safetensors")
+if native:
+    from PIL import Image
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(os.path.join(out, "preprocessed.png"))
+    img = None
+else:
+    img = load_file(picture)["image"]
 with open(os.path.join(out, "args.json"), "w") as f:
-    json.dump({"argv": sys.argv[1:], "shape": list(img.shape), "max": float(img.max())}, f)
+    json.dump({"argv": sys.argv[1:], "native": native, "shape": list(img.shape) if img is not None else None,
+               "max": float(img.max()) if img is not None else None}, f)
+if native:
+    print("preprocess: 0.3 s", flush=True)
 print("DINOv3: 0.5 s", flush=True)
 print("VAE: 0.2 s", flush=True)
 if mode == "fail":
@@ -311,7 +321,10 @@ r = 1000.0 if mode == "far" else 2.0
 with open(os.path.join(out, "camera.json"), "w") as f:
     json.dump({"yaw": 0.0, "pitch": 0.0, "radius": r, "fov": 40.0}, f)
 with open(os.path.join(out, "tf-idol-generate.json"), "w") as f:
-    json.dump({"denoiser_s": 20.0, "total_s": 22.0, "metal_peak_allocated_gb": 2.5, "seed": 1}, f)
+    doc = {"denoiser_s": 20.0, "total_s": 22.0, "metal_peak_allocated_gb": 2.5, "seed": 1}
+    if native:
+        doc["preprocess_s"] = 0.05
+    json.dump(doc, f)
 print("PLY: 0.1 s", flush=True)
 print("total 22.0 s", flush=True)
 """
@@ -357,11 +370,22 @@ class Native(unittest.TestCase):
         signal.signal(signal.SIGUSR1, w.on_cancel)
 
     def gen(self, **fields):
+        return self.gen_with(self.worker, **fields)
+
+    def gen_with(self, worker, **fields):
         req = {"image": "image_0.png", "input_mode": "synthetic", "format": "ply", "seed": 7, "steps": 12,
                "num_gaussians": 32768}
         req.update(fields)
         cmd = {"op": "generate", "id": "a3d_native", "dir": self.job, "request": {"asset3d": req}}
-        return w.run_generate(self.worker, cmd, out=self.progress.append)
+        return w.run_generate(worker, cmd, out=self.progress.append)
+
+    def native(self):
+        """A worker with preprocess native: no torch, no Preprocess, the raw picture goes to tf-idol-generate."""
+        worker = w.Worker(tool(backend="tensorfold", tf_idol_generate=self.binary, preprocess="native"),
+                          engine=w.NativeEngine("/weights", self.binary, None))
+        worker.check_weights = lambda: None
+        self.assertTrue(worker.load()["ok"])
+        return worker
 
     def test_options(self):
         with self.assertRaisesRegex(ValueError, "tf_idol_generate"):
@@ -369,7 +393,12 @@ class Native(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "backend"):
             w.Options(tool(backend="mlx"))
         with self.assertRaisesRegex(ValueError, "preprocess"):
-            w.Options(tool(backend="tensorfold", tf_idol_generate="/x", preprocess="native"))
+            w.Options(tool(backend="tensorfold", tf_idol_generate="/x", preprocess="bogus"))
+        with self.assertRaisesRegex(ValueError, "preprocess native needs backend tensorfold"):
+            w.Options(tool(backend="pytorch", preprocess="native"))
+        native = w.Worker(tool(backend="tensorfold", tf_idol_generate="/x", preprocess="native"))
+        self.assertIsInstance(native.engine, w.NativeEngine)
+        self.assertIsNone(native.engine.pre)
         self.assertIsInstance(w.Worker(tool(backend="tensorfold", tf_idol_generate="/x")).engine, w.NativeEngine)
         self.assertIsInstance(w.Worker(tool()).engine, w.IdolEngine)
 
@@ -415,6 +444,66 @@ class Native(unittest.TestCase):
         self.assertEqual(a["shape"], [32, 32, 3])
         self.assertEqual(a["max"], 1.0)  # bytes / 255
         shutil.rmtree(work, ignore_errors=True)
+
+    def test_native_generate(self):
+        worker = self.native()
+        r = self.gen_with(worker, guidance=2.5)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(sorted(os.listdir(self.job)), ["asset.json", "asset.ply", "image_0.png", "input.png",
+                                                        "tf-idol-generate"])
+        m = read_json(os.path.join(self.job, "asset.json"))
+        self.assertEqual(m["gaussians"]["count"], 32768)
+        rt = m["runtime"]
+        self.assertEqual((rt["backend"], rt["device"], rt["preprocess"], rt["binary"]),
+                         ("tensorfold", "metal", "native", "tf-idol-generate"))
+        self.assertEqual(rt["stages_s"], {"denoiser_s": 20.0, "total_s": 22.0, "metal_peak_allocated_gb": 2.5,
+                                          "preprocess_s": 0.05})
+        self.assertEqual(set(m["timing_ms"]), {"preprocess", "generate", "write", "total"})
+        self.assertEqual(m["timing_ms"]["preprocess"], 50)
+        im = Image.open(os.path.join(self.job, "input.png"))
+        self.assertEqual((im.size, im.mode, im.getpixel((0, 0))), ((64, 64), "RGB", (10, 20, 30)))
+        phases = [p["progress"]["phase"] for p in self.progress]
+        self.assertEqual(sorted(set(phases), key=phases.index), ["preprocess", "encode", "denoise", "decode", "write"])
+        self.assertIn({"phase": "denoise", "step": 12, "of": 12}, [p["progress"] for p in self.progress])
+        self.assertEqual(worker.engine.torch_version(), "")
+
+    def test_native_child_arguments(self):
+        worker = self.native()
+        args_seen = []
+        real = w.shutil.rmtree
+        w.shutil.rmtree = lambda path, ignore_errors=False: args_seen.append(read_json(os.path.join(path, "args.json")))
+        try:
+            self.assertTrue(self.gen_with(worker, seed=99, guidance=0, num_gaussians=65536, input_mode="real")["ok"])
+        finally:
+            w.shutil.rmtree = real
+        a = args_seen[0]
+        work = os.path.join(self.job, ".tf-idol")
+        self.assertEqual(a["argv"], ["/weights/idol", "/weights/flux2-vae/vae", "/weights/dinov3",
+                                     os.path.join(self.job, "image_0.png"), work, "--seed", "99", "--steps", "12",
+                                     "--cfg", "0.0", "--gaussians", "65536", "--mode", "real"])
+        self.assertTrue(a["native"])
+        self.assertIsNone(a["shape"])
+        shutil.rmtree(work, ignore_errors=True)
+
+    def test_native_failure_and_cancel(self):
+        worker = self.native()
+        os.environ["FAKE_TF"] = "fail"
+        r = self.gen_with(worker)
+        self.assertEqual(r["type"], "service_unavailable", r)
+        self.assertIn("tf-idol-generate exited 3", r["error"])
+        self.assertFalse(os.path.exists(os.path.join(self.job, ".tf-idol")))
+        os.environ["FAKE_TF"] = "slow"
+        import threading
+        import time
+        t = threading.Timer(1.5, os.kill, (os.getpid(), signal.SIGUSR1))
+        t.start()
+        t0 = time.monotonic()
+        self.assertEqual(self.gen_with(worker), {"ok": False, "type": "cancelled", "error": "cancelled"})
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertFalse(os.path.exists(os.path.join(self.job, ".tf-idol")))
+        self.assertFalse(os.path.exists(os.path.join(self.job, "asset.json")))
+        os.environ["FAKE_TF"] = "ok"
+        self.assertTrue(self.gen_with(worker)["ok"])
 
     def test_far_camera_is_orthographic(self):
         os.environ["FAKE_TF"] = "far"

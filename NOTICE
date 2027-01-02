@@ -9,7 +9,35 @@ TensorFold (https://github.com/ashhart/TensorFold), by Ash Hart, Apache License 
   LocalRouter's engines are built on TensorFold's CUDA runtime (a build dependency) and its NVFP4 kernels
   (kernels/cuda/nvfp4/, copied with their provenance noted in each file); the image engine's attention is derived
   from TensorFold's prefill attention (kernels/cuda/qwen_image/attention.cu). TensorFold's Python implementations
-  were the baselines the Zig engines were ported from and are checked against.
+  were the baselines the Zig engines were ported from and are checked against. The Mac SubFrame Metal Zig cores for
+  qwen3.8-27b, qwen4-35b-a3b and Inkling-2-Mini build on TensorFold's Metal engines (qwen27, qwen4 RC13, Inkling2)
+  at their pinned checkouts; the qwen4 engine patch series carries its own third-party notices (mote, oMLX, MLX
+  steel attention) in the engine checkout.
+
+SubFrame (https://github.com/jayleaton/subframe), MIT/Apache-2.0.
+  The Mac SubFrame Metal Zig cores and the Muse-Glimmer-1.5-30B-NVFP4 core use SubFrame's Model Core ABI v1.0 and
+  serving shell; the standalone core recipes carry their own build scripts and receipts.
+
+mote (https://github.com/ddalcu/mote), Copyright (c) 2026 David Dalcu, MIT License.
+  The Qwen4 Metal engine patches (tools/chat/qwen4-35b/recipe/patches/metal/) port or adapt chunked NAX GDN prompt
+  scan/preparation (gdn_scan.metal), transient fp16 EXL3 dense decode/GEMM (exl3_dense_f16.metal), and
+  single-threadgroup NAX QSA prompt attention (attn_tile.metal) from mote; the engine checkout carries
+  LICENSES/mote-MIT.txt and the THIRD_PARTY_NOTICES.md entry added by patch 0022.
+
+oMLX (https://github.com/jundot/omlx), Copyright oMLX contributors, Apache License 2.0.
+  The Qwen4 Metal engine patches adapt Metal 4 NAX int8 dense/MoE prefill, the occupancy-tuned QSA attention kernel,
+  and the non-coherent one-row router/fused top-k MoE gate+up path from oMLX; patch 0022 adds the
+  THIRD_PARTY_NOTICES.md entry and patch 0023 adds attribution headers to int8_moe_glue.metal and
+  exl3_units_fused.metal.
+
+MLX steel attention (https://github.com/ml-explore/mlx), Copyright (c) 2025 Apple Inc., MIT License.
+  The Qwen4 attn_tile.metal kernel derives via mote from oMLX's QSA kernel, which adapts MLX's steel/attn/nax.h;
+  the engine checkout carries the notice added by patch 0022 and the MIT license text in LICENSES/MIT.txt.
+
+PelaAI KnowLine (https://huggingface.co/PelaAI/KnowLine-4B-Gen5.5), Apache License 2.0.
+  The optional KnowLine-4B decision tool runs the authors' unmodified knowline_server.py and knowline_layout.py
+  (SHA-256 verified) with LocalRouter's SubFrame Metal Zig core as the backend; the weights are downloaded by
+  tools/decide/knowline/fetch.sh and are not distributed with LocalRouter.
 
 SageAttention (https://github.com/thu-ml/SageAttention), Copyright 2024 by the SageAttention team, with
   modifications by NVIDIA CORPORATION & AFFILIATES, as distributed in comfy-kitchen 0.2.35
@@ -81,4 +109,18 @@ Fish Audio Drama 3 weights and codec checkpoint (fishaudio/drama-3 at e0a9218aa4
 Wan 2.2 TI2V-5B weights (Wan-AI/Wan2.2-TI2V-5B-Diffusers at b8fff7315c768468a5333511427288870b2e9635), used by the
   optional video tool in tools/video/wan/ and downloaded by its fetch.sh, not distributed with LocalRouter: Apache
   License 2.0 (the model card). https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers
+Qwen3.8-27B MLX-4bit checkpoint (TensorFold/Qwen3.8-27B-MLX-4bit) and Qwen3.8-27B-DFlash2 drafter
+  (z-lab/Qwen3.8-27B-DFlash2), used by tools/chat/qwen38-27b/ and downloaded by fetch-macos.sh, not distributed with
+  LocalRouter: Apache License 2.0.
+Qwen4-35B-A3B EXL3 checkpoint (jayleaton/Qwen4-35B-A3B-EXL3), used by tools/chat/qwen4-35b/ and downloaded by
+  fetch-macos.sh, not distributed with LocalRouter: Apache License 2.0.
+Qwen4-35B-A3B DFlash2 drafter (RadixArk/Qwen4-35B-A3B-Dflash2), used by tools/chat/qwen4-35b/ and downloaded by
+  fetch-macos.sh, not distributed with LocalRouter: the repository declares no licence. No explicit licence grant
+  is recorded; JJ should confirm permission before redistribution or commercial use.
+Inkling-2-Mini checkpoint (thinkingmachines/Inkling-2-Mini), used by tools/chat/inkling2-mini/ and downloaded by
+  fetch.sh, not distributed with LocalRouter: Apache License 2.0.
+KnowLine-4B Gen5.5 checkpoint (PelaAI/KnowLine-4B-Gen5.5), used by tools/decide/knowline/ and downloaded by
+  fetch.sh, not distributed with LocalRouter: Apache License 2.0.
+Muse-Glimmer-1.5-30B-NVFP4 checkpoint and Muse-Glimmer-1.5-30B-NVFP4-assistant (meta-models), used by
+  tools/chat/muse-glimmer-30b/ and downloaded by fetch-macos.sh, not distributed with LocalRouter: Apache License 2.0.
 These weight licences are separate from LocalRouter's software licence; installing locally does not waive them.

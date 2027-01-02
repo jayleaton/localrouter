@@ -228,7 +228,7 @@ Turbo, its own unshifted eight-node `sample_sigmas` schedule).
 
 | Part | Pin (`tools/image/qwen-mlx/pins-macos.json`) |
 | --- | --- |
-| Runtime | MLX-Serve 26.10.3 release binary `mlx-serve-bin-macos-arm64.tar.gz`, sha256 `d1781c89…652b` (source `046b6476`); 26.10.2 is the first that runs Turbo's own schedule, so the worker refuses older |
+| Runtime | MLX-Serve 26.12.6 release binary `mlx-serve-bin-macos-arm64.tar.gz`, sha256 `0fc4cddd…5fdf` (source `a00efdb9`); 26.10.2 is the first that runs Turbo's own schedule, so the worker refuses older |
 | Weights | `ddalcu/Qwen-Image-2.1-Turbo-MLX-Serve-8bit@214ca346`, 17.7 GB: MLX affine 8-bit (group 64) DiT and text-encoder linears, dense f32 VAE, the Qwen3-VL vision tower; every file's size and digest checked by `verify_assets.py` |
 | 4-bit weights (the Mac profile's) | `ddalcu/Qwen-Image-2.1-Turbo-MLX-Serve-4bit@394f9477`, 10.5 GB (`pins-macos-q4.json`): 4-bit DiT and text-encoder linears, the same tower, VAE and schedule; `fetch.sh ROOT --pack q4`, option `pack: "q4"`. The profile and `config.example.json` install and run this pack; its bookings are below |
 | Worker Python | Pillow 13.0.0 (`requirements-macos.txt`, hashes required) |
@@ -254,10 +254,9 @@ quietly: an explicit edit size must be a multiple of 32 (MLX-Serve floors it); W
 `seed` text chunks; the daemon adds the machine-generated label. Cancel: SIGUSR1 closes the stream, MLX-Serve stops at
 its next step and stays loaded. A dead server takes the worker with it (a 503; the next request reloads).
 
-**Numerics.** This is a deliberate numerical change from the Spark engine (8-bit MLX weights, MLX kernels), not a port
-of it: no bit-parity with the Spark or the twin is claimed. The Mac reference is the baseline below, MLX-Serve 26.10.3
-with its lossy `--w8a8` (int8 x int8 DiT linears, on by default on M5 with 64 GiB or more) turned **off**
-(option `w8a8`, default false).
+**Numerics.** This is a deliberate numerical change from the Spark engine (4-bit or 8-bit MLX weights, MLX kernels), not a port
+of it: no bit-parity with the Spark or the twin is claimed. The Mac reference is the 4-bit baseline below, MLX-Serve
+26.12.6 with its lossy `--w8a8` (int8 x int8 DiT linears) turned **off** (option `w8a8`, default false).
 
 ### Baseline (2026-10-30, Mac Studio M5 Ultra, 96 GiB, macOS 27.2)
 
@@ -295,12 +294,50 @@ one of five. The profile and `config.example.json` book it at:
 
 On the Mac profile the image model loads on demand (`warm: false`, `keep_loaded: false`): chat, Drama 3 and Whisper
 stay warm (about 66 of the GPU's 77.8 GiB), and the 8-bit pack's 18 GiB does not fit beside them, so the profile
-installs the 4-bit pack. Still to do: the 4-bit pack against the 8-bit baseline above on quality and speed.
+installs the 4-bit pack. The 4-bit pack is measured below.
+
+### Measured (2027-01-01, 4-bit pack, MLX-Serve 26.12.6)
+
+`tools/image/qwen-mlx/baseline.py ROOT OUT --pack q4` on the M5 Ultra, 96 GiB, macOS 27.2, under the GPU lock. Memory
+is `ri_phys_footprint` of the worker plus its `mlx-serve` child, sampled every 50 ms; `/props` is MLX's own figure.
+The baseline keeps `--w8a8` off.
+
+| Case | Inputs | Seconds (seed 7) | Peak footprint (worker + server) |
+| --- | --- | --- | --- |
+| load, cache warm | | 1.10 | 11.31 GB |
+| load, cache cold (after `purge`) | | 1.97 | 11.30 GB |
+| text to image 1024x1024 | | 8.33 | 18.05 GB |
+| edit "make it night time…" | woman | 10.02 | 18.03 GB |
+| edit "…wearing the red beanie from image 2" | woman, hat | 12.63 | 18.67 GB |
+| edit "…sitting in the armchair of the room in image 5…" | all five | 22.21 | 27.71 GB |
+| masked edit "give her a bright yellow sweater" | woman + mask | 10.13 | 17.73 GB |
+
+Resident after load is 9.87 GB (`/props` active 9.86 GB); `/props` `peak_bytes` is 9.89 GB for a 1 MP image and
+4.93 to 5.21 GB for the edits, after the text encoder is freed. The physical footprint includes MLX's 6.4 GB
+buffer-pool cache.
+
+- **26.10.3 vs 26.12.6 (same 4-bit pack, `--no-w8a8`).** 26.12.6 is faster on edits (edit1 10.02 vs 10.81 s, edit2
+  12.63 vs 13.63 s, edit5 22.21 vs 23.35 s, mask 10.13 vs 10.86 s), the same on text to image (8.33 vs 8.32 s), lower
+  in memory (resident 9.87 vs 9.97 GB, load footprint 11.30 vs 12.09 GB, t2i peak 18.05 vs 18.15 GB), and faster to
+  load (cold 1.97 vs 2.06 s, warm 1.10 vs 1.24 s). The images agree closely (PSNR 37.95 dB t2i, 45.44 dB edit1,
+  37.81 dB edit2, 20.96 dB edit5, 48.17 dB mask; the lower edit5 is the sampler's own chaos); the mask keeps every
+  opaque pixel exactly (0 differing kept pixels).
+- **`--w8a8` on (lossy int8 x int8 DiT linears).** 1024x1024 text to image 4.73 s (1.76x), edit1 8.45 s, edit2
+  10.38 s, edit5 19.47 s, mask 8.21 s; resident 12.93 GB, load footprint 16.22 GB, t2i peak 21.50 GB, edit5 peak
+  30.83 GB. The images look right (the "LocalRouter" sign reads clearly, the edits match the prompts, the mask keeps
+  every opaque pixel), but it costs about 3 GB resident and 3.5 GB peak. The Mac profile keeps it off so the 4-bit
+  pack fits beside the warm set; set `w8a8: true` when memory allows.
+- **Native TensorFold Metal.** `tf-qwen-image` is the denoiser only (bf16, 0.74 s a forward at 1344x768, 8 steps
+  about 5.9 s); the Qwen3-VL prompt encoder, the VAE decoder, the VAE encoder and the edit path's reference latents
+  and image slots are not ported to Metal. It is not a full text-to-image and edit engine, so MLX-Serve stays the Mac
+  engine. With `--w8a8` on, MLX-Serve's 8-step denoise at 1024x1024 is about 4 s (4.4 s measured on 26.10.3),
+  faster than the bf16 TensorFold denoiser alone, so a native port would need those missing pieces and a faster
+  denoiser to be strictly better.
 
 **Why MLX-Serve and not mflux.** Same Turbo checkpoint at 8 bits (`mflux-community/qwen-image-2-1-turbo-mflux-q8@19d2068a`,
 which also has the vision tower), mflux `5171ae15` `QwenImage21Edit`, the same prompts, inputs and seeds, one load:
 
-| | MLX-Serve 26.10.3 | mflux 5171ae15 |
+| | MLX-Serve 26.10.3 (8-bit) | mflux 5171ae15 |
 | --- | --- | --- |
 | text to image 1024x1024 (s, seed 7 / 8) | 8.48 / 8.50 | 11.13 / 8.33 |
 | edit, 1 input | 12.92 / 11.26 | 44.01 / 52.89 |

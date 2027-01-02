@@ -80,4 +80,4 @@ fetch() {
 
 fetch checkpoint "$models/Qwen4-35B-A3B-EXL3"
 fetch drafter "$models/Qwen4-35B-A3B-Dflash2"
-echo "fetch-macos.sh: next: tools/chat/qwen4-35b/setup-macos.sh $root --engine /path/to/tensorfold-native"
+echo "fetch-macos.sh: next: tools/chat/qwen4-35b/setup-macos.sh $root --engine /path/to/subframe --core /path/to/libqwen4_35b_a3b_metal.dylib"

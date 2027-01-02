@@ -383,6 +383,7 @@ pub const entries = [_]Entry{
     @import("../engines/kandinsky6_tool.zig").entry,
 } else [_]Entry{}) ++ [_]Entry{
     @import("../engines/openai_server.zig").entry,
+    @import("../engines/subframe.zig").entry,
 };
 
 /// Whether the tool can serve `cap`: its configured capabilities, else its engine's, else its kind's plain one (text to
@@ -926,6 +927,7 @@ test "a cmd video tool's defaults are what its limits and the API take; the list
 }
 
 test "a compiled-in engine keeps its own audio: the generic audio option is for cmd workers" {
+    if (find("minimax_h3") == null) return error.SkipZigTest; // Linux-only CUDA engine
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const c = try config.parse(arena.allocator(),
